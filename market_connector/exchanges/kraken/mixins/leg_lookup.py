@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 from data_type_primitives import OrderState
 
 from market_connector.exchanges.kraken.linked_order_codec import (
+    SEQ_RADIX,
+    SLOT_CAP,
     KrakenClOrdIdLinkCodec,
     KrakenUserrefLinkCodec,
 )
@@ -119,6 +121,29 @@ def _first_leg(
 
 
 class LegLookupMixin:
+    async def max_gid_for_slot(self: Any, slot: int) -> int | None:
+        """Largest group id in ``slot`` among open and closed orders, else ``None``.
+
+        Decodes each order's ``cl_ord_id`` (canonical padded or legacy unpadded) and keeps
+        those with ``gid // 10**9 == slot``; foreign ids and gids beyond the slot range are
+        ignored. Venue errors propagate.
+
+        Raises:
+            ValueError: If ``slot`` is outside [0, 64).
+        """
+        if not 0 <= slot < SLOT_CAP:
+            raise ValueError(f"slot {slot} out of range [0, {SLOT_CAP})")
+        opened = await self.get_open_orders()
+        closed = await self.get_closed_orders()
+        best: int | None = None
+        for info in (*opened.values(), *closed.values()):
+            decoded = _CL_ORD_ID_CODEC.decode(info.cl_ord_id) if info.cl_ord_id else None
+            if decoded is None or decoded[0] // SEQ_RADIX != slot:
+                continue
+            if best is None or decoded[0] > best:
+                best = decoded[0]
+        return best
+
     async def _find_leg(
         self: Any, names: frozenset[str], key: str, userref: int | None, cl_ord_id: str | None
     ) -> LegSnapshot | None:

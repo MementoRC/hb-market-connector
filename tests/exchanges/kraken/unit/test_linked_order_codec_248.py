@@ -44,7 +44,7 @@ def test_satisfies_protocol(codec: KrakenClOrdIdLinkCodec) -> None:
 @pytest.mark.parametrize("gid", GROUP_IDS)
 @pytest.mark.parametrize("leg", LEG_INDEXES)
 def test_encode_format(codec: KrakenClOrdIdLinkCodec, gid: int, leg: int) -> None:
-    assert codec.encode(gid, leg) == f"mcl-{gid}-{leg}"
+    assert codec.encode(gid, leg) == f"mcl-{gid:011d}-{leg:02d}"  # padded layout (#347)
 
 
 @pytest.mark.parametrize("gid", GROUP_IDS)

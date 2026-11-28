@@ -37,6 +37,7 @@ _MAX_QUEUED = 1024  # per async subscriber backlog before superseded fills are c
 _MAX_LAST = 65536  # registered order ids / last emitted cumulatives kept (as Kraken)
 _MAX_EARLY_ORDERS = 1024  # unregistered orders with buffered observations
 _MAX_EARLY_PER_ORDER = 64  # buffered observations per unregistered order
+_GAP_WAKE_SPACING = 1.0  # min seconds between gap-triggered reconcile wakes
 _EARLY_TTL = 30.0  # seconds an unclaimed early observation is kept before it expires
 _TERMINAL = frozenset(
     {
@@ -96,6 +97,8 @@ class _LegFillHub:
         self.stopped = False  # set by shutdown; cleared by resume
         self.wake = asyncio.Event()  # ends the poll loop's sleep early
         self.user_links = 0  # connected user-channel sockets feeding this hub
+        self.gap_wake_spacing = _GAP_WAKE_SPACING
+        self._last_gap_wake: float | None = None
 
     # -- tracking and polling ------------------------------------------------
 
@@ -150,6 +153,14 @@ class _LegFillHub:
         """Make the poll loop run one REST round immediately (gap, disconnect, reconnect)."""
         self.wake.set()
 
+    def reconcile_on_gap(self) -> None:
+        """Wake for a sequence gap, at most once per ``gap_wake_spacing`` seconds."""
+        now = self.clock()
+        if self._last_gap_wake is not None and now - self._last_gap_wake < self.gap_wake_spacing:
+            return
+        self._last_gap_wake = now
+        self.reconcile_now()
+
     def on_user_event(self, event: UserEvent) -> None:
         """Feed a user-channel event (snapshot or update alike) through the shared gate."""
         for order in event.orders:
@@ -193,6 +204,10 @@ class _LegFillHub:
         """
         total = Decimal(str(cumulative))
         if total <= 0:
+            return
+        if price is None or Decimal(str(price)) <= 0:
+            # Unknown average price (e.g. a WS avg_price of 0): record nothing, so a later
+            # observation of this cumulative with a valid price (the REST poll) still emits.
             return
         if not cid:
             # An update may omit its client order id: resolve it from the registration.

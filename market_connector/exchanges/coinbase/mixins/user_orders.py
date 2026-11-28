@@ -38,6 +38,22 @@ def _user_registry(owner: Any) -> set[WsConnectorBase]:
     return registry
 
 
+def _fire_on_explicit_disconnect(ws: WsConnectorBase, on_disconnect: Callable[[], None]) -> None:
+    """Make an explicit ``ws.disconnect()`` fire ``on_disconnect`` once (the base never does)."""
+    original = ws.disconnect
+
+    async def _disconnect() -> None:
+        try:
+            await original()
+        finally:
+            try:
+                on_disconnect()
+            except Exception:
+                logger.exception("Coinbase user socket on_disconnect callback raised")
+
+    ws.disconnect = _disconnect  # type: ignore[method-assign]
+
+
 async def stop_user_orders(owner: Any) -> None:
     """Disconnect every user-orders socket still open (gateway shutdown)."""
     registry = _user_registry(owner)
@@ -91,6 +107,8 @@ class UserOrdersMixin:
             max_reconnect_delay=60.0,
             on_disconnect=on_disconnect,
         )
+        if on_disconnect is not None:
+            _fire_on_explicit_disconnect(ws, on_disconnect)
         ws.subscribe(USER_CHANNEL, None, session.handle)
         ws.subscribe(SUBSCRIPTIONS_CHANNEL, None, session.handle_subscriptions)
         registry = _user_registry(self)
@@ -139,7 +157,7 @@ class UserOrdersMixin:
             hub.on_user_event,
             product_ids=product_ids,
             on_snapshot_complete=link.snapshot_complete,
-            on_gap=lambda _expected, _received: hub.reconcile_now(),
+            on_gap=lambda _expected, _received: hub.reconcile_on_gap(),
             on_open=link.opened,
             on_disconnect=link.dropped,
         )
@@ -168,6 +186,8 @@ class _Link:
         if not self._up:
             self._up = True
             self._hub.user_links += 1
+        if self._opens > 1:  # a reconnect may deliver no snapshot at all: reconcile now
+            self._hub.reconcile_now()
 
     def dropped(self) -> None:
         if self._up:

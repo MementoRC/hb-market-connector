@@ -28,6 +28,8 @@ from market_connector.protocols import LegFill
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from market_connector.exchanges.coinbase.schemas.ws import UserEvent
+
 logger = get_logger(__name__)
 
 _CODEC = CoinbaseClientOrderIdLinkCodec()
@@ -92,6 +94,8 @@ class _LegFillHub:
         self.poll_task: asyncio.Task[None] | None = None
         self.orphans: set[asyncio.Task[None]] = set()  # drain tasks of unsubscribed subscribers
         self.stopped = False  # set by shutdown; cleared by resume
+        self.wake = asyncio.Event()  # ends the poll loop's sleep early
+        self.user_links = 0  # connected user-channel sockets feeding this hub
 
     # -- tracking and polling ------------------------------------------------
 
@@ -126,12 +130,38 @@ class _LegFillHub:
     async def _poll_loop(self) -> None:
         try:
             while self.subscribers and self.legs:
+                self.wake.clear()  # a wake raised from here on starts another round
                 for cid, leg in list(self.legs.items()):
                     await self._poll_leg(cid, leg)
-                await asyncio.sleep(self.gateway._config.leg_fill_poll_interval)
+                await self._sleep_or_wake()
         finally:
             if self.poll_task is asyncio.current_task():
                 self.poll_task = None
+
+    async def _sleep_or_wake(self) -> None:
+        """Sleep one poll interval; ``reconcile_now`` ends the sleep early."""
+        config = self.gateway._config
+        healthy = self.user_links > 0
+        interval = config.leg_fill_reconcile_interval if healthy else config.leg_fill_poll_interval
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.wake.wait(), interval)
+
+    def reconcile_now(self) -> None:
+        """Make the poll loop run one REST round immediately (gap, disconnect, reconnect)."""
+        self.wake.set()
+
+    def on_user_event(self, event: UserEvent) -> None:
+        """Feed a user-channel event (snapshot or update alike) through the shared gate."""
+        for order in event.orders:
+            try:
+                self.observe(
+                    order.client_order_id,
+                    order.cumulative_quantity,
+                    order.avg_price,
+                    order.order_id,
+                )
+            except Exception:
+                logger.exception("user channel order %r could not be observed", order.order_id)
 
     async def _poll_leg(self, cid: str, leg: _Leg) -> None:
         try:

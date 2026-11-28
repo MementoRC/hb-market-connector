@@ -48,6 +48,8 @@ class WsConnectorBase:
         max_reconnect_delay: Maximum reconnect delay (exponential backoff cap).
         max_subscriptions: Maximum concurrent handler registrations (0 = unlimited).
         refresh_interval: Seconds between ws_auth.refresh() calls. None disables.
+        on_disconnect: Called synchronously when a drop is detected (before the reconnect
+            delay); an exception it raises is logged and ignored.
     """
 
     def __init__(
@@ -60,6 +62,7 @@ class WsConnectorBase:
         max_reconnect_delay: float = 60.0,
         max_subscriptions: int = 0,
         refresh_interval: float | None = None,
+        on_disconnect: Callable[[], None] | None = None,
     ) -> None:
         self._url = url
         self._ws_auth = ws_auth
@@ -69,6 +72,7 @@ class WsConnectorBase:
         self._max_reconnect_delay = max_reconnect_delay
         self._max_subscriptions = max_subscriptions
         self._refresh_interval = refresh_interval
+        self._on_disconnect = on_disconnect
         self._ws: Any = None
         self._connected = False
         self._closed = False  # set by disconnect(): the reconnect loop must stop for good
@@ -260,6 +264,11 @@ class WsConnectorBase:
                 break
             self._connected = False  # is_connected is False from drop detection on
             self._dropped.set()
+            if self._on_disconnect is not None:
+                try:
+                    self._on_disconnect()
+                except Exception:
+                    logger.exception("WS on_disconnect callback raised")
             await self._stop_keepalive_tasks()
             await self._discard_socket()  # best-effort close of the dead socket
             await self._reconnect()

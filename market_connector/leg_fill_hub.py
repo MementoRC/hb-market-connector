@@ -28,7 +28,9 @@ DEFAULT_MAX_LEG_FILLS = 4096
 class LegFillLedger:
     """Latest ``LegFill`` per ``client_order_id``; the oldest leg is evicted when full.
 
-    Link tags must be unique per placement; ``placement_id`` passed to ``record`` is an opaque
+    Link tags must be unique per placement (#344): this ledger keys on ``client_order_id``
+    only, and ``LegFill`` has no placement identity. See ``LegFill`` for the reuse window.
+    ``placement_id`` passed to ``record`` is an opaque
     per-placement identifier (Interactive Brokers uses permId, and passes none while permId is
     still 0). Reuse is detected only while the tag is retained (``max_entries``); an evicted
     tag is forgotten, which keeps memory bounded.
@@ -86,6 +88,9 @@ class ReplaySubscriber:
 
     ``floor`` holds, per leg, the cumulative it was replayed (raised by later live
     deliveries); ``admit`` drops a live fill that is not above it.
+
+    The floor is keyed by ``client_order_id``: while a replay is pending, a reused tag's
+    lower cumulative is dropped as a regression (#344; unique tags required).
     """
 
     def __init__(self) -> None:

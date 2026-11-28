@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Documentation
+
+- Document the unique-link-tag contract for `LegFill` and the reuse coalescing window (late-subscriber replay pending, async backlog coalescing); no behaviour change (#344)
+
 ### Changed
 
 - Kraken `TRAILING_STOP` / `TRAILING_STOP_LIMIT` reject a percent trail distance below 0.1% with `UnsupportedOrderError(feature="percent_trail_min")` before any request, via `trigger=TriggerSpec` and legacy `price_in_percent` (#299)

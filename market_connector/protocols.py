@@ -139,6 +139,39 @@ class SupportsLegLookup(Protocol):
 class LegFill:
     """One fill of a leg, with the leg's running total.
 
+    Link tag contract (hb-market-connector#344): a link tag (``client_order_id``) MUST be
+    unique per placement; reusing one is unsupported. ``LegFill`` carries no placement
+    identity, and the shared layer (``LegFillLedger``, ``ReplaySubscriber``, async
+    delivery coalescing) keys on ``client_order_id`` alone. Venue hubs key on their own
+    ids (the Coinbase gate on the exchange order id, Kraken on the order instance).
+
+    Reuse window: if a tag is reused while a late-subscriber replay (#331) is pending, or
+    while an async subscriber's backlog is coalescing (Coinbase: over its queue cap;
+    Kraken: whenever a callback is in flight; IB: whenever a pending fill is queued
+    behind an in-flight callback, provided the reused tag's cumulative has risen above
+    the previous placement's retained total so that ``LegFillLedger.record`` accepts it),
+    fills of the new placement can be merged with, or masked by, the previous
+    placement's fills. The replay floor is the previous placement's cumulative, so a
+    lower ``cumulative_filled`` from the new placement is treated as a regression and
+    dropped for that subscriber. In coalescing, the newer fill of the tag replaces the
+    older one, so the previous placement's last queued fill can be skipped. Coalescing
+    applies only to callbacks the hub classifies as async: Kraken recognizes coroutine
+    functions only (a callable object with ``async def __call__`` is invoked as a sync
+    callback, so its coroutines run unserialized and uncoalesced); Coinbase and IB also
+    recognize an async ``__call__``.
+
+    Outside that window: Kraken and Coinbase deliver the new placement as a new, lower
+    sequence (``ledger.put`` overwrites; pinned by
+    ``test_late_subscriber_receives_fills_of_a_reused_tag``). Interactive Brokers
+    records through ``LegFillLedger.record``, which drops any fill not above the tag's
+    retained cumulative, so a reused tag stays silent until it exceeds the old total;
+    only IB logs the #333 WARNING (placement id = permId). The WARNING is a guard, not a
+    tolerance mechanism.
+
+    Not fixed, by decision: the alternatives were a placement identity on ``LegFill``
+    (a cross-venue protocol change) and resetting per-tag state when a placement is
+    registered under an existing tag. Callers must supply unique tags.
+
     Attributes:
         client_order_id: The caller-supplied link tag (e.g. ``mcl-<group>-<leg>``). On
             Kraken and Coinbase it equals ``get_leg(...).client_order_id``; on IB the

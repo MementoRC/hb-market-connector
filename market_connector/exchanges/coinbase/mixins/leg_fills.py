@@ -294,6 +294,9 @@ class _LegFillHub:
         for the same client order id; only such superseded entries are dropped, oldest
         first. The newest fill of every leg is always kept, which bounds the queue by
         ``_MAX_QUEUED`` plus the number of tracked legs.
+
+        Keyed by client order id, not placement: a reused tag's fills coalesce with the
+        previous placement's (#344; tags must be unique per placement).
         """
         while len(sub.queue) > _MAX_QUEUED:
             seen: set[str] = set()
@@ -382,6 +385,9 @@ def track_leg_placement(owner: Any, client_order_id: str, exchange_id: str) -> N
 
     Foreign client order ids are never polled or emitted. The exchange id is stored in
     the tracking record itself, so it does not depend on the bounded id cache.
+
+    ``client_order_id`` must be unique per placement. The gate here keys on the exchange
+    id, but the shared ledger, replay and coalescing key on the tag (#344, see ``LegFill``).
     """
     if _CODEC.decode(client_order_id) is not None:
         _hub(owner).track(client_order_id, exchange_id)

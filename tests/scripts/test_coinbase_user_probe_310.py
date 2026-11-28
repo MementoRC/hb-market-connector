@@ -148,7 +148,12 @@ def test_summary_clean_shared_counter(mod: Any) -> None:
 
 
 def test_summary_separate_counters(mod: Any) -> None:
-    frames = [(0.0, _frame("user", 1)), (1.0, _frame("heartbeats", 1)), (2.0, _frame("user", 2))]
+    frames = [
+        (0.0, _frame("user", 1)),
+        (1.0, _frame("heartbeats", 1)),
+        (2.0, _frame("user", 2)),
+        (3.0, _frame("heartbeats", 2)),
+    ]
     conn = mod.summarize(_records(mod, {0: frames}))["connections"][0]
     assert conn["heartbeats_share_counter"].startswith("no")
 
@@ -382,6 +387,24 @@ def test_all_channels_gaps_count_subscription_acks(mod: Any) -> None:
     assert "gaps (all channels): none" in mod.format_summary({"connections": {0: conn}, **_TAIL})
 
 
+def test_all_channels_gap_detected_when_a_sequence_number_is_missing(mod: Any) -> None:
+    frames = [
+        (0.0, _frame("subscriptions", 0)),
+        (1.0, _frame("user", 1)),
+        (2.0, _frame("heartbeats", 3)),  # seq 2 never arrived
+    ]
+    conn = _updates(mod, frames)
+    assert conn["gaps_all_channels"] == [(1, 3)]
+    assert "gaps (all channels): [(1, 3)]" in mod.format_summary(
+        {"connections": {0: conn}, **_TAIL}
+    )
+
+
+def test_heartbeat_sharing_inconclusive_with_one_frame_per_channel(mod: Any) -> None:
+    frames = [(0.0, _frame("user", 1)), (1.0, _frame("heartbeats", 1))]
+    assert _updates(mod, frames)["heartbeats_share_counter"].startswith("inconclusive")
+
+
 def test_heartbeats_share_counter_yes_when_heartbeats_fill_user_gap(mod: Any) -> None:
     frames = _live_frames()
     frames += [
@@ -429,22 +452,53 @@ def _patch_main(
     return tmp_path / "out.jsonl"
 
 
-@pytest.mark.parametrize("exc", [KeyboardInterrupt(), asyncio.CancelledError()])
-async def test_interrupt_is_clean_stop_with_one_summary(
+def _track_sink(mod: Any, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    opened: list[Any] = []
+    real = mod.open_output
+
+    def spy(*a: Any, **k: Any) -> Any:
+        sink = real(*a, **k)
+        opened.append(sink)
+        return sink
+
+    monkeypatch.setattr(mod, "open_output", spy)
+    return opened
+
+
+async def test_keyboard_interrupt_is_clean_stop_with_one_summary(
     mod: Any,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    exc: BaseException,
 ) -> None:
-    path = _patch_main(mod, monkeypatch, tmp_path, exc)
+    path = _patch_main(mod, monkeypatch, tmp_path, KeyboardInterrupt())
+    opened = _track_sink(mod, monkeypatch)
     code = await mod.main_async(mod.parse_args(["--output", str(path)]))
     out = capsys.readouterr().out
     assert code == 130
     assert out.count("=== SUMMARY ===") == 1
     assert "interrupted after" in out
     assert "Traceback" not in out
-    assert len(path.read_text().splitlines()) == 1  # recorder flushed and closed
+    assert len(opened) == 1
+    assert opened[0].closed
+    assert len(path.read_text().splitlines()) == 1
+
+
+async def test_cancellation_prints_one_summary_closes_output_and_propagates(
+    mod: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = _patch_main(mod, monkeypatch, tmp_path, asyncio.CancelledError())
+    opened = _track_sink(mod, monkeypatch)
+    with pytest.raises(asyncio.CancelledError):
+        await mod.main_async(mod.parse_args(["--output", str(path)]))
+    out = capsys.readouterr().out
+    assert out.count("=== SUMMARY ===") == 1
+    assert "Traceback" not in out
+    assert opened[0].closed
+    assert len(path.read_text().splitlines()) == 1
 
 
 async def test_normal_completion_exits_zero_with_one_summary(
@@ -453,28 +507,45 @@ async def test_normal_completion_exits_zero_with_one_summary(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    path = _patch_main(mod, monkeypatch, tmp_path, RuntimeError("unused"))
+    _patch_main(mod, monkeypatch, tmp_path, RuntimeError("unused"))
+    monkeypatch.chdir(tmp_path)
 
     async def done(*_a: Any) -> None:
         return None
 
     monkeypatch.setattr(mod, "run_probe", done)
-    assert await mod.main_async(mod.parse_args(["--output", str(path)])) == 0
+    assert await mod.main_async(mod.parse_args(["--output", "rel/out.jsonl"])) == 0
     out = capsys.readouterr().out
     assert out.count("=== SUMMARY ===") == 1
     assert "interrupted" not in out
-    assert f"recording to {path.resolve()}" in out
+    assert f"recording to {(tmp_path / 'rel' / 'out.jsonl').resolve()};" in out
 
 
-def test_main_returns_130_when_asyncio_run_raises_keyboard_interrupt(
-    mod: Any, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, asyncio.CancelledError])
+def test_main_returns_130_when_asyncio_run_is_interrupted(
+    mod: Any, monkeypatch: pytest.MonkeyPatch, exc: type[BaseException]
 ) -> None:
+    calls: list[int] = []
+
     def boom(coro: Any) -> int:
+        calls.append(1)
         coro.close()
-        raise KeyboardInterrupt
+        raise exc
 
     monkeypatch.setattr(mod.asyncio, "run", boom)
     assert mod.main([]) == 130
+    assert calls == [1]
+
+
+def test_main_returns_run_result_on_normal_completion(
+    mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_run(coro: Any) -> int:
+        coro.close()
+        return 0
+
+    monkeypatch.setattr(mod.asyncio, "run", fake_run)
+    assert mod.main([]) == 0
 
 
 def test_heartbeat_inconclusive_when_a_type_has_gaps(mod: Any) -> None:

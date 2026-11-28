@@ -75,6 +75,7 @@ if TYPE_CHECKING:
 
 DEFAULT_OUTPUT_DIR = Path("probe_output")
 SEQ_CHANNELS = frozenset({"heartbeats", "user"})
+MIN_FRAMES_PER_CHANNEL = 2  # one frame per channel cannot show two independent counters
 RECV_POLL_SECONDS = 1.0
 REDACTED = "REDACTED"
 SNAPSHOT_BATCH_SIZE = 50
@@ -221,7 +222,10 @@ class _ConnStats:
             return "unknown (need both heartbeat and user frames)"
         if not self.gaps_every and self._heartbeats_fill_a_user_gap():
             return "yes (all-channels sequence is contiguous and heartbeats fill a user-only gap)"
-        if self.hb_seqs & self.user_seqs and not self.gaps_hb and not self.gaps_user:
+        enough = (
+            self.hb_frames >= MIN_FRAMES_PER_CHANNEL and self.user_frames >= MIN_FRAMES_PER_CHANNEL
+        )
+        if enough and self.hb_seqs & self.user_seqs and not self.gaps_hb and not self.gaps_user:
             return "no (heartbeats and user each have their own contiguous counter; values repeat)"
         return "inconclusive (no positive evidence either way)"
 
@@ -649,24 +653,32 @@ async def main_async(args: argparse.Namespace) -> int:
     print(f"recording to {out.resolve()}; connecting to {config.ws_user_url}")
     started = time.monotonic()
     interrupted = False
+    cancelled: asyncio.CancelledError | None = None
     with sink:
         rec = Recorder(sink)
         try:
             await run_probe(args, rec, signer, config.ws_user_url)
-        except (KeyboardInterrupt, asyncio.CancelledError):
+        except KeyboardInterrupt:
             interrupted = True  # Ctrl-C is a clean stop: summary, flushed file, exit 130
+        except asyncio.CancelledError as exc:
+            # asyncio.run turns SIGINT into a cancel of this task; clean up, then propagate so a
+            # caller that cancelled us (timeout/shutdown) still sees the cancellation.
+            interrupted = True
+            cancelled = exc
         finally:
             sink.flush()
             if interrupted:
                 print(f"interrupted after {time.monotonic() - started:.1f}s")
             print(format_summary(rec.stats.summary()))
+    if cancelled is not None:
+        raise cancelled
     return EXIT_INTERRUPTED if interrupted else 0
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
         return asyncio.run(main_async(parse_args(argv)))
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         return EXIT_INTERRUPTED
 
 

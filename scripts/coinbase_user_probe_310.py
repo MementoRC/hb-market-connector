@@ -31,8 +31,9 @@ summary is computed incrementally. After half of ``--duration`` it closes the so
 reconnects ``--reconnects`` times, resubscribing with fresh JWTs, so the reconnect snapshot is
 captured. If the peer closes a segment early, the probe records the close code, reason and timing
 and reconnects for the remaining time (an unscheduled connection). It then prints a SUMMARY:
-per-connection first sequence_num, gaps (heartbeats+user together and user-only), whether
-heartbeats share the sequence counter (shared / separate / inconclusive), snapshot batch sizes
+per-connection first sequence_num, gaps (all channels incl. subscriptions acks, heartbeats+user
+excluding acks, and user-only), whether heartbeats share the sequence counter (yes / no /
+inconclusive), snapshot batch sizes
 (and whether the snapshot was completed), order updates with an empty/missing client_order_id,
 status values seen, ``subscriptions`` / ``error`` frames, short or early-closed segments, and the
 maximum idle gap between frames.
@@ -74,14 +75,15 @@ if TYPE_CHECKING:
 
 DEFAULT_OUTPUT_DIR = Path("probe_output")
 SEQ_CHANNELS = frozenset({"heartbeats", "user"})
+MIN_FRAMES_PER_CHANNEL = 2  # one frame per channel cannot show two independent counters
 RECV_POLL_SECONDS = 1.0
 REDACTED = "REDACTED"
 SNAPSHOT_BATCH_SIZE = 50
 MAX_UNSCHEDULED_RECONNECTS = 10
 RECONNECT_DELAY_S = 1.0
 MAX_KEPT_FRAMES = 100
-MIN_INTERLEAVE_SWITCHES = 2
 OUTPUT_MODE = 0o600
+EXIT_INTERRUPTED = 130
 
 
 class Socket(Protocol):
@@ -165,13 +167,15 @@ class _ConnStats:
     def __init__(self) -> None:
         self.frames = 0
         self.first_seq: int | None = None
+        self.last_every: int | None = None
         self.last_all: int | None = None
         self.last_hb: int | None = None
         self.last_user: int | None = None
-        self.last_channel: str | None = None
-        self.switches = 0
         self.hb_frames = 0
         self.user_frames = 0
+        self.hb_seqs: set[int] = set()
+        self.user_seqs: set[int] = set()
+        self.gaps_every: list[tuple[int, int]] = []
         self.gaps_all: list[tuple[int, int]] = []
         self.gaps_hb: list[tuple[int, int]] = []
         self.gaps_user: list[tuple[int, int]] = []
@@ -190,17 +194,19 @@ class _ConnStats:
         channel = frame.get("channel")
         if isinstance(seq, int) and self.first_seq is None:
             self.first_seq = seq
+        if isinstance(seq, int):
+            # every frame, acks (subscriptions) included: the real per-connection counter
+            self.last_every = _advance(self.last_every, seq, self.gaps_every)
         if isinstance(seq, int) and channel in SEQ_CHANNELS:
             self.last_all = _advance(self.last_all, seq, self.gaps_all)
             if channel == "user":
                 self.user_frames += 1
+                self.user_seqs.add(seq)
                 self.last_user = _advance(self.last_user, seq, self.gaps_user)
             else:
                 self.hb_frames += 1
+                self.hb_seqs.add(seq)
                 self.last_hb = _advance(self.last_hb, seq, self.gaps_hb)
-            if self.last_channel is not None and channel != self.last_channel:
-                self.switches += 1
-            self.last_channel = channel
         if channel == "user":
             for event in frame.get("events") or []:
                 if not isinstance(event, dict):
@@ -214,11 +220,19 @@ class _ConnStats:
     def heartbeat_sharing(self) -> str:
         if not self.hb_frames or not self.user_frames:
             return "unknown (need both heartbeat and user frames)"
-        if not self.gaps_all and self.switches >= MIN_INTERLEAVE_SWITCHES:
-            return "shared (heartbeat and user frames interleave in one +1 sequence)"
-        if self.gaps_all and not self.gaps_hb and not self.gaps_user:
-            return "separate (each type is contiguous alone, the combined sequence is not)"
+        if not self.gaps_every and self._heartbeats_fill_a_user_gap():
+            return "yes (all-channels sequence is contiguous and heartbeats fill a user-only gap)"
+        enough = (
+            self.hb_frames >= MIN_FRAMES_PER_CHANNEL and self.user_frames >= MIN_FRAMES_PER_CHANNEL
+        )
+        if enough and self.hb_seqs & self.user_seqs and not self.gaps_hb and not self.gaps_user:
+            return "no (heartbeats and user each have their own contiguous counter; values repeat)"
         return "inconclusive (no positive evidence either way)"
+
+    def _heartbeats_fill_a_user_gap(self) -> bool:
+        return any(
+            b > a + 1 and all(s in self.hb_seqs for s in range(a + 1, b)) for a, b in self.gaps_user
+        )
 
     def snapshot_status(self) -> str:
         if not self.batches:
@@ -233,6 +247,7 @@ class _ConnStats:
         return {
             "frames": self.frames,
             "first_sequence_num": self.first_seq,
+            "gaps_all_channels": self.gaps_every,
             "gaps_combined": self.gaps_all,
             "gaps_user_only": self.gaps_user,
             "heartbeats_share_counter": self.heartbeat_sharing(),
@@ -379,7 +394,8 @@ def format_summary(summary: dict[str, Any]) -> str:
         kind = " (unscheduled reconnect)" if c.get("unscheduled") else ""
         lines += [
             f"conn {conn}{kind}: frames={c['frames']} first_sequence_num={c['first_sequence_num']}",
-            f"  gaps (heartbeats+user): {c['gaps_combined'] or 'none'}",
+            f"  gaps (all channels): {c['gaps_all_channels'] or 'none'}",
+            f"  gaps (heartbeats+user, excluding acks): {c['gaps_combined'] or 'none'}",
             f"  gaps (user only): {c['gaps_user_only'] or 'none'}",
             f"  heartbeats share counter: {c['heartbeats_share_counter']}",
             f"  snapshot batches: {c['snapshot_batches']} final batch is 50: "
@@ -634,15 +650,37 @@ async def main_async(args: argparse.Namespace) -> int:
     except FileExistsError:
         print(f"error: {out} already exists; choose another --output or pass --overwrite")
         return 2
-    print(f"recording to {out}; connecting to {config.ws_user_url}")
+    print(f"recording to {out.resolve()}; connecting to {config.ws_user_url}")
+    started = time.monotonic()
+    interrupted = False
+    cancelled: asyncio.CancelledError | None = None
     with sink:
         rec = Recorder(sink)
         try:
             await run_probe(args, rec, signer, config.ws_user_url)
+        except KeyboardInterrupt:
+            interrupted = True  # Ctrl-C is a clean stop: summary, flushed file, exit 130
+        except asyncio.CancelledError as exc:
+            # asyncio.run turns SIGINT into a cancel of this task; clean up, then propagate so a
+            # caller that cancelled us (timeout/shutdown) still sees the cancellation.
+            interrupted = True
+            cancelled = exc
         finally:
+            sink.flush()
+            if interrupted:
+                print(f"interrupted after {time.monotonic() - started:.1f}s")
             print(format_summary(rec.stats.summary()))
-    return 0
+    if cancelled is not None:
+        raise cancelled
+    return EXIT_INTERRUPTED if interrupted else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return asyncio.run(main_async(parse_args(argv)))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main_async(parse_args())))
+    sys.exit(main())

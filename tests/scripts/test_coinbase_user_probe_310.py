@@ -144,13 +144,13 @@ def test_summary_clean_shared_counter(mod: Any) -> None:
     frames = [(0.0, _frame("user", 4)), (1.0, _frame("heartbeats", 5)), (2.0, _frame("user", 6))]
     conn = mod.summarize(_records(mod, {1: frames}))["connections"][1]
     assert conn["gaps_combined"] == []
-    assert conn["heartbeats_share_counter"].startswith("shared")
+    assert conn["heartbeats_share_counter"].startswith("yes")
 
 
 def test_summary_separate_counters(mod: Any) -> None:
     frames = [(0.0, _frame("user", 1)), (1.0, _frame("heartbeats", 1)), (2.0, _frame("user", 2))]
     conn = mod.summarize(_records(mod, {0: frames}))["connections"][0]
-    assert conn["heartbeats_share_counter"].startswith("separate")
+    assert conn["heartbeats_share_counter"].startswith("no")
 
 
 def test_summary_subscriptions_and_errors(mod: Any) -> None:
@@ -348,17 +348,133 @@ def test_heartbeat_sharing_needs_interleaved_plus_one_sequence(mod: Any) -> None
     ]
     assert _updates(mod, one_switch)["heartbeats_share_counter"].startswith("inconclusive")
     interleaved = [(0.0, _frame(c, i)) for i, c in enumerate(["user", "heartbeats", "user"], 1)]
-    assert _updates(mod, interleaved)["heartbeats_share_counter"].startswith("shared")
+    assert _updates(mod, interleaved)["heartbeats_share_counter"].startswith("yes")
 
 
-def test_heartbeat_separate_when_each_type_contiguous(mod: Any) -> None:
+def test_heartbeat_no_when_each_type_has_own_overlapping_counter(mod: Any) -> None:
     frames = [
         (0.0, _frame("user", 1)),
-        (1.0, _frame("heartbeats", 10)),
+        (1.0, _frame("heartbeats", 1)),
         (2.0, _frame("user", 2)),
-        (3.0, _frame("heartbeats", 11)),
+        (3.0, _frame("heartbeats", 2)),
     ]
-    assert _updates(mod, frames)["heartbeats_share_counter"].startswith("separate")
+    assert _updates(mod, frames)["heartbeats_share_counter"].startswith("no")
+
+
+def _live_frames() -> list[tuple[float, str]]:
+    """seq0 ack, seq1 user snapshot, seq2 ack, seq3 snapshot, then heartbeats 4.. (live shape)."""
+    snap = [{"type": "snapshot", "orders": []}]
+    frames = [
+        _frame("subscriptions", 0),
+        _frame("user", 1, snap),
+        _frame("subscriptions", 2),
+        _frame("user", 3, snap),
+        *(_frame("heartbeats", s) for s in range(4, 9)),
+    ]
+    return [(float(i), raw) for i, raw in enumerate(frames)]
+
+
+def test_all_channels_gaps_count_subscription_acks(mod: Any) -> None:
+    conn = _updates(mod, _live_frames())
+    assert conn["gaps_all_channels"] == []
+    assert conn["gaps_user_only"] == [(1, 3)]
+    assert conn["first_sequence_num"] == 0
+    assert "gaps (all channels): none" in mod.format_summary({"connections": {0: conn}, **_TAIL})
+
+
+def test_heartbeats_share_counter_yes_when_heartbeats_fill_user_gap(mod: Any) -> None:
+    frames = _live_frames()
+    frames += [
+        (10.0, _frame("user", 9)),
+        (11.0, _frame("heartbeats", 10)),
+        (12.0, _frame("user", 12)),
+    ]
+    frames.insert(len(frames) - 1, (11.5, _frame("heartbeats", 11)))
+    assert _updates(mod, frames)["heartbeats_share_counter"].startswith("yes")
+
+
+def test_heartbeats_share_counter_inconclusive_when_gap_filled_only_by_acks(mod: Any) -> None:
+    conn = _updates(mod, _live_frames()[:4])
+    assert conn["gaps_all_channels"] == []
+    assert conn["heartbeats_share_counter"].startswith("unknown")
+    frames = [(0.0, _frame("user", 1)), (1.0, _frame("subscriptions", 2)), (2.0, _frame("user", 3))]
+    frames.append((3.0, _frame("heartbeats", 4)))
+    assert _updates(mod, frames)["heartbeats_share_counter"].startswith("inconclusive")
+
+
+_TAIL: dict[str, Any] = {
+    "order_updates": 0,
+    "updates_empty_client_order_id": 0,
+    "snapshot_orders_empty_client_order_id": 0,
+    "statuses": {},
+    "channels": {},
+    "subscriptions_frames": [],
+    "error_frames": [],
+    "max_idle_gap_s": 0.0,
+}
+
+
+def _patch_main(
+    mod: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exc: BaseException
+) -> Path:
+    monkeypatch.setenv("COINBASE_API_KEY_NAME", "k")
+    monkeypatch.setenv("COINBASE_API_PRIVATE_KEY", "s")
+    monkeypatch.setattr(mod, "CoinbaseJwtWsAuth", lambda *_a: FakeSigner())
+
+    async def interrupted(_args: Any, rec: Any, *_a: Any) -> None:
+        rec.inbound(0, _frame("heartbeats", 1))
+        raise exc
+
+    monkeypatch.setattr(mod, "run_probe", interrupted)
+    return tmp_path / "out.jsonl"
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), asyncio.CancelledError()])
+async def test_interrupt_is_clean_stop_with_one_summary(
+    mod: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    exc: BaseException,
+) -> None:
+    path = _patch_main(mod, monkeypatch, tmp_path, exc)
+    code = await mod.main_async(mod.parse_args(["--output", str(path)]))
+    out = capsys.readouterr().out
+    assert code == 130
+    assert out.count("=== SUMMARY ===") == 1
+    assert "interrupted after" in out
+    assert "Traceback" not in out
+    assert len(path.read_text().splitlines()) == 1  # recorder flushed and closed
+
+
+async def test_normal_completion_exits_zero_with_one_summary(
+    mod: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = _patch_main(mod, monkeypatch, tmp_path, RuntimeError("unused"))
+
+    async def done(*_a: Any) -> None:
+        return None
+
+    monkeypatch.setattr(mod, "run_probe", done)
+    assert await mod.main_async(mod.parse_args(["--output", str(path)])) == 0
+    out = capsys.readouterr().out
+    assert out.count("=== SUMMARY ===") == 1
+    assert "interrupted" not in out
+    assert f"recording to {path.resolve()}" in out
+
+
+def test_main_returns_130_when_asyncio_run_raises_keyboard_interrupt(
+    mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(coro: Any) -> int:
+        coro.close()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mod.asyncio, "run", boom)
+    assert mod.main([]) == 130
 
 
 def test_heartbeat_inconclusive_when_a_type_has_gaps(mod: Any) -> None:

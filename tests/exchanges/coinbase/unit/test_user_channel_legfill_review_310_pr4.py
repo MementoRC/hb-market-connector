@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from market_connector.protocols import LegFill
 
 _CONNECT_TARGET = "market_connector.transport.ws_base.websockets.connect"
+_WAIT_FOR_TARGET = "market_connector.exchanges.coinbase.mixins.leg_fills.asyncio.wait_for"
 _PAIR = "BTC-USD"
 _A = CoinbaseClientOrderIdLinkCodec().encode(7, 0)
 _D = Decimal
@@ -62,6 +63,7 @@ def _heartbeat(seq: int) -> dict[str, Any]:
 class _FakeRest:
     def __init__(self) -> None:
         self.status_calls: list[str] = []
+        self.filled: str = "0"  # reported filled_size of every order_status
 
     async def request(self, endpoint_name: str, **kwargs: Any) -> Response:
         if endpoint_name == "place_order":
@@ -78,8 +80,8 @@ class _FakeRest:
                     "client_order_id": oid.removeprefix("X-"),
                     "product_id": _PAIR,
                     "side": "BUY",
-                    "filled_size": "0",
-                    "average_filled_price": "0",
+                    "filled_size": self.filled,
+                    "average_filled_price": "50000" if self.filled != "0" else "0",
                     "status": "OPEN",
                 }
             }
@@ -136,6 +138,7 @@ class Rig:
         self.gateway = gateway
         self.rest = rest
         self.sockets: dict[str, list[FakeWs]] = defaultdict(list)
+        self.fills: list[LegFill] = []
 
     def connect(self, url: str, *_: Any, **__: Any) -> FakeWs:
         ws = FakeWs(url)
@@ -201,6 +204,133 @@ async def rig(secret: str) -> AsyncIterator[Rig]:
         finally:
             unsub()
             await gateway.stop()
+
+
+@pytest.fixture
+async def slow_rig(secret: str) -> AsyncIterator[Rig]:
+    """Like ``rig`` but the fast interval is also huge: only wakes cause polls."""
+    rest = _FakeRest()
+    cfg = CoinbaseConfig(
+        api_key="organizations/org-1/apiKeys/key-1",
+        secret_key=secret,
+        leg_fill_poll_interval=_RECONCILE,
+        leg_fill_reconcile_interval=_RECONCILE,
+    )
+    gateway = CoinbaseGateway(cfg)
+    gateway._rest = rest  # type: ignore[assignment]
+    gateway._ws = _FakeMarketWs()  # type: ignore[assignment]
+    gateway._started = True
+    fills: list[LegFill] = []
+    unsub = gateway.subscribe_leg_fills(fills.append)
+    the_rig = Rig(gateway, rest)
+    the_rig.fills = fills
+    with patch(_CONNECT_TARGET, AsyncMock(side_effect=the_rig.connect)):
+        try:
+            yield the_rig
+        finally:
+            unsub()
+            await gateway.stop()
+
+
+async def _sleep_interval(hub: Any) -> float:
+    """The timeout ``_sleep_or_wake`` would sleep (the wait itself is stubbed)."""
+    seen: list[float] = []
+
+    async def _fake_wait_for(awaitable: Any, timeout: float) -> None:
+        awaitable.close()
+        seen.append(timeout)
+
+    with patch(_WAIT_FOR_TARGET, _fake_wait_for):
+        await hub._sleep_or_wake()
+    return seen[0]
+
+
+def _hub_with(poll: float, reconcile: float) -> Any:
+    gateway = CoinbaseGateway(
+        CoinbaseConfig(
+            api_key="k",
+            secret_key="s",
+            leg_fill_poll_interval=poll,
+            leg_fill_reconcile_interval=reconcile,
+        )
+    )
+    return _hub(gateway)
+
+
+# 0b. sleep interval choice
+
+
+async def test_failed_poll_retries_at_the_fast_interval_even_when_healthy() -> None:
+    hub = _hub_with(poll=1.0, reconcile=30.0)
+    hub.user_links = 1
+    assert await _sleep_interval(hub) == 30.0
+
+    hub.poll_failed = True
+
+    assert await _sleep_interval(hub) == 1.0
+    assert await _sleep_interval(hub) == 30.0  # one retry only: the flag is consumed
+
+
+async def test_poll_error_sets_the_failed_flag() -> None:
+    class _Boom:
+        async def request(self, *_: Any, **__: Any) -> Response:
+            raise RuntimeError("503")
+
+    hub = _hub_with(poll=1.0, reconcile=30.0)
+    hub.gateway._rest = _Boom()
+    hub.track(_A, _xid(_A))
+    hub.stopped = True  # no poll task: drive one poll by hand
+
+    await hub._poll_leg(_A, hub.legs[_A])
+
+    assert hub.poll_failed is True
+
+
+async def test_healthy_interval_is_never_faster_than_the_fast_interval() -> None:
+    hub = _hub_with(poll=5.0, reconcile=1.0)
+    hub.user_links = 1
+
+    assert await _sleep_interval(hub) == 5.0
+
+
+async def test_product_filtered_socket_does_not_slow_the_poller(rig: Rig) -> None:
+    async with await rig.gateway.subscribe_user_leg_fills(product_ids=[_PAIR]):
+        await rig.connected()
+
+        assert _hub(rig.gateway).user_links == 0
+        await rig.place()
+        await until(lambda: len(rig.rest.status_calls) >= 3, timeout=2.0)
+
+
+async def test_unfiltered_socket_counts_as_a_healthy_link(rig: Rig) -> None:
+    async with await rig.gateway.subscribe_user_leg_fills():
+        await rig.connected()
+
+        assert _hub(rig.gateway).user_links == 1
+
+
+# 0. reconnect recovery is proven by the reconnect itself, not by the disconnect poll
+
+
+async def test_fill_after_the_disconnect_poll_is_recovered_by_the_reconnect(
+    slow_rig: Rig,
+) -> None:
+    rig = slow_rig
+    async with await rig.gateway.subscribe_user_leg_fills():
+        first = await rig.connected()
+        await rig.place()
+        await asyncio.sleep(0.2)
+        before = len(rig.rest.status_calls)
+        first.drop()
+        await until(lambda: len(rig.rest.status_calls) > before)  # the disconnect poll ran
+        assert rig.fills == []
+        rig.rest.filled = "0.5"  # filled only now, after the disconnect poll completed
+
+        second = await rig.socket(1)
+        second.push(_heartbeat(0))
+
+        await until(lambda: len(rig.fills) == 1)
+        assert rig.fills[0].cumulative_filled == _D("0.5")
 
 
 # 1. explicit disconnect drops the link

@@ -152,8 +152,9 @@ class UserOrdersMixin:
         poll of every tracked leg. An order absent from a snapshot is never terminal.
         """
         hub = _hub(self)
-        link = _Link(hub)
-        ctx = await self.subscribe_user_orders(  # type: ignore[attr-defined]
+        # A product-filtered socket covers only some legs, so it never slows the poller.
+        link = _Link(hub, covers_all=not product_ids)
+        ctx = await self.subscribe_user_orders(
             hub.on_user_event,
             product_ids=product_ids,
             on_snapshot_complete=link.snapshot_complete,
@@ -176,8 +177,9 @@ class UserOrdersMixin:
 class _Link:
     """Connected state of one user socket as seen by the LegFill hub."""
 
-    def __init__(self, hub: _LegFillHub) -> None:
+    def __init__(self, hub: _LegFillHub, *, covers_all: bool = True) -> None:
         self._hub = hub
+        self._covers_all = covers_all  # False: a product-filtered socket, not a healthy channel
         self._up = False
         self._opens = 0
 
@@ -185,14 +187,16 @@ class _Link:
         self._opens += 1
         if not self._up:
             self._up = True
-            self._hub.user_links += 1
+            if self._covers_all:
+                self._hub.user_links += 1
         if self._opens > 1:  # a reconnect may deliver no snapshot at all: reconcile now
             self._hub.reconcile_now()
 
     def dropped(self) -> None:
         if self._up:
             self._up = False
-            self._hub.user_links -= 1
+            if self._covers_all:
+                self._hub.user_links -= 1
         self._hub.reconcile_now()
 
     def snapshot_complete(self) -> None:

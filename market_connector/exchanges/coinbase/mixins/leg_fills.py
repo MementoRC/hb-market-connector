@@ -96,7 +96,8 @@ class _LegFillHub:
         self.orphans: set[asyncio.Task[None]] = set()  # drain tasks of unsubscribed subscribers
         self.stopped = False  # set by shutdown; cleared by resume
         self.wake = asyncio.Event()  # ends the poll loop's sleep early
-        self.user_links = 0  # connected user-channel sockets feeding this hub
+        self.user_links = 0  # connected user-channel sockets covering every product
+        self.poll_failed = False  # a poll of the current round failed: sleep the fast interval
         self.gap_wake_spacing = _GAP_WAKE_SPACING
         self._last_gap_wake: float | None = None
 
@@ -144,8 +145,13 @@ class _LegFillHub:
     async def _sleep_or_wake(self) -> None:
         """Sleep one poll interval; ``reconcile_now`` ends the sleep early."""
         config = self.gateway._config
-        healthy = self.user_links > 0
-        interval = config.leg_fill_reconcile_interval if healthy else config.leg_fill_poll_interval
+        fast = config.leg_fill_poll_interval
+        if self.user_links > 0 and not self.poll_failed:
+            # Healthy: slower, but never faster than the fast interval (no extra REST load).
+            interval = max(config.leg_fill_reconcile_interval, fast)
+        else:
+            interval = fast  # no covering user channel, or a poll failed: retry soon
+        self.poll_failed = False
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self.wake.wait(), interval)
 
@@ -190,6 +196,7 @@ class _LegFillHub:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self.poll_failed = True  # the next sleep uses the fast interval
             logger.warning("leg fill poll of %r failed: %r", cid, exc)
 
     # -- shared gate ---------------------------------------------------------

@@ -74,6 +74,7 @@ class UserChannelSession:
         product_ids: Sequence[str] | None = None,
         on_snapshot_complete: Callable[[], None] | None = None,
         on_gap: Callable[[int, int], None] | None = None,
+        on_open: Callable[[], None] | None = None,
     ) -> None:
         self._jwt_auth = jwt_auth
         self._decoder = decoder
@@ -81,6 +82,7 @@ class UserChannelSession:
         self._product_ids = list(product_ids) if product_ids is not None else None
         self._on_snapshot_complete = on_snapshot_complete
         self._on_gap = on_gap
+        self._on_open = on_open
         self._expected_seq: int | None = None
         self._snapshot_done = False
         self._snapshot_seen = False
@@ -107,6 +109,8 @@ class UserChannelSession:
             await ws_send(
                 await self._jwt_auth.transform_outgoing(self._frame("subscribe", channel))
             )
+        if self._on_open is not None:
+            self._safe(self._on_open, "on_open")
 
     async def transform_outgoing(self, msg: dict[str, Any]) -> dict[str, Any]:
         return await self._jwt_auth.transform_outgoing(msg)

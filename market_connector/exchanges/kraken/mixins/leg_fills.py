@@ -145,6 +145,8 @@ class _LegFillHub:
         self._track(task)
 
     def _enqueue(self, sub: _Subscriber, fill: LegFill) -> None:
+        # ``pending`` is keyed by client order id: a reused tag's fill replaces the previous
+        # placement's pending one (#344; tags must be unique per placement).
         if sub.task is None:  # idle: the fill goes in flight at once, later ones coalesce
             sub.task = asyncio.ensure_future(self._drain(sub, fill))
             self._track(sub.task)

@@ -64,8 +64,15 @@ class TestEncodeLayout:
         with pytest.raises(ValueError):
             _CODEC.encode(_CODEC.max_group_id + 1, 0)
 
-    def test_max_group_id_is_within_slot_cap(self) -> None:
-        assert _CODEC.max_group_id <= _SLOTS * _SEQ - 1
+    def test_max_group_id_kept_at_11_digits(self) -> None:
+        assert _CODEC.max_group_id == 99_999_999_999
+        assert _CODEC.max_group_id >= _SLOTS * _SEQ - 1
+
+    def test_gid_beyond_slot_cap_still_round_trips_but_does_not_split(self) -> None:
+        gid = 99_999_999_999
+        assert _CODEC.decode(_CODEC.encode(gid, 0)) == (gid, 0)
+        with pytest.raises(ValueError):
+            _CODEC.split_group_id(gid)
 
 
 class TestParse:

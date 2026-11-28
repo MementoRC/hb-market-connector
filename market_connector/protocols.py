@@ -147,12 +147,18 @@ class LegFill:
 
     Reuse window: if a tag is reused while a late-subscriber replay (#331) is pending, or
     while an async subscriber's backlog is coalescing (Coinbase: over its queue cap;
-    Kraken: whenever a callback is in flight), fills of the new placement can be merged
-    with, or masked by, the previous placement's fills. The replay floor is the previous
-    placement's cumulative, so a lower ``cumulative_filled`` from the new placement is
-    treated as a regression and dropped for that subscriber. In coalescing, the newer
-    fill of the tag replaces the older one, so the previous placement's last queued fill
-    can be skipped.
+    Kraken: whenever a callback is in flight; IB: whenever a pending fill is queued
+    behind an in-flight callback, provided the reused tag's cumulative has risen above
+    the previous placement's retained total so that ``LegFillLedger.record`` accepts it),
+    fills of the new placement can be merged with, or masked by, the previous
+    placement's fills. The replay floor is the previous placement's cumulative, so a
+    lower ``cumulative_filled`` from the new placement is treated as a regression and
+    dropped for that subscriber. In coalescing, the newer fill of the tag replaces the
+    older one, so the previous placement's last queued fill can be skipped. Coalescing
+    applies only to callbacks the hub classifies as async: Kraken recognizes coroutine
+    functions only (a callable object with ``async def __call__`` is invoked as a sync
+    callback, so its coroutines run unserialized and uncoalesced); Coinbase and IB also
+    recognize an async ``__call__``.
 
     Outside that window: Kraken and Coinbase deliver the new placement as a new, lower
     sequence (``ledger.put`` overwrites; pinned by

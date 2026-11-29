@@ -44,6 +44,12 @@ _LEG_DIGITS = 2
 _TAG_RE = re.compile(r"mcl-(?:([0-9]{11})-([0-9]{2})|(0|[1-9][0-9]*)-(0|[1-9][0-9]*))")
 
 
+def _require_int(name: str, value: object) -> None:
+    """Raise ``ValueError`` unless ``value`` is a plain ``int`` (no ``bool``/``float``)."""
+    if type(value) is not int:
+        raise ValueError(f"{name} must be an int, got {type(value).__name__}")
+
+
 class KrakenClOrdIdLinkCodec(PrefixedLinkIdCodec):
     """Encode/decode (group_id, leg_index) as a Kraken ``cl_ord_id`` (<= 18 chars).
 
@@ -79,6 +85,8 @@ class KrakenClOrdIdLinkCodec(PrefixedLinkIdCodec):
 
     def compose_group_id(self, slot: int, seq: int) -> int:
         """Return ``slot * 10**9 + seq``; ValueError unless slot in [0, 64), seq in [0, 10**9)."""
+        _require_int("slot", slot)
+        _require_int("seq", seq)
         if not 0 <= slot < SLOT_CAP:
             raise ValueError(f"slot {slot} out of range [0, {SLOT_CAP})")
         if not 0 <= seq < SEQ_RADIX:
@@ -87,6 +95,7 @@ class KrakenClOrdIdLinkCodec(PrefixedLinkIdCodec):
 
     def split_group_id(self, group_id: int) -> tuple[int, int]:
         """Return ``(slot, seq)``; ValueError unless group_id in [0, 64 * 10**9)."""
+        _require_int("group_id", group_id)
         if not 0 <= group_id < SLOT_CAP * SEQ_RADIX:
             raise ValueError(f"group_id {group_id} out of range [0, {SLOT_CAP * SEQ_RADIX})")
         return divmod(group_id, SEQ_RADIX)

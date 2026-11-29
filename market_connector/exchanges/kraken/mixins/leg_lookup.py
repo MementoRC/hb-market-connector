@@ -126,11 +126,15 @@ class LegLookupMixin:
 
         Decodes each order's ``cl_ord_id`` (canonical padded or legacy unpadded) and keeps
         those with ``gid // 10**9 == slot``; foreign ids and gids beyond the slot range are
-        ignored. Venue errors propagate.
+        ignored. Venue errors propagate. The read is a single OpenOrders plus a single
+        ClosedOrders request (``ofs`` paging is deprecated and unused), so it sees what
+        Kraken returns for those calls; callers serialize allocation per slot.
 
         Raises:
-            ValueError: If ``slot`` is outside [0, 64).
+            ValueError: If ``slot`` is not an ``int`` in [0, 64).
         """
+        if type(slot) is not int:
+            raise ValueError(f"slot must be an int, got {type(slot).__name__}")
         if not 0 <= slot < SLOT_CAP:
             raise ValueError(f"slot {slot} out of range [0, {SLOT_CAP})")
         opened = await self.get_open_orders()

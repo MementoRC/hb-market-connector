@@ -7,6 +7,7 @@ seq in [0, 10**9)); parse accepts the canonical padded form and legacy unpadded 
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -228,3 +229,36 @@ class TestMaxGidForSlot:
     async def test_slot_out_of_range_raises(self, slot: int) -> None:
         with pytest.raises(ValueError):
             await _Venue().max_gid_for_slot(slot)
+
+
+# ---------------------------------------------------------------------------
+# Full slot/seq round-trip and encode/decode error semantics (#362)
+# ---------------------------------------------------------------------------
+
+
+class TestSlotSeqEdgeRoundTrip:
+    @pytest.mark.parametrize("seq", [0, _SEQ - 1])
+    @pytest.mark.parametrize("slot", range(_SLOTS))
+    def test_every_slot_round_trips_at_seq_edges(self, slot: int, seq: int) -> None:
+        gid = _CODEC.compose_group_id(slot, seq)
+        assert _CODEC.split_group_id(gid) == (slot, seq)
+        for leg in (0, _LEG_MAX):
+            tag = _CODEC.encode(gid, leg)
+            assert len(tag) <= 18
+            assert re.fullmatch(r"mcl-\d{11}-\d{2}", tag)
+            assert _CODEC.decode(tag) == (gid, leg)
+            assert _CODEC.decode(f"mcl-{gid}-{leg}") == (gid, leg)
+
+
+class TestEncodeErrorSemantics:
+    @pytest.mark.parametrize("bad_gid", ["5", True])
+    def test_non_int_gid_raises_type_error(self, bad_gid: Any) -> None:
+        with pytest.raises(TypeError):
+            _CODEC.encode(bad_gid, 0)
+
+    def test_gid_above_max_raises_value_error(self) -> None:
+        with pytest.raises(ValueError):
+            _CODEC.encode(_CODEC.max_group_id + 1, 0)
+
+    def test_decode_garbage_returns_none(self) -> None:
+        assert _CODEC.decode("garbage") is None

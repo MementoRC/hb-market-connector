@@ -98,7 +98,9 @@ def test_tag_lengths_parsed(mod: Any) -> None:
     assert mod.parse_args(["--tag-lengths", "18,40"]).tag_lengths == [18, 40]
 
 
-@pytest.mark.parametrize("argv", [["--probe-tags"], ["--probe-tags", "--place"], ["--probe-tags", "--yes"]])
+@pytest.mark.parametrize(
+    "argv", [["--probe-tags"], ["--probe-tags", "--place"], ["--probe-tags", "--yes"]]
+)
 def test_probe_tags_requires_place_and_yes(mod: Any, argv: list[str]) -> None:
     with pytest.raises(SystemExit):
         mod.parse_args(argv)
@@ -160,9 +162,7 @@ def test_check_tag_roundtrip(mod: Any, sent: str, observed: str | None, status: 
 
 def test_check_tag_sources(mod: Any) -> None:
     sent = "mcl-" + "7" * 40
-    res = mod.check_tag_sources(
-        sent, {"open": sent, "completed": sent[:20], "executions": None}
-    )
+    res = mod.check_tag_sources(sent, {"open": sent, "completed": sent[:20], "executions": None})
     assert {k: v.status for k, v in res.items()} == {
         "open": "ok",
         "completed": "truncated",

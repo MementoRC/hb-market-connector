@@ -163,8 +163,10 @@ class LegFill:
     ``test_late_subscriber_receives_fills_of_a_reused_tag``). Interactive Brokers
     records through ``LegFillLedger.record``, which drops any fill not above the tag's
     retained cumulative, so a reused tag stays silent until it exceeds the old total;
-    only IB logs the #333 WARNING (placement id = permId). The WARNING is a guard, not a
-    tolerance mechanism.
+    IB, Kraken and Coinbase all log the #333 WARNING through ``LegFillLedger`` (placement
+    id: IB permId; Kraken ordertxid, gateway-placed claim path only; Coinbase order id).
+    The WARNING is log-only (delivery is unchanged) and a guard, not a tolerance
+    mechanism.
 
     Not fixed, by decision: the alternatives were a placement identity on ``LegFill``
     (a cross-venue protocol change) and resetting per-tag state when a placement is

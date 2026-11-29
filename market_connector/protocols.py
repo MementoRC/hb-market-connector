@@ -155,10 +155,8 @@ class LegFill:
     lower ``cumulative_filled`` from the new placement is treated as a regression and
     dropped for that subscriber. In coalescing, the newer fill of the tag replaces the
     older one, so the previous placement's last queued fill can be skipped. Coalescing
-    applies only to callbacks the hub classifies as async: Kraken recognizes coroutine
-    functions only (a callable object with ``async def __call__`` is invoked as a sync
-    callback, so its coroutines run unserialized and uncoalesced); Coinbase and IB also
-    recognize an async ``__call__``.
+    applies only to callbacks the hub classifies as async: a coroutine function or a
+    callable object with ``async def __call__`` (all venues).
 
     Outside that window: Kraken and Coinbase deliver the new placement as a new, lower
     sequence (``ledger.put`` overwrites; pinned by

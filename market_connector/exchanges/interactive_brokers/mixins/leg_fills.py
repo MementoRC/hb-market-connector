@@ -12,7 +12,12 @@ from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 from market_connector.hb_compat.logging import get_logger
-from market_connector.leg_fill_hub import LegFillLedger, ReplaySubscriber, schedule_replay
+from market_connector.leg_fill_hub import (
+    LegFillLedger,
+    ReplaySubscriber,
+    is_async_callable,
+    schedule_replay,
+)
 from market_connector.protocols import LegFill
 
 if TYPE_CHECKING:
@@ -34,9 +39,7 @@ class _Subscriber(ReplaySubscriber):
     def __init__(self, callback: Callable[[LegFill], Awaitable[None] | None]) -> None:
         super().__init__()
         self.callback = callback
-        self.is_async = inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(
-            getattr(callback, "__call__", None)  # noqa: B004 - callable object, async __call__
-        )
+        self.is_async = is_async_callable(callback)
         # key -> (fill, awaitable). For an async callback the key is the client_order_id and a
         # newer fill replaces the pending one (cumulative: the newest supersedes), so the
         # backlog is bounded by the number of tags. For a sync callback that returned an

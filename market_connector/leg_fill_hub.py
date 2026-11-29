@@ -9,6 +9,7 @@ after ``subscribe_leg_fills`` has returned.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,13 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 DEFAULT_MAX_LEG_FILLS = 4096
+
+
+def is_async_callable(callback: object) -> bool:
+    """True for a coroutine function or a callable object whose ``__call__`` is ``async def``."""
+    return inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(
+        getattr(callback, "__call__", None)  # noqa: B004 - callable object, async __call__
+    )
 
 
 class LegFillLedger:
@@ -45,16 +53,7 @@ class LegFillLedger:
     def record(self, fill: LegFill, *, placement_id: str | None = None) -> bool:
         """Keep ``fill``; True only if its cumulative rises. WARN once if placement_id changes."""
         cid = fill.client_order_id
-        if placement_id is not None:
-            known = self._placements.get(cid)
-            if known is not None and known != placement_id:
-                logger.warning(
-                    "Leg fill for %r: link tag reused across placements "
-                    "(placement %r then %r); unique tag per placement required, see #333",
-                    cid,
-                    known,
-                    placement_id,
-                )
+        self._warn_if_reused(cid, placement_id)
         previous = self._latest.get(cid)
         if previous is not None and fill.cumulative_filled <= previous.cumulative_filled:
             if placement_id is not None:
@@ -70,6 +69,26 @@ class LegFillLedger:
         if placement_id is not None and cid in self._latest:  # not if put() evicted it at once
             self._placements[cid] = placement_id
         return True
+
+    def _warn_if_reused(self, cid: str, placement_id: str | None) -> None:
+        if placement_id is None:
+            return
+        known = self._placements.get(cid)
+        if known is not None and known != placement_id:
+            logger.warning(
+                "Leg fill for %r: link tag reused across placements "
+                "(placement %r then %r); unique tag per placement required, see #333",
+                cid,
+                known,
+                placement_id,
+            )
+
+    def put_placed(self, fill: LegFill, placement_id: str | None) -> None:
+        """``put`` that also WARNs on reuse; delivery is unchanged (the caller deduped)."""
+        self._warn_if_reused(fill.client_order_id, placement_id)
+        self.put(fill)
+        if placement_id is not None and fill.client_order_id in self._latest:
+            self._placements[fill.client_order_id] = placement_id
 
     def put(self, fill: LegFill) -> None:
         """Keep ``fill`` as the latest of its leg unconditionally (caller already deduped)."""

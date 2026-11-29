@@ -155,18 +155,18 @@ class LegFill:
     lower ``cumulative_filled`` from the new placement is treated as a regression and
     dropped for that subscriber. In coalescing, the newer fill of the tag replaces the
     older one, so the previous placement's last queued fill can be skipped. Coalescing
-    applies only to callbacks the hub classifies as async: Kraken recognizes coroutine
-    functions only (a callable object with ``async def __call__`` is invoked as a sync
-    callback, so its coroutines run unserialized and uncoalesced); Coinbase and IB also
-    recognize an async ``__call__``.
+    applies only to callbacks the hub classifies as async: a coroutine function or a
+    callable object with ``async def __call__`` (all venues).
 
     Outside that window: Kraken and Coinbase deliver the new placement as a new, lower
     sequence (``ledger.put`` overwrites; pinned by
     ``test_late_subscriber_receives_fills_of_a_reused_tag``). Interactive Brokers
     records through ``LegFillLedger.record``, which drops any fill not above the tag's
     retained cumulative, so a reused tag stays silent until it exceeds the old total;
-    only IB logs the #333 WARNING (placement id = permId). The WARNING is a guard, not a
-    tolerance mechanism.
+    IB, Kraken and Coinbase all log the #333 WARNING through ``LegFillLedger`` (placement
+    id: IB permId; Kraken ordertxid, gateway-placed claim path only; Coinbase order id).
+    The WARNING is log-only (delivery is unchanged) and a guard, not a tolerance
+    mechanism.
 
     Not fixed, by decision: the alternatives were a placement identity on ``LegFill``
     (a cross-venue protocol change) and resetting per-tag state when a placement is

@@ -22,7 +22,12 @@ from market_connector.exchanges.coinbase.linked_order_codec import (
 from market_connector.exchanges.coinbase.schemas.enums import CoinbaseOrderStatus
 from market_connector.exchanges.coinbase.schemas.rest import Order
 from market_connector.hb_compat.logging import get_logger
-from market_connector.leg_fill_hub import LegFillLedger, ReplaySubscriber, schedule_replay
+from market_connector.leg_fill_hub import (
+    LegFillLedger,
+    ReplaySubscriber,
+    is_async_callable,
+    schedule_replay,
+)
 from market_connector.protocols import LegFill
 
 if TYPE_CHECKING:
@@ -70,9 +75,7 @@ class _Subscriber(ReplaySubscriber):
     def __init__(self, callback: Callable[[LegFill], Awaitable[None] | None]) -> None:
         super().__init__()
         self.callback = callback
-        self.is_async = inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(
-            getattr(callback, "__call__", None)  # noqa: B004 - callable object, async __call__
-        )
+        self.is_async = is_async_callable(callback)
         self.queue: deque[LegFill] = deque()
         self.task: asyncio.Task[None] | None = None
 
@@ -246,7 +249,8 @@ class _LegFillHub:
                 last_price=last_price,
                 timestamp=time.time(),
                 fill_id=None,
-            )
+            ),
+            order_id,
         )
 
     def _trim_known(self) -> None:
@@ -271,8 +275,9 @@ class _LegFillHub:
 
     # -- delivery ------------------------------------------------------------
 
-    def _emit(self, fill: LegFill) -> None:
-        self.ledger.put(fill)  # kept after the leg leaves ``legs``, for late subscribers
+    def _emit(self, fill: LegFill, order_id: str | None = None) -> None:
+        # kept after the leg leaves ``legs``, for late subscribers
+        self.ledger.put_placed(fill, order_id or None)
         for sub in list(self.subscribers):
             if sub.admit(fill):
                 self.deliver(sub, fill)

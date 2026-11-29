@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Any
 
 from market_connector.exchanges.kraken.mixins.leg_lookup import link_tag
 from market_connector.hb_compat.logging import get_logger
-from market_connector.leg_fill_hub import LegFillLedger, ReplaySubscriber, schedule_replay
+from market_connector.leg_fill_hub import (
+    LegFillLedger,
+    ReplaySubscriber,
+    is_async_callable,
+    schedule_replay,
+)
 from market_connector.protocols import LegFill
 
 if TYPE_CHECKING:
@@ -51,7 +56,7 @@ class _Subscriber(ReplaySubscriber):
     def __init__(self, callback: Callable[[LegFill], Awaitable[None] | None]) -> None:
         super().__init__()
         self.callback = callback
-        self.is_async = inspect.iscoroutinefunction(callback)
+        self.is_async = is_async_callable(callback)
         self.pending: OrderedDict[str, LegFill] = OrderedDict()
         self.task: asyncio.Task[None] | None = None
 
@@ -104,6 +109,7 @@ class _LegFillHub:
                 fill_id=trade_id,
             ),
             txid,
+            txid,
         )
         if table is self.active and rec.cumulative >= rec.volume:
             del self.active[txid]
@@ -112,15 +118,18 @@ class _LegFillHub:
 
     # -- delivery ------------------------------------------------------------
 
-    def emit(self, fill: LegFill, instance: str) -> None:
-        """Deliver ``fill`` if its cumulative is > 0 and exceeds the last one of ``instance``."""
+    def emit(self, fill: LegFill, instance: str, txid: str | None = None) -> None:
+        """Deliver ``fill`` if its cumulative is > 0 and exceeds the last one of ``instance``.
+
+        ``txid`` (the venue order id, when known) lets the ledger WARN on link-tag reuse.
+        """
         if fill.cumulative_filled <= 0:
             return
         previous = self.last.get(instance)
         if previous is not None and fill.cumulative_filled <= previous:
             return
         _bounded_put(self.last, instance, fill.cumulative_filled, _MAX_LAST)
-        self.ledger.put(fill)  # a tag reused by a new order instance starts afresh
+        self.ledger.put_placed(fill, txid)  # a tag reused by a new order instance starts afresh
         for sub in list(self.subscribers):
             if sub.admit(fill):
                 self.deliver(sub, fill)

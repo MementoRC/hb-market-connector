@@ -12,7 +12,9 @@ Helper API contract the implementation must provide:
 * build_probe_tags(lengths, gid=1) -> list[str]
   len(tag)==n; 18 -> canonical DECIMAL `mcl-{gid:011d}-00`; longer -> "mcl-" prefix, padded
   with [0-9a-z-] only; n < 18 raises ValueError. build_exec_time_variants(now) ->
-  list[tuple[label, time_str]], first is ("none", ""); others "%Y%m%d %H:%M:%S" strictly < now.
+  list[tuple[label, time_str]], first is ("none", ""). Every look-back window yields exactly
+  two entries at the same instant: label "<window>-sp" -> "%Y%m%d %H:%M:%S" (space form) and
+  label "<window>-hy" -> "%Y%m%d-%H:%M:%S" (hyphen form). All instants are strictly < now.
 * summarize_ages(timestamps: Sequence[datetime], now) -> AgeSummary(count, oldest_s, newest_s)
   ages in seconds as float; empty -> count 0 and both None.
 * check_tag_roundtrip(sent, observed: str | None) -> TagCheck(sent, observed, status)
@@ -194,9 +196,21 @@ def test_exec_time_variants(mod: Any) -> None:
     assert variants[0] == ("none", "")
     assert len(variants) >= 3
     assert len({label for label, _ in variants}) == len(variants)
-    for _, value in variants[1:]:
-        parsed = datetime.strptime(value, "%Y%m%d %H:%M:%S").replace(tzinfo=UTC)
-        assert parsed < NOW
+    windows: dict[str, dict[str, str]] = {}
+    for label, value in variants[1:]:
+        stem, _, fmt = label.rpartition("-")
+        assert fmt in {"sp", "hy"}, label
+        windows.setdefault(stem, {})[fmt] = value
+    assert windows
+    for stem, pair in windows.items():
+        assert set(pair) == {"sp", "hy"}, stem
+        space, hyphen = pair["sp"], pair["hy"]
+        assert re.fullmatch(r"\d{8} \d{2}:\d{2}:\d{2}", space), space
+        assert re.fullmatch(r"\d{8}-\d{2}:\d{2}:\d{2}", hyphen), hyphen
+        parsed_space = datetime.strptime(space, "%Y%m%d %H:%M:%S").replace(tzinfo=UTC)
+        parsed_hyphen = datetime.strptime(hyphen, "%Y%m%d-%H:%M:%S").replace(tzinfo=UTC)
+        assert parsed_space == parsed_hyphen, stem
+        assert parsed_space < NOW
 
 
 async def test_collect_completed_both(mod: Any) -> None:

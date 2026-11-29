@@ -9,11 +9,12 @@ import contextlib
 import os
 import sys
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple, TypedDict
 
-from ib_async import IB, Execution, Fill, Forex, MarketOrder, Trade
+from ib_async import IB, Execution, ExecutionFilter, Fill, Forex, MarketOrder, Trade
 
 T0 = time.monotonic()
 
@@ -310,11 +311,178 @@ def print_summary(
     )
 
 
+@dataclass(frozen=True)
+class AgeSummary:
+    count: int
+    oldest_s: float | None
+    newest_s: float | None
+
+
+class TagCheck(NamedTuple):
+    sent: str
+    observed: str | None
+    status: str  # ok | truncated | mangled | missing
+
+
+CANONICAL_TAG_LEN = 18
+_TAG_FILL = "0123456789abcdefghijklmnopqrstuvwxyz"
+_TIME_FMT = "%Y%m%d %H:%M:%S"
+_EXEC_LOOKBACKS = (
+    ("-1h", timedelta(hours=1)),
+    ("-1d", timedelta(days=1)),
+    ("-7d", timedelta(days=7)),
+)
+
+
+def parse_tag_lengths(text: str) -> list[int]:
+    try:
+        return [int(x) for x in text.split(",") if x.strip()]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--tag-lengths must be comma-separated ints: {text!r}"
+        ) from exc
+
+
+def build_probe_tags(lengths: Sequence[int], gid: int = 1) -> list[str]:
+    """Tags of exact lengths: 18 is canonical decimal `mcl-{gid:011d}-00`; longer extend it."""
+    base = f"mcl-{gid:011d}-00"
+    tags: list[str] = []
+    for n in lengths:
+        if n < CANONICAL_TAG_LEN:
+            raise ValueError(f"tag length must be >= {CANONICAL_TAG_LEN}, got {n}")
+        fill = (_TAG_FILL * (n // len(_TAG_FILL) + 1))[: n - CANONICAL_TAG_LEN - 1]
+        tags.append(f"{base}-{fill}" if n > CANONICAL_TAG_LEN else base)
+    return tags
+
+
+def build_exec_time_variants(now: datetime) -> list[tuple[str, str]]:
+    """ExecutionFilter.time variants: unfiltered plus look-backs before `now`."""
+    return [("none", ""), *((label, (now - d).strftime(_TIME_FMT)) for label, d in _EXEC_LOOKBACKS)]
+
+
+def select_exec_times(now: datetime, spec: str) -> list[tuple[str, str]]:
+    if spec == "all":
+        return build_exec_time_variants(now)
+    return [("none", "")] if spec == "none" else [(spec, spec)]
+
+
+def summarize_ages(timestamps: Sequence[datetime], now: datetime) -> AgeSummary:
+    ages = [(now - t).total_seconds() for t in timestamps]
+    if not ages:
+        return AgeSummary(0, None, None)
+    return AgeSummary(len(ages), max(ages), min(ages))
+
+
+def check_tag_roundtrip(sent: str, observed: str | None) -> TagCheck:
+    if not observed:
+        status = "missing"
+    elif observed == sent:
+        status = "ok"
+    elif sent.startswith(observed):
+        status = "truncated"
+    else:
+        status = "mangled"
+    return TagCheck(sent, observed, status)
+
+
+def check_tag_sources(sent: str, observed: Mapping[str, str | None]) -> dict[str, TagCheck]:
+    return {source: check_tag_roundtrip(sent, obs) for source, obs in observed.items()}
+
+
+def render_table(rows: Sequence[Mapping[str, object]]) -> str:
+    if not rows:
+        return "(no rows)"
+    cols = list(rows[0])
+    cells = [[str(r.get(c, "")) for c in cols] for r in rows]
+    widths = [max(len(c), *(len(row[i]) for row in cells)) for i, c in enumerate(cols)]
+    lines = ["  ".join(c.ljust(w) for c, w in zip(cols, widths, strict=True)).rstrip()]
+    lines += [
+        "  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)).rstrip() for row in cells
+    ]
+    return "\n".join(lines)
+
+
+async def collect_completed(ib: Any, api_only: str) -> dict[str, list[Any]]:
+    """reqCompletedOrders for apiOnly true/false/both, keyed 'true'/'false'."""
+    keys = ["true", "false"] if api_only == "both" else [api_only]
+    return {
+        k: await bounded(
+            ib.reqCompletedOrdersAsync(apiOnly=(k == "true")), f"reqCompletedOrders(apiOnly={k})"
+        )
+        for k in keys
+    }
+
+
+async def fetch_executions(ib: Any, time_str: str) -> list[Any]:
+    return await bounded(
+        ib.reqExecutionsAsync(ExecutionFilter(time=time_str)), f"reqExecutions(time={time_str!r})"
+    )
+
+
+def trade_time(t: Trade) -> datetime | None:
+    return t.log[0].time if t.log else None
+
+
+def _age_row(probe: str, stamps: list[datetime], now: datetime, total: int) -> dict[str, object]:
+    s = summarize_ages(stamps, now)
+    return {
+        "probe": probe,
+        "count": total,
+        "dated": s.count,
+        "oldest_s": "-" if s.oldest_s is None else round(s.oldest_s),
+        "newest_s": "-" if s.newest_s is None else round(s.newest_s),
+    }
+
+
+async def lookback_table(ib: Any, args: argparse.Namespace) -> list[dict[str, object]]:
+    """Look-back depth: completed orders by apiOnly and executions by ExecutionFilter.time."""
+    now = datetime.now(UTC)
+    rows: list[dict[str, object]] = []
+    for key, trades in (await collect_completed(ib, args.api_only)).items():
+        stamps = [x for x in map(trade_time, trades) if x is not None]
+        rows.append(_age_row(f"completed apiOnly={key}", stamps, now, len(trades)))
+    for label, time_str in select_exec_times(now, args.exec_time):
+        fills = await fetch_executions(ib, time_str)
+        stamps = [f.time for f in fills if f.time is not None]
+        rows.append(_age_row(f"exec time={label}", stamps, now, len(fills)))
+    return rows
+
+
+def _observed_ref(items: Sequence[Any], perm_id: int, order_of: Callable[[Any], Any]) -> str | None:
+    """orderRef of the first item whose order/execution carries `perm_id`."""
+    for item in items:
+        if perm_id != 0 and order_of(item).permId == perm_id:
+            return str(order_of(item).orderRef)
+    return None
+
+
+async def probe_tags(ib: IB, args: argparse.Namespace, account: str) -> None:
+    """Place one tiny order per tag length, then check each tag across open/completed/executions."""
+    rows: list[dict[str, object]] = []
+    for tag in build_probe_tags(args.tag_lengths):
+        sub = argparse.Namespace(**{**vars(args), "order_ref": tag})
+        live = await place_and_track(ib, sub, account)
+        perm_id = live["perm_id"]
+        open_trades = await bounded(ib.reqAllOpenOrdersAsync(), "reqAllOpenOrders")
+        completed = (await collect_completed(ib, "true"))["true"]
+        fills = await fetch_executions(ib, "")
+        observed = {
+            "open": _observed_ref(open_trades, perm_id, lambda t: t.order),
+            "completed": _observed_ref(completed, perm_id, lambda t: t.order),
+            "executions": _observed_ref(fills, perm_id, lambda f: f.execution),
+        }
+        checks = check_tag_sources(tag, observed)
+        rows.append({"len": len(tag), **{k: v.status for k, v in checks.items()}})
+    print("-- orderRef round-trip by length:")
+    print(render_table(rows))
+
+
 async def main_async(args: argparse.Namespace) -> int:
     if not args.place:
         ib = await connect(args, readonly=True)
         print(f"accounts={ib.managedAccounts()} (read-only mode, nothing placed)")
         await dump_existing(ib, args.limit)
+        print(render_table(await lookback_table(ib, args)))
         ib.disconnect()
         return 0
 
@@ -346,6 +514,9 @@ async def main_async(args: argparse.Namespace) -> int:
     print("-- reqExecutions (same connection), target:")
     for f, tag in tagged(same_fills, m.fill_perm, m.fill_ref):
         print(f"  [{tag}] {fmt_fill(f)}")
+    print(render_table(await lookback_table(ib, args)))
+    if args.probe_tags:
+        await probe_tags(ib, args, accounts[0])
 
     ib.disconnect()
     await asyncio.sleep(2)
@@ -366,7 +537,7 @@ async def main_async(args: argparse.Namespace) -> int:
     return 0
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--host", default=os.environ.get("IB_GATEWAY_HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=int(os.environ.get("IB_GATEWAY_PORT", "4002")))
@@ -381,7 +552,22 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument("--read-only", action="store_true", help="default: place nothing")
     mode.add_argument("--place", action="store_true", help="place ONE small marketable order")
     p.add_argument("--yes", action="store_true", help="skip interactive confirmation for --place")
-    return p.parse_args()
+    p.add_argument("--api-only", choices=["true", "false", "both"], default="true")
+    p.add_argument(
+        "--exec-time",
+        default="all",
+        help="ExecutionFilter.time: 'all' (variants), 'none', or 'YYYYMMDD HH:MM:SS'",
+    )
+    p.add_argument("--tag-lengths", type=parse_tag_lengths, default=[18, 32, 64, 128])
+    p.add_argument(
+        "--probe-tags",
+        action="store_true",
+        help="place one tiny order per --tag-lengths orderRef length (needs --place --yes)",
+    )
+    args = p.parse_args(argv)
+    if args.probe_tags and not (args.place and args.yes):
+        p.error("--probe-tags places orders: requires both --place and --yes")
+    return args
 
 
 if __name__ == "__main__":

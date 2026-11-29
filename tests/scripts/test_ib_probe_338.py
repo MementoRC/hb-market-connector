@@ -214,8 +214,10 @@ async def test_collect_completed_single(mod: Any) -> None:
 
 
 async def test_fetch_executions_sets_filter_time(mod: Any) -> None:
+    ib_async = pytest.importorskip("ib_async")  # fetch_executions lazily imports ExecutionFilter
     ib = FakeIB()
     assert await mod.fetch_executions(ib, "20261128 12:00:00") == ["fill"]
+    assert isinstance(ib.exec_filters[0], ib_async.ExecutionFilter)
     assert ib.exec_filters[0].time == "20261128 12:00:00"
 
 

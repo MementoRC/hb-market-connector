@@ -3,6 +3,8 @@
 Default is --read-only (places nothing). --place sends ONE small marketable order.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import contextlib
@@ -12,14 +14,17 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
-from ib_async import IB, Execution, ExecutionFilter, Fill, Forex, MarketOrder, Trade
+if TYPE_CHECKING:
+    # ib_async is imported lazily inside the functions that talk to IB, so the pure
+    # helpers stay importable (and testable) where ib_async is not installed.
+    from ib_async import IB, Execution, Fill, Forex, Trade
 
 T0 = time.monotonic()
 
-TradePred = Callable[[Trade], bool]
-FillPred = Callable[[Fill], bool]
+TradePred = Callable[["Trade"], bool]
+FillPred = Callable[["Fill"], bool]
 
 # Query labels. bounded() appends a label to TIMED_OUT when that query times out.
 EXEC_SAME_CONN = "reqExecutions (same conn)"
@@ -56,10 +61,14 @@ def make_contract(symbol: str) -> Forex:
     base, _, quote = symbol.partition(".")
     if not quote:
         raise SystemExit(f"--symbol must look like EUR.USD, got {symbol!r}")
+    from ib_async import Forex  # noqa: PLC0415 - lazy, ib_async is optional
+
     return Forex(base + quote)
 
 
 async def connect(args: argparse.Namespace, readonly: bool) -> IB:
+    from ib_async import IB  # noqa: PLC0415 - lazy, ib_async is optional
+
     ib = IB()
     await ib.connectAsync(
         args.host, args.port, clientId=args.client_id, readonly=readonly, timeout=15
@@ -120,7 +129,15 @@ async def bounded(coro: Awaitable[list[Any]], what: str, timeout: float = 30) ->
         return []
 
 
-async def place_and_track(ib: IB, args: argparse.Namespace, account: str) -> LiveState:
+async def place_and_track(
+    ib: IB,
+    args: argparse.Namespace,
+    account: str,
+    observe_open: Callable[[Trade], Awaitable[None]] | None = None,
+) -> LiveState:
+    """Place one order and track it. `observe_open` runs while the order is still working."""
+    from ib_async import MarketOrder  # noqa: PLC0415 - lazy, ib_async is optional
+
     contract = make_contract(args.symbol)
     await ib.qualifyContractsAsync(contract)
     order = MarketOrder("BUY", args.qty)
@@ -171,6 +188,16 @@ async def place_and_track(ib: IB, args: argparse.Namespace, account: str) -> Liv
     trade = ib.placeOrder(contract, order)
     print(f"[{ts()}] placed orderId={trade.order.orderId} orderRef={args.order_ref!r}")
     try:
+        if observe_open is not None:
+            # Let the order get acknowledged, then observe it while it may still be open.
+            ack_deadline = time.monotonic() + 5
+            while (
+                not trade.isDone()
+                and trade.orderStatus.status in ("", "PendingSubmit", "ApiPending")
+                and time.monotonic() < ack_deadline
+            ):
+                await asyncio.sleep(0.1)
+            await observe_open(trade)
         deadline = time.monotonic() + 60
         while not trade.isDone() and time.monotonic() < deadline:
             await asyncio.sleep(0.25)
@@ -187,6 +214,13 @@ async def place_and_track(ib: IB, args: argparse.Namespace, account: str) -> Liv
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.shield(asyncio.sleep(1))
         ib.disconnect()
+        raise
+    except Exception:
+        # Any other failure while waiting: never leave the order working.
+        if not trade.isDone():
+            print(f"[{ts()}] ERROR: cancelling order")
+            with contextlib.suppress(Exception):
+                await cancel_and_wait(ib, trade)
         raise
     finally:
         ib.execDetailsEvent -= on_exec
@@ -367,7 +401,8 @@ def select_exec_times(now: datetime, spec: str) -> list[tuple[str, str]]:
 
 
 def summarize_ages(timestamps: Sequence[datetime], now: datetime) -> AgeSummary:
-    ages = [(now - t).total_seconds() for t in timestamps]
+    # IB may hand back naive datetimes; treat them as UTC so subtraction cannot raise.
+    ages = [(now - (t if t.tzinfo else t.replace(tzinfo=UTC))).total_seconds() for t in timestamps]
     if not ages:
         return AgeSummary(0, None, None)
     return AgeSummary(len(ages), max(ages), min(ages))
@@ -406,24 +441,42 @@ async def collect_completed(ib: Any, api_only: str) -> dict[str, list[Any]]:
     """reqCompletedOrders for apiOnly true/false/both, keyed 'true'/'false'."""
     keys = ["true", "false"] if api_only == "both" else [api_only]
     return {
-        k: await bounded(
-            ib.reqCompletedOrdersAsync(apiOnly=(k == "true")), f"reqCompletedOrders(apiOnly={k})"
-        )
+        k: await bounded(ib.reqCompletedOrdersAsync(apiOnly=(k == "true")), _completed_label(k))
         for k in keys
     }
 
 
 async def fetch_executions(ib: Any, time_str: str) -> list[Any]:
+    from ib_async import ExecutionFilter  # noqa: PLC0415 - lazy, ib_async is optional
+
     return await bounded(
-        ib.reqExecutionsAsync(ExecutionFilter(time=time_str)), f"reqExecutions(time={time_str!r})"
+        ib.reqExecutionsAsync(ExecutionFilter(time=time_str)), _exec_label(time_str)
     )
 
 
-def trade_time(t: Trade) -> datetime | None:
-    return t.log[0].time if t.log else None
+def _exec_label(time_str: str) -> str:
+    return f"reqExecutions(time={time_str!r})"
 
 
-def _age_row(probe: str, stamps: list[datetime], now: datetime, total: int) -> dict[str, object]:
+def _completed_label(key: str) -> str:
+    return f"reqCompletedOrders(apiOnly={key})"
+
+
+def _age_row(
+    probe: str,
+    stamps: list[datetime],
+    now: datetime,
+    total: int,
+    timed_out: bool = False,
+) -> dict[str, object]:
+    if timed_out:  # bounded() returned its [] fallback: not a real empty response
+        return {
+            "probe": probe,
+            "count": "INCONCLUSIVE (timed out)",
+            "dated": "-",
+            "oldest_s": "-",
+            "newest_s": "-",
+        }
     s = summarize_ages(stamps, now)
     return {
         "probe": probe,
@@ -435,16 +488,23 @@ def _age_row(probe: str, stamps: list[datetime], now: datetime, total: int) -> d
 
 
 async def lookback_table(ib: Any, args: argparse.Namespace) -> list[dict[str, object]]:
-    """Look-back depth: completed orders by apiOnly and executions by ExecutionFilter.time."""
+    """Look-back depth: completed orders by apiOnly and executions by ExecutionFilter.time.
+
+    Completed orders carry no broker timestamp in ib_async (Trade.log is local and empty for
+    them), so only their count is reported; ages are reported for executions (Fill.time).
+    """
     now = datetime.now(UTC)
     rows: list[dict[str, object]] = []
+    mark = len(TIMED_OUT)
     for key, trades in (await collect_completed(ib, args.api_only)).items():
-        stamps = [x for x in map(trade_time, trades) if x is not None]
-        rows.append(_age_row(f"completed apiOnly={key}", stamps, now, len(trades)))
+        timed_out = _completed_label(key) in TIMED_OUT[mark:]
+        rows.append(_age_row(f"completed apiOnly={key}", [], now, len(trades), timed_out))
     for label, time_str in select_exec_times(now, args.exec_time):
+        mark = len(TIMED_OUT)
         fills = await fetch_executions(ib, time_str)
+        timed_out = _exec_label(time_str) in TIMED_OUT[mark:]
         stamps = [f.time for f in fills if f.time is not None]
-        rows.append(_age_row(f"exec time={label}", stamps, now, len(fills)))
+        rows.append(_age_row(f"exec time={label}", stamps, now, len(fills), timed_out))
     return rows
 
 
@@ -456,25 +516,57 @@ def _observed_ref(items: Sequence[Any], perm_id: int, order_of: Callable[[Any], 
     return None
 
 
-async def probe_tags(ib: IB, args: argparse.Namespace, account: str) -> None:
-    """Place one tiny order per tag length, then check each tag across open/completed/executions."""
+async def probe_tags(ib: IB, args: argparse.Namespace, account: str) -> bool:
+    """Place one tiny order per tag length, then check each tag across open/completed/executions.
+
+    Returns False (and stops placing) if a probe order is still active after its cancel wait.
+    """
     rows: list[dict[str, object]] = []
+    ok = True
+    open_label = "reqAllOpenOrders"
     for tag in build_probe_tags(args.tag_lengths):
         sub = argparse.Namespace(**{**vars(args), "order_ref": tag})
-        live = await place_and_track(ib, sub, account)
+        open_seen: dict[str, str | None] = {}
+        open_mark = len(TIMED_OUT)
+
+        async def observe_open(trade: Trade, open_seen: dict[str, str | None] = open_seen) -> None:
+            # Query open orders while the probe order is still working; match by orderId.
+            for t in await bounded(ib.reqAllOpenOrdersAsync(), open_label):
+                if t.order.orderId == trade.order.orderId and t.order.clientId == args.client_id:
+                    open_seen["ref"] = str(t.order.orderRef)
+                    return
+
+        live = await place_and_track(ib, sub, account, observe_open)
+        open_timed_out = open_label in TIMED_OUT[open_mark:]
         perm_id = live["perm_id"]
-        open_trades = await bounded(ib.reqAllOpenOrdersAsync(), "reqAllOpenOrders")
+        mark = len(TIMED_OUT)
         completed = (await collect_completed(ib, "true"))["true"]
         fills = await fetch_executions(ib, "")
+        new_timeouts = TIMED_OUT[mark:]
         observed = {
-            "open": _observed_ref(open_trades, perm_id, lambda t: t.order),
+            "open": open_seen.get("ref"),
             "completed": _observed_ref(completed, perm_id, lambda t: t.order),
             "executions": _observed_ref(fills, perm_id, lambda f: f.execution),
         }
         checks = check_tag_sources(tag, observed)
-        rows.append({"len": len(tag), **{k: v.status for k, v in checks.items()}})
+        statuses = {k: v.status for k, v in checks.items()}
+        if open_timed_out:
+            statuses["open"] = "inconclusive"
+        if _completed_label("true") in new_timeouts:
+            statuses["completed"] = "inconclusive"
+        if _exec_label("") in new_timeouts:
+            statuses["executions"] = "inconclusive"
+        rows.append({"len": len(tag), **statuses})
+        if not live["trade"].isDone():
+            print(
+                f"[{ts()}] STOPPING: probe order {live['order_id']} is still active after cancel; "
+                "not placing further probe orders"
+            )
+            ok = False
+            break
     print("-- orderRef round-trip by length:")
     print(render_table(rows))
+    return ok
 
 
 async def main_async(args: argparse.Namespace) -> int:
@@ -493,15 +585,29 @@ async def main_async(args: argparse.Namespace) -> int:
         print("REFUSING: account id does not start with 'D' (not a paper account)")
         ib.disconnect()
         return 2
-    print(
-        f"PLAN: BUY {args.qty} {args.symbol} MKT orderRef={args.order_ref!r} on {accounts[0]} "
-        f"@ {args.host}:{args.port} clientId={args.client_id}; wait<=60s (cancel on timeout); "
-        f"then reconnect same clientId and query completed orders + executions"
-    )
+    if args.probe_tags:
+        print(
+            f"PLAN: {len(args.tag_lengths)} tag-probe BUY {args.qty} {args.symbol} MKT orders "
+            f"(orderRef lengths {args.tag_lengths}) on {accounts[0]} @ {args.host}:{args.port} "
+            f"clientId={args.client_id}; each waits<=60s (cancel on timeout); no other order"
+        )
+    else:
+        print(
+            f"PLAN: BUY {args.qty} {args.symbol} MKT orderRef={args.order_ref!r} on {accounts[0]} "
+            f"@ {args.host}:{args.port} clientId={args.client_id}; wait<=60s (cancel on timeout); "
+            f"then reconnect same clientId and query completed orders + executions"
+        )
     if not args.yes and input("Type 'yes' to proceed: ").strip().lower() != "yes":
         print("aborted")
         ib.disconnect()
         return 1
+
+    if args.probe_tags:
+        # Tag probes place only their own orders (no extra ordinary order).
+        ok = await probe_tags(ib, args, accounts[0])
+        print(render_table(await lookback_table(ib, args)))
+        ib.disconnect()
+        return 0 if ok else 3
 
     live = await place_and_track(ib, args, accounts[0])
     trade = live["trade"]
@@ -515,8 +621,6 @@ async def main_async(args: argparse.Namespace) -> int:
     for f, tag in tagged(same_fills, m.fill_perm, m.fill_ref):
         print(f"  [{tag}] {fmt_fill(f)}")
     print(render_table(await lookback_table(ib, args)))
-    if args.probe_tags:
-        await probe_tags(ib, args, accounts[0])
 
     ib.disconnect()
     await asyncio.sleep(2)
@@ -567,6 +671,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = p.parse_args(argv)
     if args.probe_tags and not (args.place and args.yes):
         p.error("--probe-tags places orders: requires both --place and --yes")
+    # Validate before main_async can place anything.
+    if not args.tag_lengths:
+        p.error("--tag-lengths must list at least one length")
+    if any(n < CANONICAL_TAG_LEN for n in args.tag_lengths):
+        p.error(f"--tag-lengths values must be >= {CANONICAL_TAG_LEN}, got {args.tag_lengths}")
     return args
 
 

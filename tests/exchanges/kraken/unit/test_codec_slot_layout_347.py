@@ -256,6 +256,11 @@ class TestEncodeErrorSemantics:
         with pytest.raises(TypeError):
             _CODEC.encode(bad_gid, 0)
 
+    @pytest.mark.parametrize("bad_leg", ["0", True, 1.0, None])
+    def test_non_int_leg_index_raises_type_error(self, bad_leg: Any) -> None:
+        with pytest.raises(TypeError):
+            _CODEC.encode(5, bad_leg)
+
     def test_gid_above_max_raises_value_error(self) -> None:
         with pytest.raises(ValueError):
             _CODEC.encode(_CODEC.max_group_id + 1, 0)

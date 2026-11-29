@@ -70,7 +70,7 @@ class TestAccountScope:
         assert await gateway.get_leg(SYMBOL, client_order_id="1") is None
         snap = await gateway.get_leg(SYMBOL, client_order_id="2")
         assert snap is not None
-        assert snap.client_order_id == "2"
+        assert snap.client_order_id == "mcl-5-0"
 
     async def test_get_leg_by_link_tag_skips_other_accounts(self) -> None:
         gateway, _ = _build([_trade(1, account="DU2")], account="DU1")
@@ -85,7 +85,7 @@ class TestAccountScope:
 
         legs = await gateway.list_open_legs(SYMBOL)
 
-        assert {leg.client_order_id for leg in legs} == {"2"}
+        assert {leg.client_order_id for leg in legs} == {"mcl-5-1"}
 
     async def test_no_configured_account_keeps_all(self) -> None:
         gateway, _ = _build([_trade(1, account="DU2")], account=None)
@@ -117,7 +117,7 @@ class TestContractScope:
 
         legs = await gateway.list_open_legs(SYMBOL)
 
-        assert {leg.client_order_id for leg in legs} == {"2"}
+        assert {leg.client_order_id for leg in legs} == {"mcl-5-1"}
 
 
 class TestOpenOrderRefresh:

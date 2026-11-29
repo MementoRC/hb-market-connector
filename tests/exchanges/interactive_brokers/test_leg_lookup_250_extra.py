@@ -45,4 +45,4 @@ async def test_list_open_legs_includes_tagged_orders_from_other_clients() -> Non
 
     legs = await gateway.list_open_legs("AAPL", group="3")
 
-    assert {leg.client_order_id for leg in legs} == {"1", "2"}
+    assert {leg.client_order_id for leg in legs} == {"mcl-3-0", "mcl-3-1"}

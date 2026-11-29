@@ -1,6 +1,7 @@
 """LegLookupMixin: ``SupportsLegLookup`` for Interactive Brokers (#250).
 
-Link tag: the ``Order.orderRef`` string (``mcl-<group>-<leg>``). ``client_order_id`` is
+Link tag: the ``Order.orderRef`` string (``mcl-<group>-<leg>``). When it decodes,
+``client_order_id`` is the tag (#335), matching ``LegFill.client_order_id``; otherwise it is
 ``str(order.orderId)``, unique only within one API client id. A foreign or empty ``orderRef``
 is still found by ``get_leg`` (``link_tag``/``group_id`` ``None``) and excluded from
 ``list_open_legs``.
@@ -17,6 +18,11 @@ from data_type_primitives import OrderState
 
 from market_connector.exchanges.interactive_brokers.exceptions import OpenOrdersSyncError
 from market_connector.exchanges.interactive_brokers.linked_order_codec import IbOrderRefLinkCodec
+from market_connector.exchanges.interactive_brokers.order_handle import (
+    OrderHandle,
+    _effective_status,
+    is_synthetic_cancel,
+)
 from market_connector.exchanges.interactive_brokers.order_state import to_order_state
 from market_connector.protocols import LegSnapshot
 
@@ -24,6 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 _CODEC = IbOrderRefLinkCodec()
+_TERMINAL_STATUSES = frozenset({"Cancelled", "ApiCancelled", "Filled", "Inactive"})
 logger = logging.getLogger(__name__)
 
 
@@ -46,7 +53,7 @@ def _snapshot(trade: Any, transport: Any) -> LegSnapshot:
     else:
         state = to_order_state(status.status, filled)
     return LegSnapshot(
-        client_order_id=str(order.orderId),
+        client_order_id=str(order.orderId) if decoded is None else ref,
         link_tag=None if decoded is None else ref,
         state=state,
         filled=filled,
@@ -106,8 +113,10 @@ class LegLookupMixin:
 
         If both are given, ``client_order_id`` wins (same as the Coinbase and Kraken lookups).
         ``client_order_id`` is ``str(orderId)`` and only matches orders of this connection's
-        client id; ``link_tag`` matches ``orderRef`` across every client. Only trades on
-        ``target``'s contract (and the configured account, if any) are returned. Searches the
+        client id; the returned snapshot's ``client_order_id`` is the link tag when the order
+        has one, else ``str(orderId)``. ``link_tag`` matches ``orderRef`` across every client.
+        Only trades on ``target``'s contract (and the configured account, if any) are returned.
+        Searches the
         ``openTrades()`` cache, then ``reqCompletedOrdersAsync(apiOnly=True)``. Returns
         ``None`` when nothing matches or no key is given (no I/O). Raises
         ``ConnectionLostError`` when disconnected.
@@ -116,6 +125,9 @@ class LegLookupMixin:
         ``fetch_all_open_orders`` and a non-read-only connection; the link-tag path refreshes
         the open-order snapshot first. Otherwise only this client's orders are seen.
         """
+        if client_order_id and _CODEC.decode(client_order_id) is not None:
+            # A snapshot's/fill's client_order_id is the link tag (#335): resolve it by orderRef.
+            link_tag, client_order_id = client_order_id, None
         key = client_order_id or link_tag
         if not key:
             return None
@@ -154,8 +166,30 @@ class LegLookupMixin:
                 return perm is not None and t.order.permId == perm and _in_scope(t, native, account)
 
             found = _first(await transport.completed_trades(), match_perm, transport)
-            return None if found is None else replace(found, client_order_id=client_order_id)
+            if found is None:
+                return None
+            return found if found.link_tag else replace(found, client_order_id=client_order_id)
         return _first(await transport.completed_trades(), scoped, transport)
+
+    async def order_handle_for_tag(self: Any, tag: str) -> OrderHandle | None:
+        """Resolve a link tag to the still-open order's ``OrderHandle``, or ``None``.
+
+        Exists so an L3 IB ``EmulationVenue`` can implement ``cancel_leg(tag)``. ``None`` when
+        ``tag`` is not a valid link tag, no open trade has that ``orderRef``, or the match is
+        in a terminal status. Refreshes the open-order snapshot first, like ``get_leg``.
+        """
+        if _CODEC.decode(tag) is None:
+            return None
+        transport = self._transport
+        await _refresh_open_orders(transport)
+        account = transport.account
+        for trade in transport.open_trades():
+            if trade.order.orderRef != tag or (account and trade.order.account != account):
+                continue
+            if not is_synthetic_cancel(trade) and _effective_status(trade) in _TERMINAL_STATUSES:
+                continue
+            return OrderHandle.from_trade(trade, transport.client_id)
+        return None
 
     async def list_open_legs(
         self: Any, target: str, *, group: str | None = None

@@ -6,7 +6,8 @@ Contract pinned here (none of it exists yet):
   ``PrefixedLinkIdCodec`` (tag ``mcl-<group>-<leg>``, unbounded group id) carried in
   ``Order.orderRef``.
 * ``IbGatewayGateway`` satisfies ``SupportsLegLookup``.
-* ``LegSnapshot.client_order_id == str(order.orderId)``. ``get_leg(client_order_id=...)`` matches
+* ``LegSnapshot.client_order_id`` is the link tag when ``orderRef`` decodes (#335), else
+  ``str(order.orderId)``. ``get_leg(client_order_id=...)`` matches
   only orders whose ``clientId`` is this connection's client id; ``get_leg(link_tag=...)``
   matches ``orderRef`` across every client.
 * ``get_leg`` search order: ``openTrades()`` cache, then
@@ -135,7 +136,7 @@ class TestGetLegByClientOrderId:
         snap = await gateway.get_leg(SYMBOL, client_order_id="11")
 
         assert snap == LegSnapshot(
-            client_order_id="11",
+            client_order_id=_tag(5, 1),
             link_tag=_tag(5, 1),
             state=OrderState.PARTIALLY_FILLED,
             filled=_D("0.4"),
@@ -255,7 +256,7 @@ class TestGetLegByLinkTag:
         snap = await gateway.get_leg(SYMBOL, link_tag=_tag(5, 0))
 
         assert snap is not None
-        assert (snap.client_order_id, snap.link_tag, snap.group_id) == ("31", _tag(5, 0), "5")
+        assert (snap.client_order_id, snap.link_tag, snap.group_id) == (_tag(5, 0), _tag(5, 0), "5")
 
     async def test_matches_across_clients(self) -> None:
         gateway, _ = _build([_trade(32, client_id=OTHER, ref=_tag(8, 1))])
@@ -263,7 +264,7 @@ class TestGetLegByLinkTag:
         snap = await gateway.get_leg(SYMBOL, link_tag=_tag(8, 1))
 
         assert snap is not None
-        assert snap.client_order_id == "32"
+        assert snap.client_order_id == _tag(8, 1)
 
     async def test_finds_completed_leg_by_order_ref(self) -> None:
         gateway, ib = _build([], [_trade(33, ref=_tag(9, 2), status="Filled", filled=2.0)])
@@ -272,7 +273,7 @@ class TestGetLegByLinkTag:
 
         ib.reqCompletedOrdersAsync.assert_awaited_once_with(apiOnly=True)
         assert snap is not None
-        assert (snap.client_order_id, snap.state) == ("33", OrderState.FILLED)
+        assert (snap.client_order_id, snap.state) == (_tag(9, 2), OrderState.FILLED)
 
     async def test_unknown_link_tag_returns_none(self) -> None:
         gateway, _ = _build([_trade(1, ref=_tag(1, 0))], [_trade(2, ref=_tag(2, 0))])
@@ -386,22 +387,22 @@ class TestListOpenLegs:
         legs = await gateway.list_open_legs(SYMBOL)
 
         assert all(isinstance(leg, LegSnapshot) for leg in legs)
-        assert {leg.client_order_id for leg in legs} == {"1", "2", "3"}
+        assert {leg.client_order_id for leg in legs} == {_tag(5, 0), _tag(5, 1), _tag(6, 0)}
 
     async def test_snapshots_carry_state_filled_venue_id_and_group(self) -> None:
         gateway, _ = _build(self._fixture())
 
         by_id = {leg.client_order_id: leg for leg in await gateway.list_open_legs(SYMBOL)}
 
-        assert by_id["1"] == LegSnapshot(
-            client_order_id="1",
+        assert by_id[_tag(5, 0)] == LegSnapshot(
+            client_order_id=_tag(5, 0),
             link_tag=_tag(5, 0),
             state=OrderState.PARTIALLY_FILLED,
             filled=_D("0.4"),
             venue_order_id="11",
             group_id="5",
         )
-        assert (by_id["2"].state, by_id["2"].filled) == (OrderState.OPEN, _D(0))
+        assert (by_id[_tag(5, 1)].state, by_id[_tag(5, 1)].filled) == (OrderState.OPEN, _D(0))
 
     async def test_group_filter_selects_only_that_group(self) -> None:
         gateway, _ = _build(self._fixture())
@@ -409,8 +410,8 @@ class TestListOpenLegs:
         g5 = await gateway.list_open_legs(SYMBOL, group="5")
         g6 = await gateway.list_open_legs(SYMBOL, group="6")
 
-        assert {leg.client_order_id for leg in g5} == {"1", "2"}
-        assert {leg.client_order_id for leg in g6} == {"3"}
+        assert {leg.client_order_id for leg in g5} == {_tag(5, 0), _tag(5, 1)}
+        assert {leg.client_order_id for leg in g6} == {_tag(6, 0)}
 
     async def test_group_none_returns_all_linked_legs(self) -> None:
         gateway, _ = _build(self._fixture())
@@ -427,12 +428,12 @@ class TestListOpenLegs:
 
         legs = await gateway.list_open_legs("MSFT")
 
-        assert {leg.client_order_id for leg in legs} == {"7"}
+        assert {leg.client_order_id for leg in legs} == {_tag(5, 2)}
 
     async def test_completed_orders_are_never_listed_or_requested(self) -> None:
         gateway, ib = _build([_trade(1, ref=_tag(5, 0))], [_trade(2, ref=_tag(5, 1))])
 
         legs = await gateway.list_open_legs(SYMBOL)
 
-        assert {leg.client_order_id for leg in legs} == {"1"}
+        assert {leg.client_order_id for leg in legs} == {_tag(5, 0)}
         ib.reqCompletedOrdersAsync.assert_not_awaited()

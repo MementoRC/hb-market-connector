@@ -162,6 +162,9 @@ local size-increment check are pending a live survey (#182).
   so for a very old completed order that reports `filled=0` the snapshot can understate the fill).
 - `client_order_id` is the link tag, not the numeric orderId. It comes from `Execution.orderRef`,
   else the tag recorded at placement (by orderId, then by permId). Untagged orders never emit.
+  `get_leg` / `list_open_legs` snapshots carry the same tag as `client_order_id` whenever the
+  `orderRef` is a valid link tag (open and completed orders; #335); otherwise `str(orderId)`.
+  `order_handle_for_tag(tag)` resolves a tag to the open order's `OrderHandle` (or `None`).
 - Attribution of legs placed by a previous process: verified by the #319 live paper-Gateway
   probe (2026-11-26). `orderRef` and `permId` survive a client reconnect, a read from a different
   clientId, and a Gateway restart, on completed orders and executions.

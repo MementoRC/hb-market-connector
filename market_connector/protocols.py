@@ -174,9 +174,9 @@ class LegFill:
 
     Attributes:
         client_order_id: The caller-supplied link tag (e.g. ``mcl-<group>-<leg>``). On
-            Kraken and Coinbase it equals ``get_leg(...).client_order_id``; on IB the
-            snapshot's ``client_order_id`` is ``str(orderId)``, so match IB fills on
-            ``get_leg(...).link_tag`` (hb-market-connector#335). It is not what
+            every venue it equals ``get_leg(...).client_order_id`` whenever a tag exists
+            (on IB the snapshot carries the tag, not ``str(orderId)``; hb-market-connector#335).
+            It is not what
             ``place_order``/``place_bracket`` return (IB: an ``OrderHandle`` with the int
             ``orderId``; Kraken: the txid ``str``, or a ``KrakenBracket`` with the int
             userref ``entry_client_id``). Key fills on the tag you supplied. Coinbase emits

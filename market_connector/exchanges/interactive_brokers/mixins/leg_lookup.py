@@ -18,7 +18,11 @@ from data_type_primitives import OrderState
 
 from market_connector.exchanges.interactive_brokers.exceptions import OpenOrdersSyncError
 from market_connector.exchanges.interactive_brokers.linked_order_codec import IbOrderRefLinkCodec
-from market_connector.exchanges.interactive_brokers.order_handle import OrderHandle
+from market_connector.exchanges.interactive_brokers.order_handle import (
+    OrderHandle,
+    _effective_status,
+    is_synthetic_cancel,
+)
 from market_connector.exchanges.interactive_brokers.order_state import to_order_state
 from market_connector.protocols import LegSnapshot
 
@@ -121,6 +125,9 @@ class LegLookupMixin:
         ``fetch_all_open_orders`` and a non-read-only connection; the link-tag path refreshes
         the open-order snapshot first. Otherwise only this client's orders are seen.
         """
+        if client_order_id and _CODEC.decode(client_order_id) is not None:
+            # A snapshot's/fill's client_order_id is the link tag (#335): resolve it by orderRef.
+            link_tag, client_order_id = client_order_id, None
         key = client_order_id or link_tag
         if not key:
             return None
@@ -175,9 +182,13 @@ class LegLookupMixin:
             return None
         transport = self._transport
         await _refresh_open_orders(transport)
+        account = transport.account
         for trade in transport.open_trades():
-            if trade.order.orderRef == tag and trade.orderStatus.status not in _TERMINAL_STATUSES:
-                return OrderHandle.from_trade(trade)
+            if trade.order.orderRef != tag or (account and trade.order.account != account):
+                continue
+            if not is_synthetic_cancel(trade) and _effective_status(trade) in _TERMINAL_STATUSES:
+                continue
+            return OrderHandle.from_trade(trade, transport.client_id)
         return None
 
     async def list_open_legs(

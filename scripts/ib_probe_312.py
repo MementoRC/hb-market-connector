@@ -361,6 +361,7 @@ class TagCheck(NamedTuple):
 CANONICAL_TAG_LEN = 18
 _TAG_FILL = "0123456789abcdefghijklmnopqrstuvwxyz"
 _TIME_FMT = "%Y%m%d %H:%M:%S"
+_TIME_FMT_HYPHEN = "%Y%m%d-%H:%M:%S"
 _EXEC_LOOKBACKS = (
     ("-1h", timedelta(hours=1)),
     ("-1d", timedelta(days=1)),
@@ -390,8 +391,13 @@ def build_probe_tags(lengths: Sequence[int], gid: int = 1) -> list[str]:
 
 
 def build_exec_time_variants(now: datetime) -> list[tuple[str, str]]:
-    """ExecutionFilter.time variants: unfiltered plus look-backs before `now`."""
-    return [("none", ""), *((label, (now - d).strftime(_TIME_FMT)) for label, d in _EXEC_LOOKBACKS)]
+    """ExecutionFilter.time variants: unfiltered plus, per look-back, space and hyphen forms."""
+    variants = [("none", "")]
+    for label, delta in _EXEC_LOOKBACKS:
+        at = now - delta
+        variants.append((f"{label}-sp", at.strftime(_TIME_FMT)))
+        variants.append((f"{label}-hy", at.strftime(_TIME_FMT_HYPHEN)))
+    return variants
 
 
 def select_exec_times(now: datetime, spec: str) -> list[tuple[str, str]]:

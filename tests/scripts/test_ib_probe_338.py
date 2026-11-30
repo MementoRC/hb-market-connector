@@ -29,11 +29,13 @@ Helper API contract the implementation must provide:
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import re
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -255,3 +257,215 @@ def test_render_table_stable(mod: Any) -> None:
 
 def test_render_table_empty(mod: Any) -> None:
     assert mod.render_table([]) == "(no rows)"
+
+
+# --- #338 follow-ups: explicit DAY tif + --flatten ---------------------------------
+#
+# Contract for scripts/ib_probe_312.py:
+# * every order handed to ib.placeOrder (the --place order, each --probe-tags order and the
+#   flatten order) has order.tif == "DAY" set before placeOrder is called (avoids IB Error
+#   10349 "TIF set to DAY by preset", which ib_async 2.1.0 logs as Cancelled although filled).
+# * --flatten: store_true, default False, only valid with --place (rejected via parser.error
+#   with --read-only or without --place). After the placement/probe phase the script sums the
+#   net FILLED quantity of the orders placed in this run from fills/executions (BUY +, SELL -;
+#   never the requested qty) and places ONE offsetting MarketOrder for abs(net) on the same
+#   contract (SELL if net > 0, BUY if net < 0), tif DAY. Net 0 -> no flatten order. Without
+#   --flatten no offsetting order is placed. The flatten result is reported on a line
+#   containing "flatten".
+
+
+class _Event:
+    def __init__(self) -> None:
+        self.handlers: list[Any] = []
+
+    def __iadd__(self, handler: Any) -> _Event:
+        self.handlers.append(handler)
+        return self
+
+    def __isub__(self, handler: Any) -> _Event:
+        self.handlers.remove(handler)
+        return self
+
+
+class PlacingFakeIB:
+    """Fake IB for main_async. Every placed order is immediately done; fills come from `plan`.
+
+    plan[i] is the filled quantity of the i-th placed order (default: filled completely).
+    A partly filled order ends Cancelled, as after a cancel in the real probe.
+    """
+
+    def __init__(self, plan: list[float]) -> None:
+        self.plan = plan
+        self.placed: list[SimpleNamespace] = []  # contract, order, tif_at_place
+        self.fills: list[Any] = []
+        self.execDetailsEvent = _Event()  # noqa: N815
+        self.orderStatusEvent = _Event()  # noqa: N815
+        self._next_id = 100
+
+    def managedAccounts(self) -> list[str]:  # noqa: N802
+        return ["DU1234567"]
+
+    async def qualifyContractsAsync(self, *contracts: Any) -> list[Any]:  # noqa: N802
+        return list(contracts)
+
+    def placeOrder(self, contract: Any, order: Any) -> Any:  # noqa: N802
+        index = len(self.placed)
+        self.placed.append(
+            SimpleNamespace(contract=contract, order=order, tif_at_place=getattr(order, "tif", None))
+        )
+        total = float(order.totalQuantity)
+        filled = self.plan[index] if index < len(self.plan) else total
+        self._next_id += 1
+        order.orderId = self._next_id
+        order.permId = self._next_id + 1000
+        order.clientId = 958
+        trade_fills = []
+        if filled > 0:
+            execution = SimpleNamespace(
+                execId=f"e{order.orderId}",
+                orderId=order.orderId,
+                clientId=order.clientId,
+                permId=order.permId,
+                orderRef=order.orderRef,
+                side="BOT" if order.action == "BUY" else "SLD",
+                shares=filled,
+                cumQty=filled,
+                price=1.1,
+            )
+            trade_fills.append(SimpleNamespace(execution=execution, time=None, contract=contract))
+        self.fills.extend(trade_fills)
+        status = "Filled" if filled >= total else "Cancelled"
+        return SimpleNamespace(
+            order=order,
+            contract=contract,
+            fills=trade_fills,
+            orderStatus=SimpleNamespace(status=status, filled=filled, remaining=total - filled),
+            isDone=lambda: True,
+        )
+
+    def cancelOrder(self, order: Any) -> None:  # noqa: N802
+        return None
+
+    async def reqAllOpenOrdersAsync(self) -> list[Any]:  # noqa: N802
+        return []
+
+    async def reqCompletedOrdersAsync(self, apiOnly: bool = True) -> list[Any]:  # noqa: N802, N803
+        return []
+
+    async def reqExecutionsAsync(self, execFilter: Any = None) -> list[Any]:  # noqa: N802, N803
+        return list(self.fills)
+
+    def disconnect(self) -> None:
+        return None
+
+
+def _run_main(
+    mod: Any, monkeypatch: pytest.MonkeyPatch, argv: list[str], plan: list[float] | None = None
+) -> PlacingFakeIB:
+    pytest.importorskip("ib_async")  # the script builds real MarketOrder / Forex objects
+    fake = PlacingFakeIB(plan or [])
+
+    async def fake_connect(args: Any, readonly: bool) -> PlacingFakeIB:
+        return fake
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_delay: float, *_a: Any, **_k: Any) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(mod, "connect", fake_connect)
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    asyncio.run(_drive(mod, argv))
+    return fake
+
+
+async def _drive(mod: Any, argv: list[str]) -> None:
+    assert await mod.main_async(mod.parse_args(argv)) == 0
+
+
+PLACE = ["--place", "--yes"]
+PROBE = ["--place", "--yes", "--probe-tags", "--tag-lengths", "18,32,64"]
+
+
+def test_flatten_flag_parses_only_with_place(mod: Any) -> None:
+    assert mod.parse_args(PLACE).flatten is False
+    assert mod.parse_args([*PLACE, "--flatten"]).flatten is True
+    assert mod.parse_args(["--place", "--flatten"]).flatten is True
+
+
+@pytest.mark.parametrize(
+    "argv", [["--flatten"], ["--read-only", "--flatten"], ["--flatten", "--yes"]]
+)
+def test_flatten_rejected_without_place(mod: Any, argv: list[str]) -> None:
+    assert mod.parse_args(["--place", "--flatten"]).flatten is True  # flag must exist first
+    with pytest.raises(SystemExit) as exc:
+        mod.parse_args(argv)
+    assert exc.value.code == 2
+
+
+def test_place_order_has_explicit_day_tif(mod: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _run_main(mod, monkeypatch, PLACE)
+    assert [p.tif_at_place for p in fake.placed] == ["DAY"]
+
+
+def test_probe_tag_orders_have_explicit_day_tif(
+    mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _run_main(mod, monkeypatch, PROBE)
+    assert len(fake.placed) == 3
+    assert [p.tif_at_place for p in fake.placed] == ["DAY"] * 3
+
+
+def test_flatten_places_offsetting_day_market_order(
+    mod: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = _run_main(mod, monkeypatch, [*PLACE, "--flatten"], plan=[20000])
+    assert len(fake.placed) == 2
+    first, flat = fake.placed
+    assert flat.order.orderType == "MKT"
+    assert flat.order.action == "SELL"
+    assert flat.order.totalQuantity == 20000
+    assert flat.tif_at_place == "DAY"
+    assert (flat.contract.symbol, flat.contract.currency) == (
+        first.contract.symbol,
+        first.contract.currency,
+    )
+    assert "flatten" in capsys.readouterr().out.lower()
+
+
+def test_no_flatten_order_without_flag(mod: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert len(_run_main(mod, monkeypatch, PLACE, plan=[20000]).placed) == 1
+    assert len(_run_main(mod, monkeypatch, PROBE, plan=[20000, 20000, 20000]).placed) == 3
+
+
+def test_flatten_skipped_when_nothing_filled(
+    mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _run_main(mod, monkeypatch, [*PLACE, "--flatten"], plan=[0])
+    assert len(fake.placed) == 1
+    fake = _run_main(mod, monkeypatch, [*PROBE, "--flatten"], plan=[0, 0, 0])
+    assert len(fake.placed) == 3
+
+
+def test_flatten_sums_probe_orders_into_one_order(
+    mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _run_main(mod, monkeypatch, [*PROBE, "--flatten"], plan=[20000, 0, 20000])
+    assert len(fake.placed) == 4
+    flat = fake.placed[-1]
+    assert (flat.order.action, flat.order.totalQuantity) == ("SELL", 40000)
+    assert flat.tif_at_place == "DAY"
+    assert [p.tif_at_place for p in fake.placed] == ["DAY"] * 4
+
+
+def test_flatten_only_filled_part_of_partial_fill(
+    mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _run_main(mod, monkeypatch, [*PROBE, "--flatten"], plan=[20000, 7500, 0])
+    assert len(fake.placed) == 4
+    flat = fake.placed[-1]
+    assert (flat.order.action, flat.order.totalQuantity) == ("SELL", 27500)
+
+    single = _run_main(mod, monkeypatch, [*PLACE, "--flatten"], plan=[5000])
+    assert len(single.placed) == 2
+    assert single.placed[-1].order.totalQuantity == 5000

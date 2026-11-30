@@ -143,7 +143,8 @@ async def place_and_track(
     from ib_async import MarketOrder  # noqa: PLC0415 - lazy, ib_async is optional
 
     contract = make_contract(args.symbol)
-    await ib.qualifyContractsAsync(contract)
+    # Bounded: a stalled Gateway must raise TimeoutError, not hang the script.
+    await asyncio.wait_for(ib.qualifyContractsAsync(contract), 30)
     order = MarketOrder(action, args.qty if quantity is None else quantity)
     order.orderRef = args.order_ref
     order.account = account
@@ -531,30 +532,45 @@ FLATTEN_REF = "mcl-probe-flatten"
 
 def net_filled_qty(trades: Sequence[Trade]) -> float:
     """Net filled quantity over the trades' fills: BUY (BOT) positive, SELL (SLD) negative."""
-    net = 0.0
+    # IB execution corrections share the execId prefix (last dotted segment is the revision);
+    # keep only the latest revision of each execution.
+    latest: dict[str, Any] = {}
     for trade in trades:
         for fill in trade.fills:
             e = fill.execution
-            net += e.shares if e.side == "BOT" else -e.shares
-    return net
+            eid = str(e.execId)
+            key = eid.rsplit(".", 1)[0] if eid.count(".") >= 3 else eid
+            latest[key] = e
+    return float(sum(e.shares if e.side == "BOT" else -e.shares for e in latest.values()))
 
 
 async def flatten_net(
     ib: IB, args: argparse.Namespace, account: str, trades: Sequence[Trade]
-) -> None:
-    """Offset the net filled quantity of `trades` with ONE DAY market order (none if net is 0)."""
+) -> bool:
+    """Offset the net filled quantity of `trades` with ONE DAY market order (none if net is 0).
+
+    Returns True when nothing needed offsetting or the offset order filled completely.
+    """
     net = net_filled_qty(trades)
     if net == 0:
         print(f"[{ts()}] flatten skipped: net filled quantity is 0")
-        return
+        return True
     action = "SELL" if net > 0 else "BUY"
     sub = argparse.Namespace(**{**vars(args), "order_ref": FLATTEN_REF})
-    live = await place_and_track(ib, sub, account, action=action, quantity=abs(net))
+    try:
+        live = await place_and_track(ib, sub, account, action=action, quantity=abs(net))
+    except TimeoutError:
+        print(f"[{ts()}] FLATTEN FAILED: contract qualification timed out; exposure remains")
+        return False
     t = live["trade"]
     print(
         f"[{ts()}] flatten result {action} {abs(net)} {args.symbol}: "
         f"status={t.orderStatus.status} filled={t.orderStatus.filled}"
     )
+    complete = t.orderStatus.status == "Filled" and t.orderStatus.filled >= abs(net)
+    if not complete:
+        print(f"[{ts()}] FLATTEN INCOMPLETE: exposure may remain open; check the account")
+    return complete
 
 
 async def probe_tags(
@@ -643,6 +659,11 @@ async def main_async(args: argparse.Namespace) -> int:
             f"@ {args.host}:{args.port} clientId={args.client_id}; wait<=60s (cancel on timeout); "
             f"then reconnect same clientId and query completed orders + executions"
         )
+    if args.flatten:
+        print(
+            f"PLAN (--flatten): afterwards ONE extra DAY MKT order (SELL if net long, BUY if net "
+            f"short) for the net FILLED quantity, orderRef={FLATTEN_REF!r}; none if net is 0"
+        )
     if not args.yes and input("Type 'yes' to proceed: ").strip().lower() != "yes":
         print("aborted")
         ib.disconnect()
@@ -651,18 +672,25 @@ async def main_async(args: argparse.Namespace) -> int:
     if args.probe_tags:
         # Tag probes place only their own orders (no extra ordinary order).
         placed: list[Trade] = []
-        ok = await probe_tags(ib, args, accounts[0], placed)
-        if args.flatten:
-            await flatten_net(ib, args, accounts[0], placed)
+        flat_ok = True
+        try:
+            ok = await probe_tags(ib, args, accounts[0], placed)
+        finally:
+            # Also runs when a later probe step raises, so filled probes are still offset.
+            if args.flatten:
+                flat_ok = await flatten_net(ib, args, accounts[0], placed)
         print(render_table(await lookback_table(ib, args)))
         ib.disconnect()
+        if not flat_ok:
+            return 4
         return 0 if ok else 3
 
     live = await place_and_track(ib, args, accounts[0])
     trade = live["trade"]
     print(f"[{ts()}] live final: {fmt_trade(trade)}")
+    flat_ok = True
     if args.flatten:
-        await flatten_net(ib, args, accounts[0], [trade])
+        flat_ok = await flatten_net(ib, args, accounts[0], [trade])
     perm_id = live["perm_id"]
     m = match(args.order_ref, perm_id)
 
@@ -689,7 +717,7 @@ async def main_async(args: argparse.Namespace) -> int:
         print(f"  [{tag}] {fmt_fill(f)}")
 
     print_summary(args.order_ref, live, m, same_fills, trades, fills)
-    return 0
+    return 0 if flat_ok else 4
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:

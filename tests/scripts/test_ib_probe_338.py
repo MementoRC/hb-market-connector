@@ -456,6 +456,16 @@ def test_flatten_sums_probe_orders_into_one_order(
     assert [p.tif_at_place for p in fake.placed] == ["DAY"] * 4
 
 
+def test_net_filled_qty_uses_latest_execution_revision(mod: Any) -> None:
+    def fill(exec_id: str, shares: float) -> Any:
+        return SimpleNamespace(execution=SimpleNamespace(execId=exec_id, side="BOT", shares=shares))
+
+    trade = SimpleNamespace(
+        fills=[fill("0001f4e8.6a3b.01.01", 100), fill("0001f4e8.6a3b.01.02", 80)]
+    )
+    assert mod.net_filled_qty([trade]) == 80
+
+
 def test_flatten_only_filled_part_of_partial_fill(
     mod: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

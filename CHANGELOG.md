@@ -3,6 +3,13 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.12.2](https://github.com/MementoRC/hb-market-connector/compare/v0.12.1...v0.12.2) (2026-11-30)
+
+
+### Features
+
+* **#338:** IB probe look-back depth + orderRef limit probes ([#363](https://github.com/MementoRC/hb-market-connector/issues/363)) ([481d82a](https://github.com/MementoRC/hb-market-connector/commit/481d82a2eb129ceb70b6f5560bd19954f394d9ac))
+
 ## [0.12.1](https://github.com/MementoRC/hb-market-connector/compare/v0.12.0...v0.12.1) (2026-11-29)
 
 

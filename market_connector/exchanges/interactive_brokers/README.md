@@ -141,7 +141,10 @@ local size-increment check are pending a live survey (#182).
   timezone-aware. It publishes nothing to the fill/fee topics and does not touch live de-duplication.
 - IB returns executions for roughly the last 7 days (current day only on some setups); an earlier
   `since` returns fewer fills. The fee is `None` for a fill whose commission report has not arrived yet.
-- The `ExecutionFilter.time` format (`yyyymmdd-hh:mm:ss`, UTC) is pending live confirmation (#181).
+- `ExecutionFilter.time` formats confirmed on the 2026-11-30 live paper probe (ib_async 2.1.0, #338):
+  IB honours both `YYYYMMDD HH:MM:SS` and `YYYYMMDD-HH:MM:SS`. The space form was interpreted as
+  UTC, but the Gateway container TZ is likely UTC, so verify the TZ before relying on the space
+  form. Probe: `scripts/ib_probe_312.py` (`--flatten` offsets the net filled qty after `--place`).
 
 ## Per-leg fills (LegFill)
 

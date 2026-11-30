@@ -311,7 +311,9 @@ class PlacingFakeIB:
     def placeOrder(self, contract: Any, order: Any) -> Any:  # noqa: N802
         index = len(self.placed)
         self.placed.append(
-            SimpleNamespace(contract=contract, order=order, tif_at_place=getattr(order, "tif", None))
+            SimpleNamespace(
+                contract=contract, order=order, tif_at_place=getattr(order, "tif", None)
+            )
         )
         total = float(order.totalQuantity)
         filled = self.plan[index] if index < len(self.plan) else total
@@ -408,9 +410,7 @@ def test_place_order_has_explicit_day_tif(mod: Any, monkeypatch: pytest.MonkeyPa
     assert [p.tif_at_place for p in fake.placed] == ["DAY"]
 
 
-def test_probe_tag_orders_have_explicit_day_tif(
-    mod: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_probe_tag_orders_have_explicit_day_tif(mod: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _run_main(mod, monkeypatch, PROBE)
     assert len(fake.placed) == 3
     assert [p.tif_at_place for p in fake.placed] == ["DAY"] * 3
@@ -438,9 +438,7 @@ def test_no_flatten_order_without_flag(mod: Any, monkeypatch: pytest.MonkeyPatch
     assert len(_run_main(mod, monkeypatch, PROBE, plan=[20000, 20000, 20000]).placed) == 3
 
 
-def test_flatten_skipped_when_nothing_filled(
-    mod: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_flatten_skipped_when_nothing_filled(mod: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _run_main(mod, monkeypatch, [*PLACE, "--flatten"], plan=[0])
     assert len(fake.placed) == 1
     fake = _run_main(mod, monkeypatch, [*PROBE, "--flatten"], plan=[0, 0, 0])

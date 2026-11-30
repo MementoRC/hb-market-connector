@@ -1,6 +1,8 @@
 """Paper-account probe for IB issues #312, #319, #326. Uses ib_async only.
 
 Default is --read-only (places nothing). --place sends ONE small marketable order.
+--flatten (with --place) then offsets the net filled quantity of the orders placed in this run
+with ONE DAY market order (skipped if nothing filled).
 """
 
 from __future__ import annotations
@@ -134,13 +136,15 @@ async def place_and_track(
     args: argparse.Namespace,
     account: str,
     observe_open: Callable[[Trade], Awaitable[None]] | None = None,
+    action: str = "BUY",
+    quantity: float | None = None,
 ) -> LiveState:
     """Place one order and track it. `observe_open` runs while the order is still working."""
     from ib_async import MarketOrder  # noqa: PLC0415 - lazy, ib_async is optional
 
     contract = make_contract(args.symbol)
     await ib.qualifyContractsAsync(contract)
-    order = MarketOrder("BUY", args.qty)
+    order = MarketOrder(action, args.qty if quantity is None else quantity)
     order.orderRef = args.order_ref
     order.account = account
     order.tif = "DAY"
@@ -522,10 +526,44 @@ def _observed_ref(items: Sequence[Any], perm_id: int, order_of: Callable[[Any], 
     return None
 
 
-async def probe_tags(ib: IB, args: argparse.Namespace, account: str) -> bool:
+FLATTEN_REF = "mcl-probe-flatten"
+
+
+def net_filled_qty(trades: Sequence[Trade]) -> float:
+    """Net filled quantity over the trades' fills: BUY (BOT) positive, SELL (SLD) negative."""
+    net = 0.0
+    for trade in trades:
+        for fill in trade.fills:
+            e = fill.execution
+            net += e.shares if e.side == "BOT" else -e.shares
+    return net
+
+
+async def flatten_net(
+    ib: IB, args: argparse.Namespace, account: str, trades: Sequence[Trade]
+) -> None:
+    """Offset the net filled quantity of `trades` with ONE DAY market order (none if net is 0)."""
+    net = net_filled_qty(trades)
+    if net == 0:
+        print(f"[{ts()}] flatten skipped: net filled quantity is 0")
+        return
+    action = "SELL" if net > 0 else "BUY"
+    sub = argparse.Namespace(**{**vars(args), "order_ref": FLATTEN_REF})
+    live = await place_and_track(ib, sub, account, action=action, quantity=abs(net))
+    t = live["trade"]
+    print(
+        f"[{ts()}] flatten result {action} {abs(net)} {args.symbol}: "
+        f"status={t.orderStatus.status} filled={t.orderStatus.filled}"
+    )
+
+
+async def probe_tags(
+    ib: IB, args: argparse.Namespace, account: str, placed: list[Trade] | None = None
+) -> bool:
     """Place one tiny order per tag length, then check each tag across open/completed/executions.
 
     Returns False (and stops placing) if a probe order is still active after its cancel wait.
+    Trades placed are appended to `placed` when given.
     """
     rows: list[dict[str, object]] = []
     ok = True
@@ -543,6 +581,8 @@ async def probe_tags(ib: IB, args: argparse.Namespace, account: str) -> bool:
                     return
 
         live = await place_and_track(ib, sub, account, observe_open)
+        if placed is not None:
+            placed.append(live["trade"])
         open_timed_out = open_label in TIMED_OUT[open_mark:]
         perm_id = live["perm_id"]
         mark = len(TIMED_OUT)
@@ -610,7 +650,10 @@ async def main_async(args: argparse.Namespace) -> int:
 
     if args.probe_tags:
         # Tag probes place only their own orders (no extra ordinary order).
-        ok = await probe_tags(ib, args, accounts[0])
+        placed: list[Trade] = []
+        ok = await probe_tags(ib, args, accounts[0], placed)
+        if args.flatten:
+            await flatten_net(ib, args, accounts[0], placed)
         print(render_table(await lookback_table(ib, args)))
         ib.disconnect()
         return 0 if ok else 3
@@ -618,6 +661,8 @@ async def main_async(args: argparse.Namespace) -> int:
     live = await place_and_track(ib, args, accounts[0])
     trade = live["trade"]
     print(f"[{ts()}] live final: {fmt_trade(trade)}")
+    if args.flatten:
+        await flatten_net(ib, args, accounts[0], [trade])
     perm_id = live["perm_id"]
     m = match(args.order_ref, perm_id)
 
@@ -674,7 +719,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="place one tiny order per --tag-lengths orderRef length (needs --place --yes)",
     )
+    p.add_argument(
+        "--flatten",
+        action="store_true",
+        help="after placing, offset the net filled qty with ONE DAY market order (needs --place)",
+    )
     args = p.parse_args(argv)
+    if args.flatten and not args.place:
+        p.error("--flatten places an order: requires --place")
     if args.probe_tags and not (args.place and args.yes):
         p.error("--probe-tags places orders: requires both --place and --yes")
     # Validate before main_async can place anything.

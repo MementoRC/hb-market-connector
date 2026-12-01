@@ -21,7 +21,9 @@ from market_connector.testing.contract import MarketDataSubscriptionContract
 PAIR = "BTC-USDT"
 
 
-def _book(*, snapshot: bool, recv: int | None = 10, size: str = "1", pair: str = PAIR) -> OrderBookUpdate:
+def _book(
+    *, snapshot: bool, recv: int | None = 10, size: str = "1", pair: str = PAIR
+) -> OrderBookUpdate:
     return OrderBookUpdate(
         trading_pair=pair,
         bids=[(Decimal("100"), Decimal(size))],
@@ -93,12 +95,16 @@ def test_wrong_trading_pair_fails() -> None:
 
 def test_first_update_not_snapshot_fails() -> None:
     with pytest.raises(AssertionError):
-        _Contract().test_first_orderbook_update_is_snapshot([_book(snapshot=False), _book(snapshot=True)])
+        _Contract().test_first_orderbook_update_is_snapshot(
+            [_book(snapshot=False), _book(snapshot=True)]
+        )
 
 
 def test_missing_recv_ts_ns_fails() -> None:
     with pytest.raises(AssertionError):
-        _Contract().test_orderbook_recv_ts_ns_set([_book(snapshot=True), _book(snapshot=False, recv=None)])
+        _Contract().test_orderbook_recv_ts_ns_set(
+            [_book(snapshot=True), _book(snapshot=False, recv=None)]
+        )
 
 
 def test_no_orderbook_updates_fails() -> None:

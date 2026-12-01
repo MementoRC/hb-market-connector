@@ -160,7 +160,9 @@ class TestOrderBookUpdate:
         assert update.is_snapshot is True
         assert update.gap_before is True
 
-    @pytest.mark.parametrize("field", ["recv_ts_ns", "exch_ts_ns", "venue_seq", "is_snapshot", "gap_before"])
+    @pytest.mark.parametrize(
+        "field", ["recv_ts_ns", "exch_ts_ns", "venue_seq", "is_snapshot", "gap_before"]
+    )
     def test_new_fields_frozen(self, field: str) -> None:
         update = OrderBookUpdate(trading_pair="BTC-USDT", bids=[], asks=[], update_id=1)
         with pytest.raises(ValidationError):
@@ -189,7 +191,9 @@ class TestOrderBookUpdate:
 
     @pytest.mark.parametrize("field", ["recv_ts_ns", "exch_ts_ns"])
     def test_zero_timestamp_allowed(self, field: str) -> None:
-        update = OrderBookUpdate(trading_pair="BTC-USDT", bids=[], asks=[], update_id=1, **{field: 0})
+        update = OrderBookUpdate(
+            trading_pair="BTC-USDT", bids=[], asks=[], update_id=1, **{field: 0}
+        )
         assert getattr(update, field) == 0
 
     def test_docstring_documents_level_semantics(self) -> None:

@@ -16,7 +16,7 @@ from market_connector.ws_models.auth_models import PassThroughAuth
 from market_connector.ws_models.decoder import JsonEnvelopeDecoder, WsMessageKind
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from market_connector.ws_models.auth_models import SendCallable
     from market_connector.ws_models.decoder import NormalizedWsMessage
@@ -82,17 +82,16 @@ class CoinbaseMarketDecoder:
 class CoinbaseMarketAuth(PassThroughAuth):
     """Public market socket: no auth, but each (re)connect restarts sequence tracking.
 
-    ``replay_frames`` (set by the gateway) lists the subscribe frames of every open
-    subscription; they are re-sent on each new socket, before the listen loop starts. A failed
-    send fails the connect, so ``WsConnectorBase`` retries it.
+    ``replay`` (set by the gateway) re-sends the subscribe frame of every open subscription on
+    each new socket, before the listen loop starts. A failed send fails the connect, so
+    ``WsConnectorBase`` retries it.
     """
 
     def __init__(self, decoder: CoinbaseMarketDecoder) -> None:
         self._decoder = decoder
-        self.replay_frames: Callable[[], list[dict[str, Any]]] | None = None
+        self.replay: Callable[[SendCallable], Awaitable[None]] | None = None
 
     async def on_connected(self, ws_send: SendCallable) -> None:
         self._decoder.reset()
-        if self.replay_frames is not None and ws_send is not None:
-            for frame in self.replay_frames():
-                await ws_send(frame)
+        if self.replay is not None and ws_send is not None:
+            await self.replay(ws_send)

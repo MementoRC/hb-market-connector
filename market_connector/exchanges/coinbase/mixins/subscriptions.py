@@ -10,6 +10,7 @@ frame; leaving it sends the unsubscribe (best-effort) and drops the handler.
 from __future__ import annotations
 
 import contextlib
+import logging
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,7 @@ from market_connector.exchanges.coinbase.converters import (
 )
 from market_connector.exchanges.coinbase.market_stream import BOOK_CHANNEL, TRADES_CHANNEL
 from market_connector.exchanges.coinbase.schemas.ws import Level2Event, MarketTradesEvent
+from market_connector.ws_models.decoder import WsMessageKind
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -29,7 +31,26 @@ if TYPE_CHECKING:
     from market_connector.exchanges.coinbase.mixins.protocols import HasReady, HasRest, HasWs
     from market_connector.primitives import OrderBookUpdate, TradeEvent
 
+logger = logging.getLogger(__name__)
+
 _WIRE_CHANNEL = {BOOK_CHANNEL: "level2", TRADES_CHANNEL: "market_trades"}
+
+
+_Entry = tuple[str, "Callable[[dict[str, Any]], None]"]  # (product_id, handler)
+
+
+def _drain_management(ws: Any) -> None:
+    """Empty the socket's acknowledgment queue, logging rejections (it is otherwise unbounded)."""
+    queue = getattr(ws, "management_messages", None)
+    if queue is None:
+        return
+    while True:
+        try:
+            msg = queue.get_nowait()
+        except Exception:  # asyncio.QueueEmpty
+            return
+        if getattr(msg, "kind", None) == WsMessageKind.ERROR:
+            logger.warning("Coinbase market socket reported an error: %r", msg)
 
 
 class _Subscription:
@@ -41,11 +62,13 @@ class _Subscription:
         channel: str,
         product_id: str,
         handler: Callable[[dict[str, Any]], None],
+        on_enter: Callable[[], None] | None = None,
     ) -> None:
         self._host = host
         self._channel = channel
         self._product_id = product_id
         self._handler = handler
+        self._on_enter = on_enter
 
     def _frame(self, type_: str) -> dict[str, Any]:
         return {
@@ -54,38 +77,49 @@ class _Subscription:
             "channel": _WIRE_CHANNEL[self._channel],
         }
 
-    def _handlers(self) -> dict[int, Callable[[dict[str, Any]], None]]:
-        fanout: dict[str, dict[int, Callable[[dict[str, Any]], None]]]
-        fanout = vars(self._host).setdefault("_md_fanout", {})
+    def _entries(self) -> dict[int, _Entry]:
+        fanout: dict[str, dict[int, _Entry]] = vars(self._host).setdefault("_md_fanout", {})
         return fanout.setdefault(self._channel, {})
 
     async def __aenter__(self) -> None:
         ws = self._host._ws
-        handlers = self._handlers()
-        if not handlers:
+        entries = self._entries()
+        if not entries:
 
             def _fan_out(payload: dict[str, Any]) -> None:
-                for handler in list(handlers.values()):
-                    handler(payload)
+                # One failing handler must not starve the others of this frame.
+                for _product, handler in list(entries.values()):
+                    try:
+                        handler(payload)
+                    except Exception:
+                        logger.exception("Coinbase market-data handler failed")
 
             ws.subscribe(self._channel, None, _fan_out)
-        handlers[id(self)] = self._handler
+        if self._on_enter is not None:
+            self._on_enter()
+        entries[id(self)] = (self._product_id, self._handler)
         try:
             await ws.send(self._frame("subscribe"))
         except BaseException:
-            self._drop()
+            # The frame may have reached Coinbase before send failed or was cancelled.
+            await self._release()
             raise
+        _drain_management(ws)
 
     async def __aexit__(self, *_exc: object) -> None:
-        self._drop()
+        await self._release()
+        _drain_management(self._host._ws)
+
+    async def _release(self) -> None:
+        """Drop the local route; unsubscribe on the wire only for the product's last context."""
+        entries = self._entries()
+        entries.pop(id(self), None)
+        if not entries:
+            self._host._ws.unsubscribe(self._channel, None)
+        if any(product == self._product_id for product, _ in entries.values()):
+            return
         with contextlib.suppress(Exception):
             await self._host._ws.send(self._frame("unsubscribe"))
-
-    def _drop(self) -> None:
-        handlers = self._handlers()
-        handlers.pop(id(self), None)
-        if not handlers:
-            self._host._ws.unsubscribe(self._channel, None)
 
 
 class SubscriptionsMixin:
@@ -103,10 +137,17 @@ class SubscriptionsMixin:
         update_id_counter = [0]
         seen_gaps: list[int | None] = [None]
         now_ns = self._now_ns
+        decoder = getattr(self, "_ws_market_decoder", None)
+
+        def _baseline() -> None:
+            # Gaps from here on count, including ones on non-book frames before the first book
+            # frame; gaps before the subscription existed are moot.
+            if decoder is not None:
+                seen_gaps[0] = decoder.gap_count
 
         def _dispatch(payload: dict[str, Any]) -> None:
             gap_count = payload["gap_count"]
-            if seen_gaps[0] is None:  # first frame this subscription sees: earlier gaps are moot
+            if seen_gaps[0] is None:  # no decoder to baseline from: first frame seen
                 seen_gaps[0] = gap_count - (1 if payload["frame_gap"] else 0)
             exch_ts_ns = rfc3339_to_ns(payload["timestamp"])
             for evt in payload["events"]:
@@ -127,7 +168,7 @@ class SubscriptionsMixin:
                     )
                 )
 
-        return _Subscription(self, BOOK_CHANNEL, product_id, _dispatch)
+        return _Subscription(self, BOOK_CHANNEL, product_id, _dispatch, _baseline)
 
     async def subscribe_trades(
         self: HasWs & HasReady,  # type: ignore[valid-type]

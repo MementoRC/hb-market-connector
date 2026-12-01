@@ -26,7 +26,7 @@ TRADES_CHANNEL = "market_trades"
 class CoinbaseMarketDecoder:
     """Decode market frames; DATA payloads are ``{sequence_num, timestamp, events, ...}``.
 
-    ``gap_count`` is the number of sequence gaps seen on this connection (a frame whose
+    ``gap_count`` is the running number of sequence gaps seen (a frame whose
     ``sequence_num`` is not ``last + 1``; the first frame seeds the count). ``frame_gap``
     says whether the payload's own frame was one.
     """
@@ -37,9 +37,12 @@ class CoinbaseMarketDecoder:
         self._expected: int | None = None
 
     def reset(self) -> None:
-        """New connection: forget the sequence (the first frame seeds it again)."""
+        """New connection: forget the sequence (the first frame seeds it again).
+
+        ``gap_count`` keeps counting across connections so a subscription's baseline from an
+        earlier connection never masks a later gap.
+        """
         self._expected = None
-        self.gap_count = 0
 
     def decode(self, raw: dict | list | str) -> NormalizedWsMessage:
         msg = self._inner.decode(raw)

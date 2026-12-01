@@ -132,3 +132,98 @@ class TestOrderBookUpdate:
         )
         with pytest.raises(ValidationError):
             update.update_id = 99
+
+    def test_new_fields_default_for_old_style_construction(self) -> None:
+        update = OrderBookUpdate(trading_pair="BTC-USDT", bids=[], asks=[], update_id=1)
+        assert update.recv_ts_ns is None
+        assert update.exch_ts_ns is None
+        assert update.venue_seq is None
+        assert update.is_snapshot is False
+        assert update.gap_before is False
+
+    def test_new_fields_roundtrip(self) -> None:
+        update = OrderBookUpdate(
+            trading_pair="BTC-USDT",
+            bids=[(Decimal("1"), Decimal("2"))],
+            asks=[],
+            update_id=1,
+            recv_ts_ns=1_700_000_000_000_000_001,
+            exch_ts_ns=1_700_000_000_000_000_000,
+            venue_seq=777,
+            is_snapshot=True,
+            gap_before=True,
+        )
+        assert update.recv_ts_ns == 1_700_000_000_000_000_001
+        assert update.exch_ts_ns == 1_700_000_000_000_000_000
+        assert update.venue_seq == 777
+        assert update.update_id == 1  # distinct from venue_seq
+        assert update.is_snapshot is True
+        assert update.gap_before is True
+
+    @pytest.mark.parametrize("field", ["recv_ts_ns", "exch_ts_ns", "venue_seq", "is_snapshot", "gap_before"])
+    def test_new_fields_frozen(self, field: str) -> None:
+        update = OrderBookUpdate(trading_pair="BTC-USDT", bids=[], asks=[], update_id=1)
+        with pytest.raises(ValidationError):
+            setattr(update, field, 5)
+
+    def test_zero_size_level_allowed_as_delete(self) -> None:
+        update = OrderBookUpdate(
+            trading_pair="BTC-USDT",
+            bids=[(Decimal("100"), Decimal("0"))],
+            asks=[],
+            update_id=1,
+        )
+        assert update.bids[0][1] == Decimal("0")
+
+    @pytest.mark.parametrize("side", ["bids", "asks"])
+    def test_negative_size_rejected(self, side: str) -> None:
+        levels = {"bids": [], "asks": []}
+        levels[side] = [(Decimal("100"), Decimal("-1"))]
+        with pytest.raises(ValidationError):
+            OrderBookUpdate(trading_pair="BTC-USDT", update_id=1, **levels)
+
+    @pytest.mark.parametrize("field", ["recv_ts_ns", "exch_ts_ns"])
+    def test_negative_timestamp_rejected(self, field: str) -> None:
+        with pytest.raises(ValidationError):
+            OrderBookUpdate(trading_pair="BTC-USDT", bids=[], asks=[], update_id=1, **{field: -1})
+
+    @pytest.mark.parametrize("field", ["recv_ts_ns", "exch_ts_ns"])
+    def test_zero_timestamp_allowed(self, field: str) -> None:
+        update = OrderBookUpdate(trading_pair="BTC-USDT", bids=[], asks=[], update_id=1, **{field: 0})
+        assert getattr(update, field) == 0
+
+    def test_docstring_documents_level_semantics(self) -> None:
+        doc = (OrderBookUpdate.__doc__ or "").lower()
+        assert "absolute" in doc
+        assert "snapshot" in doc
+
+
+class TestTradeEventTimestamps:
+    @staticmethod
+    def _make(**extra: int) -> TradeEvent:
+        return TradeEvent(
+            exchange_trade_id="t1",
+            trading_pair="BTC-USDT",
+            price=Decimal("1"),
+            amount=Decimal("1"),
+            side=TradeType.BUY,
+            timestamp=1.5,
+            **extra,
+        )
+
+    def test_defaults_for_old_style_construction(self) -> None:
+        trade = self._make()
+        assert trade.recv_ts_ns is None
+        assert trade.exch_ts_ns is None
+        assert trade.timestamp == 1.5
+
+    def test_ns_fields_roundtrip(self) -> None:
+        trade = self._make(recv_ts_ns=2, exch_ts_ns=1)
+        assert trade.recv_ts_ns == 2
+        assert trade.exch_ts_ns == 1
+
+    @pytest.mark.parametrize("field", ["recv_ts_ns", "exch_ts_ns"])
+    def test_frozen(self, field: str) -> None:
+        trade = self._make()
+        with pytest.raises(ValidationError):
+            setattr(trade, field, 5)

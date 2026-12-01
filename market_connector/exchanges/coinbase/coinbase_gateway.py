@@ -9,6 +9,10 @@ from data_type_primitives.common import OrderType
 from market_connector.capabilities import OrderCapabilities
 from market_connector.exchanges.coinbase.endpoints import ENDPOINT_REGISTRY
 from market_connector.exchanges.coinbase.factory import coinbase_signer_factory
+from market_connector.exchanges.coinbase.market_stream import (
+    CoinbaseMarketAuth,
+    CoinbaseMarketDecoder,
+)
 from market_connector.exchanges.coinbase.mixins.accounts import AccountsMixin
 from market_connector.exchanges.coinbase.mixins.leg_fills import (
     LegFillsMixin,
@@ -31,7 +35,6 @@ from market_connector.exchanges.coinbase.transport import CoinbaseRestClient
 from market_connector.rate_limits.limiter import limiter_from_flat_spec
 from market_connector.symbols.mapper import IdentityMapper
 from market_connector.transport.ws_base import WsConnectorBase
-from market_connector.ws_models.auth_models import PassThroughAuth
 from market_connector.ws_models.decoder import JsonEnvelopeDecoder
 
 if TYPE_CHECKING:
@@ -72,7 +75,8 @@ class CoinbaseGateway(
         # WsConnectorBase.send(); the subscriptions mixin registers handlers directly.
         # PerMessageSignAuth wiring is deferred to a follow-up task once the
         # Coinbase WS JWT-signing spec is formalised.
-        self._ws_auth = PassThroughAuth()
+        self._ws_market_decoder = CoinbaseMarketDecoder()
+        self._ws_auth = CoinbaseMarketAuth(self._ws_market_decoder)
         self._endpoints = ENDPOINT_REGISTRY
         self._rest = CoinbaseRestClient(
             base_url=config.base_url,
@@ -85,7 +89,7 @@ class CoinbaseGateway(
         self._ws = WsConnectorBase(
             url=config.ws_url,
             ws_auth=self._ws_auth,
-            decoder=self._ws_decoder,
+            decoder=self._ws_market_decoder,
             heartbeat_interval=30.0,
             reconnect_delay=1.0,
             max_reconnect_delay=60.0,

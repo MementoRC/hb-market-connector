@@ -92,16 +92,17 @@ class TestGapBaselines:
         out: list[OrderBookUpdate] = []
         async with await rig.gw.subscribe_orderbook(PAIR, out.append):
             rig.push(l2(1, "snapshot", SNAP))
-            rig.push(l2(3, "update", [("bid", "50000.00", "2")]))  # gap #1
-            rig.push(l2(4, "update", [("bid", "50000.00", "3")]))
-            await until(lambda: len(out) >= 3)
+            # superseded by #373: in-session gap triggers resync
+            rig.push(l2(3, "update", [("bid", "50000.00", "2")]))  # gap #1: dropped, resync
+            rig.push(l2(4, "snapshot", SNAP))  # resync snapshot
+            await until(lambda: len(out) >= 2)
             # New connection: the auth hook restarts sequence tracking.
             await rig.gw._ws_auth.on_connected(None)  # type: ignore[arg-type]
             rig.push(heartbeat(1))
             rig.push(heartbeat(3))  # gap on the new connection, seen on a non-book frame
             rig.push(l2(4, "snapshot", SNAP))
-            await until(lambda: len(out) >= 4)
-        assert out[3].gap_before is True
+            await until(lambda: len(out) >= 3)
+        assert out[2].gap_before is True
 
 
 class TestAckHousekeeping:

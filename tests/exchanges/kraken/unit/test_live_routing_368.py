@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from market_connector.primitives import OrderBookUpdate, TradeEvent
 from tests.exchanges.kraken.unit.stream_helpers import (
     PAIR,
     SNAP_ASKS,
@@ -28,6 +27,8 @@ from tests.exchanges.kraken.unit.test_private_ws_274 import Rig, open_rig, until
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from market_connector.primitives import OrderBookUpdate, TradeEvent
 
 _FIXTURES = Path(__file__).parent.parent / "fixtures" / "ws"
 

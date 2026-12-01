@@ -220,8 +220,12 @@ class TestOrderBookUpdates:
 
     async def test_volumes_are_absolute_so_repeated_updates_keep_checksum_valid(self) -> None:
         _, ws, feed, out = await self._open()
-        ws.deliver("book-25", PAIR, feed.update(asks=[["5541.30000", "3.00000000", "1534614255.1"]]))
-        ws.deliver("book-25", PAIR, feed.update(asks=[["5541.30000", "1.00000000", "1534614256.2"]]))
+        ws.deliver(
+            "book-25", PAIR, feed.update(asks=[["5541.30000", "3.00000000", "1534614255.1"]])
+        )
+        ws.deliver(
+            "book-25", PAIR, feed.update(asks=[["5541.30000", "1.00000000", "1534614256.2"]])
+        )
         await settle()
         assert len(out) == 3
         assert out[2].asks == [(D("5541.30000"), D("1.00000000"))]
@@ -259,7 +263,9 @@ class TestChecksum:
         bids = [[f"{5000 - i}.00000", "2.00000000", "1534614000.2"] for i in range(12)]
         ws.deliver(feed.channel, PAIR, feed.snapshot(asks, bids))
         # delete best ask: the former 11th level enters the checksummed top 10
-        ws.deliver(feed.channel, PAIR, feed.update(asks=[["6000.00000", "0.00000000", "1534614001.1"]]))
+        ws.deliver(
+            feed.channel, PAIR, feed.update(asks=[["6000.00000", "0.00000000", "1534614001.1"]])
+        )
         await settle()
         assert len(out) == 3
         assert all(isinstance(u, OrderBookUpdate) for u in out)
@@ -304,7 +310,9 @@ class TestChecksum:
         assert resnap.is_snapshot is True
         assert resnap.gap_before is True
         # after the resync snapshot the stream flows again, gap flag cleared
-        ws.deliver(feed.channel, PAIR, feed.update(bids=[["5541.20000", "9.00000000", "1534614310.1"]]))
+        ws.deliver(
+            feed.channel, PAIR, feed.update(bids=[["5541.20000", "9.00000000", "1534614310.1"]])
+        )
         await settle()
         assert len(out) == 3
         assert out[2].is_snapshot is False

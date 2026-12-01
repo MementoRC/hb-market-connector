@@ -1,6 +1,8 @@
 """Tests for market_connector.exchanges.coinbase.converters — pure conversion functions."""
 
+import json
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +30,8 @@ from market_connector.exchanges.coinbase.schemas.rest import (
 )
 from market_connector.exchanges.coinbase.schemas.ws import Level2Event, Level2Update, MarketTrade
 from market_connector.primitives import OrderType, TradeType
+
+FIXTURES = Path(__file__).parent.parent / "fixtures" / "ws"
 
 
 def test_to_exchange_pair_passthrough():
@@ -214,6 +218,14 @@ def test_to_orderbook_update():
     assert upd.bids == [(Decimal("50000"), Decimal("0.5"))]
     assert upd.asks == [(Decimal("50001"), Decimal("0.3"))]
     assert upd.update_id == 42
+    assert upd.is_snapshot is False
+
+
+def test_to_orderbook_update_snapshot_event_flagged_snapshot():
+    raw = json.loads((FIXTURES / "level2_snapshot.json").read_text())
+    evt = Level2Event.model_validate(raw["events"][0])
+    assert evt.type == "snapshot"
+    assert to_orderbook_update(evt, update_id=1).is_snapshot is True
 
 
 # ---------------------------------------------------------------------------

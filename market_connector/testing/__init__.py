@@ -2,6 +2,7 @@
 
 from market_connector.testing.contract import (
     GatewayContractTestBase,
+    MarketDataSubscriptionContract,
     RateLimitConformance,
     SignerConformance,
     SymbolMapperConformance,
@@ -12,6 +13,7 @@ from market_connector.testing.mock_transport import MockRestClient, MockWsClient
 
 __all__ = [
     "GatewayContractTestBase",
+    "MarketDataSubscriptionContract",
     "MockRestClient",
     "MockWsClient",
     "SignerConformance",

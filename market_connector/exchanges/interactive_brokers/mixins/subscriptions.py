@@ -80,7 +80,16 @@ class SubscriptionsMixin:
                 # Late import to avoid circular dep.
                 from market_connector.primitives import OrderBookUpdate  # noqa: PLC0415
 
-                callback(OrderBookUpdate(trading_pair=label, bids=bids, asks=asks, update_id=0))
+                # Each delivery is the full current book, so it replaces consumer state.
+                callback(
+                    OrderBookUpdate(
+                        trading_pair=label,
+                        bids=bids,
+                        asks=asks,
+                        update_id=0,
+                        is_snapshot=True,
+                    )
+                )
             except Exception:
                 _log.warning(
                     "Exception in subscribe_orderbook callback for %s", label, exc_info=True

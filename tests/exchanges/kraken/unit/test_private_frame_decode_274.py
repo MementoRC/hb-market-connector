@@ -68,7 +68,7 @@ class TestPublicFramesUnchanged:
         assert msg.kind is WsMessageKind.DATA
         assert msg.channel == "book-25"
         assert msg.pair == "XBT/USD"
-        assert msg.payload == raw[1]
+        assert msg.payload == raw
 
     def test_trade_still_routes_by_channel_and_pair(self) -> None:
         raw = _load("trade_event.json")
@@ -76,7 +76,7 @@ class TestPublicFramesUnchanged:
         assert msg.kind is WsMessageKind.DATA
         assert msg.channel == "trade"
         assert msg.pair == "XBT/USD"
-        assert msg.payload == raw[1]
+        assert msg.payload == raw
 
     def test_ack_and_control_frames_still_classified(self) -> None:
         ack = KRAKEN_WS_DECODER.decode(_load("subscribe_ack.json"))

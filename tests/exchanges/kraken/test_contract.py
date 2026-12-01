@@ -141,7 +141,7 @@ class TestKrakenContractConformance:
             kind=WsMessageKind.DATA,
             channel="book-25",
             pair="XBT/USD",
-            payload=book_snapshot_raw[1],
+            payload=book_snapshot_raw,
             error=None,
         )
         # trade_event: [0, [...], "trade", "XBT/USD"]
@@ -149,7 +149,7 @@ class TestKrakenContractConformance:
             kind=WsMessageKind.DATA,
             channel="trade",
             pair="XBT/USD",
-            payload=trade_event_raw[1],
+            payload=trade_event_raw,
             error=None,
         )
 

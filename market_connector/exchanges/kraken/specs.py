@@ -319,8 +319,13 @@ class KrakenWsDecoder:
         if isinstance(raw, list) and self._is_private_frame(raw):
             return self._decode_private(raw)
 
-        # Public array frames → delegate to inner decoder
-        return self._inner.decode(raw)
+        # Public array frames → inner decoder for channel/pair, but handlers need the full frame
+        msg = self._inner.decode(raw)
+        if isinstance(raw, list) and msg.kind is WsMessageKind.DATA:
+            return NormalizedWsMessage(
+                kind=msg.kind, channel=msg.channel, pair=msg.pair, payload=raw, error=msg.error
+            )
+        return msg
 
     @staticmethod
     def _is_private_frame(raw: list) -> bool:

@@ -129,6 +129,20 @@ class TestSubscribeOrderbook:
         assert list(received[0].asks) == list(book.asks)
 
     @pytest.mark.asyncio
+    async def test_every_update_is_flagged_snapshot(self) -> None:
+        """#368: IB delivers the full current book each time, so updates must replace state."""
+        host = ConcreteSubscriptionsHost()
+        received = []
+        book = DepthBook(bids=((Decimal("150.0"), Decimal("100")),), asks=())
+
+        async with host.subscribe_orderbook("AAPL-USD", received.append):
+            host._transport._ticker.updateEvent(book)
+            host._transport._ticker.updateEvent(book)
+
+        assert len(received) == 2
+        assert all(u.is_snapshot for u in received)
+
+    @pytest.mark.asyncio
     async def test_handle_closed_on_normal_exit(self) -> None:
         host = ConcreteSubscriptionsHost()
 

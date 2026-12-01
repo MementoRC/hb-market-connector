@@ -135,6 +135,7 @@ def to_orderbook_update(event: Level2Event, update_id: int) -> OrderBookUpdate:
         bids=bids,
         asks=asks,
         update_id=update_id,
+        is_snapshot=event.type == "snapshot",
     )
 
 

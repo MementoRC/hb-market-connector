@@ -76,7 +76,7 @@ def _run_all(books: list[Any], trades: list[Any], pair: str = PAIR) -> None:
     c.test_first_orderbook_update_is_snapshot(books)
     c.test_orderbook_recv_ts_ns_set(books)
     c.test_orderbook_level_sizes_non_negative(books)
-    c.test_trades_are_typed(trades)
+    c.test_trades_are_typed(trades, pair)
 
 
 def test_conforming_outputs_pass() -> None:
@@ -122,10 +122,34 @@ def test_negative_level_size_fails() -> None:
 
 def test_trade_wrong_type_fails() -> None:
     with pytest.raises(AssertionError):
-        _Contract().test_trades_are_typed([_trade(), {"price": 1}])
+        _Contract().test_trades_are_typed([_trade(), {"price": 1}], PAIR)
 
 
 def test_trade_side_not_buy_sell_fails() -> None:
     bad = _trade().model_copy(update={"side": "HOLD"})
     with pytest.raises(AssertionError):
-        _Contract().test_trades_are_typed([bad])
+        _Contract().test_trades_are_typed([bad], PAIR)
+
+
+def test_trade_wrong_pair_fails() -> None:
+    bad = _trade().model_copy(update={"trading_pair": "ETH-USDT"})
+    with pytest.raises(AssertionError):
+        _Contract().test_trades_are_typed([bad], PAIR)
+
+
+def test_trade_missing_recv_ts_ns_fails() -> None:
+    bad = _trade().model_copy(update={"recv_ts_ns": None})
+    with pytest.raises(AssertionError):
+        _Contract().test_trades_are_typed([bad], PAIR)
+
+
+def test_trade_non_int_recv_ts_ns_fails() -> None:
+    bad = _trade().model_copy(update={"recv_ts_ns": 1.5})
+    with pytest.raises(AssertionError):
+        _Contract().test_trades_are_typed([bad], PAIR)
+
+
+def test_empty_trade_stream_fails() -> None:
+    """A venue that emitted no trades must not pass vacuously."""
+    with pytest.raises(AssertionError):
+        _Contract().test_trades_are_typed([], PAIR)

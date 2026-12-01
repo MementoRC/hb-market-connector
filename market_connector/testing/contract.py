@@ -73,10 +73,17 @@ class MarketDataSubscriptionContract:
             for price, size in [*update.bids, *update.asks]:
                 assert size >= 0, f"negative size {size} at price {price}"
 
-    def test_trades_are_typed(self, trade_events: list[Any]) -> None:
+    def test_trades_are_typed(self, trade_events: list[Any], trading_pair: str) -> None:
+        assert trade_events, "no trade events were emitted"
         for trade in trade_events:
             assert isinstance(trade, TradeEvent), f"not a TradeEvent: {type(trade)!r}"
+            assert trade.trading_pair == trading_pair, (
+                f"trade trading_pair {trade.trading_pair!r} != {trading_pair!r}"
+            )
             assert trade.side in (TradeType.BUY, TradeType.SELL), f"bad trade side: {trade.side!r}"
+            assert isinstance(trade.recv_ts_ns, int) and not isinstance(trade.recv_ts_ns, bool), (
+                f"trade recv_ts_ns must be an int, got {trade.recv_ts_ns!r}"
+            )
 
 
 class GatewayContractTestBase:

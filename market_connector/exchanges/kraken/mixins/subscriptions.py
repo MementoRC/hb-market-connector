@@ -423,11 +423,11 @@ class SubscriptionsMixin:
             normalized = KRAKEN_WS_DECODER.decode(raw)
             if normalized.kind != WsMessageKind.DATA:
                 return
-            # Kraken book-snapshot payload is always a dict; guard the list arm
-            # for mypy (NormalizedWsMessage.payload is typed as dict | list).
-            if not isinstance(normalized.payload, dict):
+            # normalized.payload is the full array frame; the book-snapshot dict is raw[1].
+            frame = normalized.payload
+            if not isinstance(frame, list) or not isinstance(frame[1], dict):
                 return
-            callback(BookSnapshot.from_payload(normalized.payload))
+            callback(BookSnapshot.from_payload(frame[1]))
 
         @asynccontextmanager
         async def _ctx() -> AsyncGenerator[None, None]:

@@ -9,12 +9,13 @@ frame; leaving it sends the unsubscribe (best-effort) and drops the handler.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from market_connector.exceptions import GatewayNotStartedError
+from market_connector.exceptions import GatewayNotStartedError, SubscriptionRejectedError
 from market_connector.exchanges.coinbase.converters import (
     rfc3339_to_ns,
     to_exchange_pair,
@@ -53,8 +54,47 @@ def _drain_management(ws: Any) -> None:
             logger.warning("Coinbase market socket reported an error: %r", msg)
 
 
+def replay_frames(host: Any) -> list[dict[str, Any]]:
+    """Subscribe frames for every open (book/trade) context, one per channel and product."""
+    fanout: dict[str, dict[int, _Entry]] = vars(host).get("_md_fanout", {})
+    frames = []
+    for channel, entries in fanout.items():
+        for product in sorted({product for product, _ in entries.values()}):
+            frames.append(
+                {"type": "subscribe", "product_ids": [product], "channel": _WIRE_CHANNEL[channel]}
+            )
+    return frames
+
+
+async def _await_rejection(ws: Any, product_id: str, timeout: float) -> str | None:
+    """Wait up to *timeout* for the venue's answer; return the error text if it rejected.
+
+    Returns as soon as any acknowledgment arrives; an error that names *product_id* is a
+    rejection. Silence (or other products' errors) lets entry proceed.
+    """
+    queue = getattr(ws, "management_messages", None)
+    if queue is None:
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (remaining := deadline - loop.time()) > 0:
+        try:
+            msg = await asyncio.wait_for(queue.get(), remaining)
+        except TimeoutError:
+            return None
+        if msg.kind == WsMessageKind.SUBSCRIBE_ACK:
+            return None
+        if msg.kind == WsMessageKind.ERROR:
+            if product_id in (msg.error or ""):
+                return msg.error or "rejected"
+            logger.warning("Coinbase market socket reported an error: %r", msg)
+    return None
+
+
 class _Subscription:
     """One ``subscribe_*`` context: fan-out registration plus the wire subscribe frame."""
+
+    ack_wait: float = 0.5  # seconds entry waits for the venue's ack/error; silence still enters
 
     def __init__(
         self,
@@ -98,13 +138,29 @@ class _Subscription:
         if self._on_enter is not None:
             self._on_enter()
         entries[id(self)] = (self._product_id, self._handler)
+        _drain_management(ws)  # stale acks must not answer this subscribe
         try:
             await ws.send(self._frame("subscribe"))
         except BaseException:
             # The frame may have reached Coinbase before send failed or was cancelled.
             await self._release()
             raise
-        _drain_management(ws)
+        await self._confirm(ws, entries)
+
+    async def _confirm(self, ws: Any, entries: dict[int, _Entry]) -> None:
+        try:
+            error = await _await_rejection(ws, self._product_id, self.ack_wait)
+        except BaseException:
+            await self._release()
+            raise
+        if error is None:
+            return
+        entries.pop(id(self), None)  # the venue never subscribed it: no unsubscribe either
+        if not entries:
+            ws.unsubscribe(self._channel, None)
+        raise SubscriptionRejectedError(
+            f"Coinbase rejected subscribe for {self._product_id}: {error}"
+        )
 
     async def __aexit__(self, *_exc: object) -> None:
         await self._release()

@@ -113,7 +113,8 @@ class ReconnectRig(Rig):
         if self.fail_next_connects > 0:
             self.fail_next_connects -= 1
             raise ConnectionError("connection refused")
-        ws = DropWs(url, self.responder)
+        # Read ``self.responder`` at send time: tests install it after the socket is open.
+        ws = DropWs(url, lambda frame: self.responder(frame) if self.responder else None)
         self.sockets[url].append(ws)
         return ws
 

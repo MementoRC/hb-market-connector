@@ -22,7 +22,10 @@ from market_connector.exchanges.coinbase.mixins.leg_fills import (
 from market_connector.exchanges.coinbase.mixins.leg_lookup import LegLookupMixin
 from market_connector.exchanges.coinbase.mixins.market_data import MarketDataMixin
 from market_connector.exchanges.coinbase.mixins.orders import OrdersMixin
-from market_connector.exchanges.coinbase.mixins.subscriptions import SubscriptionsMixin
+from market_connector.exchanges.coinbase.mixins.subscriptions import (
+    SubscriptionsMixin,
+    replay_frames,
+)
 from market_connector.exchanges.coinbase.mixins.user_orders import (
     UserOrdersMixin,
     stop_user_orders,
@@ -77,6 +80,7 @@ class CoinbaseGateway(
         # Coinbase WS JWT-signing spec is formalised.
         self._ws_market_decoder = CoinbaseMarketDecoder()
         self._ws_auth = CoinbaseMarketAuth(self._ws_market_decoder)
+        self._ws_auth.replay_frames = lambda: replay_frames(self)
         self._endpoints = ENDPOINT_REGISTRY
         self._rest = CoinbaseRestClient(
             base_url=config.base_url,

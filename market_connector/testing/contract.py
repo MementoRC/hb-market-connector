@@ -24,7 +24,7 @@ from rate_limit.testing import assert_conforms_rest_limiter
 
 from market_connector.capabilities import LinkedMode
 from market_connector.exceptions import UnsupportedOrderError
-from market_connector.primitives import OrderBookSnapshot
+from market_connector.primitives import OrderBookSnapshot, OrderBookUpdate, TradeEvent, TradeType
 from market_connector.protocols import HasCapabilities, SupportsBracket, SupportsOco
 
 if TYPE_CHECKING:
@@ -38,6 +38,45 @@ if TYPE_CHECKING:
     from market_connector.symbols.mapper import SymbolMapper
     from market_connector.ws_models.auth_models import WsAuthModel
     from market_connector.ws_models.decoder import NormalizedWsMessage, WsShapeDecoder
+
+
+class MarketDataSubscriptionContract:
+    """Mixin: conformance checks for a venue's market-data subscription output.
+
+    Subclasses provide three fixtures: ``trading_pair`` (str),
+    ``orderbook_updates`` (every orderbook callback arg, in arrival order) and
+    ``trade_events`` (every trade callback arg).
+    """
+
+    def test_orderbook_updates_are_typed(
+        self, orderbook_updates: list[Any], trading_pair: str
+    ) -> None:
+        assert orderbook_updates, "no orderbook updates were emitted"
+        for update in orderbook_updates:
+            assert isinstance(update, OrderBookUpdate), f"not an OrderBookUpdate: {type(update)!r}"
+            assert update.trading_pair == trading_pair, (
+                f"trading_pair {update.trading_pair!r} != {trading_pair!r}"
+            )
+
+    def test_first_orderbook_update_is_snapshot(self, orderbook_updates: list[Any]) -> None:
+        assert orderbook_updates, "no orderbook updates were emitted"
+        assert orderbook_updates[0].is_snapshot, "first orderbook update must be a snapshot"
+
+    def test_orderbook_recv_ts_ns_set(self, orderbook_updates: list[Any]) -> None:
+        assert orderbook_updates, "no orderbook updates were emitted"
+        for update in orderbook_updates:
+            assert update.recv_ts_ns is not None, "recv_ts_ns must be set on every orderbook update"
+
+    def test_orderbook_level_sizes_non_negative(self, orderbook_updates: list[Any]) -> None:
+        assert orderbook_updates, "no orderbook updates were emitted"
+        for update in orderbook_updates:
+            for price, size in [*update.bids, *update.asks]:
+                assert size >= 0, f"negative size {size} at price {price}"
+
+    def test_trades_are_typed(self, trade_events: list[Any]) -> None:
+        for trade in trade_events:
+            assert isinstance(trade, TradeEvent), f"not a TradeEvent: {type(trade)!r}"
+            assert trade.side in (TradeType.BUY, TradeType.SELL), f"bad trade side: {trade.side!r}"
 
 
 class GatewayContractTestBase:

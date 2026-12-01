@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from decimal import Decimal  # noqa: TCH003
 
 from data_type_primitives import PositionSide  # noqa: TCH002
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from market_connector.hb_compat.primitives import OrderType, TradeType
 
@@ -60,6 +60,8 @@ class TradeEvent(BaseModel):
     amount: Decimal
     side: TradeType
     timestamp: float
+    recv_ts_ns: int | None = Field(default=None, ge=0)
+    exch_ts_ns: int | None = Field(default=None, ge=0)
 
 
 class OrderBookSnapshot(BaseModel):
@@ -73,13 +75,40 @@ class OrderBookSnapshot(BaseModel):
 
 
 class OrderBookUpdate(BaseModel):
-    """Incremental order book delta from a WebSocket stream."""
+    """Order book update from a WebSocket stream (delta or full snapshot).
+
+    Level semantics: each ``(price, size)`` level carries the new *absolute*
+    size at that price, never a size delta. A size of 0 deletes the level.
+
+    ``is_snapshot=True`` means the update replaces the whole book: the consumer
+    discards its current state and rebuilds from these levels. ``gap_before=True``
+    means updates were missed before this one: the consumer must discard its
+    state and wait for the next snapshot.
+
+    Timestamps are integer nanoseconds: ``recv_ts_ns`` is the local receive time
+    and ``exch_ts_ns`` the venue's event time. ``venue_seq`` is the venue's own
+    sequence id, whereas ``update_id`` is the legacy id kept for compatibility.
+    """
 
     model_config = ConfigDict(frozen=True)
     trading_pair: str
     bids: list[tuple[Decimal, Decimal]]
     asks: list[tuple[Decimal, Decimal]]
     update_id: int
+    recv_ts_ns: int | None = Field(default=None, ge=0)
+    exch_ts_ns: int | None = Field(default=None, ge=0)
+    venue_seq: int | None = None
+    is_snapshot: bool = False
+    gap_before: bool = False
+
+    @field_validator("bids", "asks")
+    @classmethod
+    def _sizes_non_negative(
+        cls, levels: list[tuple[Decimal, Decimal]]
+    ) -> list[tuple[Decimal, Decimal]]:
+        if any(size < 0 for _, size in levels):
+            raise ValueError("level size must be >= 0 (0 deletes the level)")
+        return levels
 
 
 @dataclass(frozen=True, slots=True)

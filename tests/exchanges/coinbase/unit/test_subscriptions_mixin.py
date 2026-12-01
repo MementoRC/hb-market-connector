@@ -19,6 +19,7 @@ class _MockWs:
 
     def __init__(self) -> None:
         self._handlers: dict[tuple[str, str | None], Any] = {}
+        self.sent: list[dict[str, Any]] = []
 
     def subscribe(self, channel: str, pair: str | None, handler: Any) -> None:
         self._handlers[(channel, pair)] = handler
@@ -26,10 +27,26 @@ class _MockWs:
     def unsubscribe(self, channel: str, pair: str | None) -> None:
         self._handlers.pop((channel, pair), None)
 
+    async def send(self, message: dict[str, Any]) -> None:
+        self.sent.append(message)
+
     def deliver(self, channel: str, pair: str | None, payload: Any) -> None:
-        handler = self._handlers.get((channel, pair))
+        """Deliver *payload*'s events wrapped as CoinbaseMarketDecoder's envelope payload.
+
+        The market socket routes by envelope channel with pair ``None`` (#368); *pair* is
+        kept only so call sites read as before.
+        """
+        handler = self._handlers.get((channel, None))
         if handler is not None:
-            handler(payload)
+            handler(
+                {
+                    "sequence_num": 1,
+                    "timestamp": "2026-04-24T12:00:00Z",
+                    "events": payload["events"],
+                    "gap_count": 0,
+                    "frame_gap": False,
+                }
+            )
 
 
 class _TestableSubs(SubscriptionsMixin):
@@ -76,7 +93,7 @@ async def test_subscribe_trades_invokes_callback() -> None:
     assert len(received) == 1
     assert received[0].exchange_trade_id == "t1"
     # Teardown must unregister the handler from the routing table.
-    assert ("market_trades", "BTC-USD") not in ws._handlers
+    assert ("market_trades", None) not in ws._handlers
 
 
 @pytest.mark.asyncio
@@ -97,7 +114,7 @@ async def test_subscribe_orderbook_invokes_callback() -> None:
 
     async with await mixin.subscribe_orderbook("BTC-USD", received.append):
         ws.deliver(
-            "level2",
+            "l2_data",
             "BTC-USD",
             {
                 "events": [
@@ -119,7 +136,7 @@ async def test_subscribe_orderbook_invokes_callback() -> None:
 
     assert len(received) == 1
     assert received[0].trading_pair == "BTC-USD"
-    assert ("level2", "BTC-USD") not in ws._handlers
+    assert ("l2_data", None) not in ws._handlers
 
 
 @pytest.mark.asyncio
@@ -132,7 +149,7 @@ async def test_subscribe_orderbook_filters_other_products() -> None:
     async with await mixin.subscribe_orderbook("BTC-USD", received.append):
         # Event for a different product — should be filtered out
         ws.deliver(
-            "level2",
+            "l2_data",
             "BTC-USD",
             {
                 "events": [
@@ -205,25 +222,34 @@ async def test_subscribe_orderbook_registers_on_real_ws_routing_table() -> None:
     WsConnectorBase's event-bus-backed routing table end to end (issue #44),
     not just the local `_MockWs` test double above.
     """
-    from market_connector.exchanges.coinbase.specs import COINBASE_WS_SHAPE_DECODER_SPEC
-    from market_connector.transport.ws_base import WsConnectorBase
-    from market_connector.ws_models.auth_models import PassThroughAuth
-    from market_connector.ws_models.decoder import JsonEnvelopeDecoder
+    from unittest.mock import AsyncMock
 
+    from market_connector.exchanges.coinbase.market_stream import (
+        CoinbaseMarketAuth,
+        CoinbaseMarketDecoder,
+    )
+    from market_connector.transport.ws_base import WsConnectorBase
+
+    decoder = CoinbaseMarketDecoder()
     ws = WsConnectorBase(
         url="wss://example.invalid",
-        ws_auth=PassThroughAuth(),
-        decoder=JsonEnvelopeDecoder(**COINBASE_WS_SHAPE_DECODER_SPEC),
+        ws_auth=CoinbaseMarketAuth(decoder),
+        decoder=decoder,
     )
+    ws.send = AsyncMock()  # type: ignore[method-assign]
     received: list[Any] = []
     mixin = _TestableSubs(ws)
 
     async with await mixin.subscribe_orderbook("BTC-USD", received.append):
-        assert ("level2", "BTC-USD") in ws._routing_table
+        assert ("l2_data", None) in ws._routing_table
         routed = ws._routing_table.route(
-            "level2",
-            "BTC-USD",
+            "l2_data",
+            None,
             {
+                "sequence_num": 1,
+                "timestamp": "2026-04-24T12:00:00Z",
+                "gap_count": 0,
+                "frame_gap": False,
                 "events": [
                     {
                         "type": "update",
@@ -237,10 +263,10 @@ async def test_subscribe_orderbook_registers_on_real_ws_routing_table() -> None:
                             }
                         ],
                     }
-                ]
+                ],
             },
         )
         assert routed
 
     assert len(received) == 1
-    assert ("level2", "BTC-USD") not in ws._routing_table
+    assert ("l2_data", None) not in ws._routing_table

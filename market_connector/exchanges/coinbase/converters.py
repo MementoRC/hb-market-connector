@@ -1,5 +1,6 @@
 """Pure conversion functions: Coinbase schemas → market-connector primitives."""
 
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -120,7 +121,30 @@ def to_orderbook_snapshot(book: OrderBookResponse) -> OrderBookSnapshot:
     )
 
 
-def to_orderbook_update(event: Level2Event, update_id: int) -> OrderBookUpdate:
+_RFC3339 = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9})\d*)?(Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def rfc3339_to_ns(text: str) -> int:
+    """Exact integer epoch nanoseconds of an RFC3339 timestamp (no float rounding)."""
+    match = _RFC3339.match(text)
+    if match is None:
+        raise ValueError(f"not an RFC3339 timestamp: {text!r}")
+    base, fraction, zone = match.groups()
+    whole = datetime.fromisoformat(f"{base}{'+00:00' if zone == 'Z' else zone}")
+    return int(whole.timestamp()) * 1_000_000_000 + int((fraction or "").ljust(9, "0"))
+
+
+def to_orderbook_update(
+    event: Level2Event,
+    update_id: int,
+    *,
+    venue_seq: int | None = None,
+    gap_before: bool = False,
+    exch_ts_ns: int | None = None,
+    recv_ts_ns: int | None = None,
+) -> OrderBookUpdate:
     """Convert a Coinbase WS Level2Event to an OrderBookUpdate primitive."""
     bids = [
         (Decimal(u.price_level), Decimal(u.new_quantity)) for u in event.updates if u.side == "bid"
@@ -136,6 +160,10 @@ def to_orderbook_update(event: Level2Event, update_id: int) -> OrderBookUpdate:
         asks=asks,
         update_id=update_id,
         is_snapshot=event.type == "snapshot",
+        venue_seq=venue_seq,
+        gap_before=gap_before,
+        exch_ts_ns=exch_ts_ns,
+        recv_ts_ns=recv_ts_ns,
     )
 
 
@@ -144,16 +172,18 @@ def to_orderbook_update(event: Level2Event, update_id: int) -> OrderBookUpdate:
 # ---------------------------------------------------------------------------
 
 
-def to_trade_event(trade: MarketTrade) -> TradeEvent:
+def to_trade_event(trade: MarketTrade, *, recv_ts_ns: int | None = None) -> TradeEvent:
     """Convert a Coinbase WS MarketTrade to a TradeEvent primitive."""
-    ts = datetime.fromisoformat(trade.time.replace("Z", "+00:00")).timestamp()
+    ts_ns = rfc3339_to_ns(trade.time)
     return TradeEvent(
         exchange_trade_id=trade.trade_id,
         trading_pair=from_exchange_pair(trade.product_id),
         price=Decimal(trade.price),
         amount=Decimal(trade.size),
         side=_SIDE_MAP[trade.side],
-        timestamp=ts,
+        timestamp=ts_ns / 1e9,
+        recv_ts_ns=recv_ts_ns,
+        exch_ts_ns=ts_ns,
     )
 
 

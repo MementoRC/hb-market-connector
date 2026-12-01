@@ -183,6 +183,7 @@ class TestGapResync:
             "subscribe",
             "unsubscribe",
             "subscribe",
+            "unsubscribe",  # the exit's own unsubscribe
         ]
         assert [u.gap_before for u in out] == [False, True, True]
         assert [u.is_snapshot for u in out] == [True, True, True]
@@ -381,5 +382,6 @@ class TestReconnectUnchanged:
             "subscribe",
             "unsubscribe",
             "subscribe",
+            "unsubscribe",  # the exit's own unsubscribe
         ]
         assert out[1].gap_before is True

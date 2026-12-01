@@ -87,7 +87,7 @@ async def test_subscribe_orderbook_routes_book_snapshot() -> None:
     received: list[BookSnapshot] = []
     mixin = _TestableSubs(ws)
 
-    async with await mixin.subscribe_orderbook("XBT/USD", received.append, depth=25):
+    async with await mixin.subscribe_orderbook_raw("XBT/USD", received.append, depth=25):
         ws.deliver("book-25", "XBT/USD", raw)
 
     assert len(received) == 1
@@ -149,7 +149,7 @@ async def test_subscribe_trades_routes_trade_event() -> None:
     received: list[TradeEvent] = []
     mixin = _TestableSubs(ws)
 
-    async with await mixin.subscribe_trades("XBT/USD", received.append):
+    async with await mixin.subscribe_trades_raw("XBT/USD", received.append):
         ws.deliver("trade", "XBT/USD", raw)
 
     assert len(received) == 1

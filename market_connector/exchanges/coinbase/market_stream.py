@@ -16,6 +16,8 @@ from market_connector.ws_models.auth_models import PassThroughAuth
 from market_connector.ws_models.decoder import JsonEnvelopeDecoder, WsMessageKind
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from market_connector.ws_models.auth_models import SendCallable
     from market_connector.ws_models.decoder import NormalizedWsMessage
 
@@ -35,17 +37,26 @@ class CoinbaseMarketDecoder:
         self._inner = JsonEnvelopeDecoder(**COINBASE_WS_SHAPE_DECODER_SPEC)
         self.gap_count = 0
         self._expected: int | None = None
+        self._connected_before = False
 
     def reset(self) -> None:
         """New connection: forget the sequence (the first frame seeds it again).
 
         ``gap_count`` keeps counting across connections so a subscription's baseline from an
-        earlier connection never masks a later gap.
+        earlier connection never masks a later gap. A RE-connection also counts as one gap:
+        updates were missed while the socket was down, so every subscription that existed
+        before it flags its first book update ``gap_before``.
         """
         self._expected = None
+        if self._connected_before:
+            self.gap_count += 1
+        self._connected_before = True
 
     def decode(self, raw: dict | list | str) -> NormalizedWsMessage:
         msg = self._inner.decode(raw)
+        if isinstance(raw, dict) and raw.get("type") == "error":
+            text = f"{raw.get('message', '')}: {raw.get('reason', '')}"
+            return dataclasses.replace(msg, kind=WsMessageKind.ERROR, payload=raw, error=text)
         frame_gap = self._track(raw.get("sequence_num") if isinstance(raw, dict) else None)
         if msg.kind != WsMessageKind.DATA or not isinstance(raw, dict):
             return msg
@@ -69,10 +80,18 @@ class CoinbaseMarketDecoder:
 
 
 class CoinbaseMarketAuth(PassThroughAuth):
-    """Public market socket: no auth, but each (re)connect restarts sequence tracking."""
+    """Public market socket: no auth, but each (re)connect restarts sequence tracking.
+
+    ``replay`` (set by the gateway) re-sends the subscribe frame of every open subscription on
+    each new socket, before the listen loop starts. A failed send fails the connect, so
+    ``WsConnectorBase`` retries it.
+    """
 
     def __init__(self, decoder: CoinbaseMarketDecoder) -> None:
         self._decoder = decoder
+        self.replay: Callable[[SendCallable], Awaitable[None]] | None = None
 
     async def on_connected(self, ws_send: SendCallable) -> None:
         self._decoder.reset()
+        if self.replay is not None and ws_send is not None:
+            await self.replay(ws_send)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import re
 import time
@@ -170,6 +171,49 @@ def _active(host: Any, channel: str, product_id: str) -> bool:
     return any(product == product_id for product, _ in entries.values())
 
 
+def _pending(host: Any) -> set[str]:
+    """Book products awaiting their resync snapshot (#373)."""
+    pending: set[str] = vars(host).setdefault("_md_resync", set())
+    return pending
+
+
+def _frame(type_: str, product_id: str) -> dict[str, Any]:
+    return {"type": type_, "product_ids": [product_id], "channel": _WIRE_CHANNEL[BOOK_CHANNEL]}
+
+
+def _start_resync(host: Any) -> None:
+    """In-session sequence gap: every book product not already resyncing resyncs (#373).
+
+    Coinbase sends a snapshot only on subscribe, so the book is unsubscribed and resubscribed
+    (as Kraken does on a checksum mismatch). ``sequence_num`` is per connection, so the gap
+    concerns every product. Runs from the decoder, ahead of dispatch of the gap frame itself.
+    """
+    pending = _pending(host)
+    entries = vars(host).get("_md_fanout", {}).get(BOOK_CHANNEL, {})
+    products = sorted({product for product, _ in entries.values()} - pending)
+    if not products:
+        return
+    pending.update(products)
+    task = asyncio.create_task(_resync(host, products))
+    tasks: set[asyncio.Task[None]] = vars(host).setdefault("_md_resync_tasks", set())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+async def _resync(host: Any, products: list[str]) -> None:
+    ws = host._ws
+    pending = _pending(host)
+    for product in products:
+        try:
+            for type_ in ("unsubscribe", "subscribe"):
+                if product not in pending or not _active(host, BOOK_CHANNEL, product):
+                    break  # exited or reconnected meanwhile: nothing more to send
+                await ws.send(_frame(type_, product))
+        except Exception:
+            pending.discard(product)  # let a later gap retry
+            logger.exception("Coinbase book resync failed for %s", product)
+
+
 async def replay_subscriptions(host: Any, send: Callable[[dict[str, Any]], Any]) -> None:
     """Re-send the subscribe frame of every open context on a freshly opened socket.
 
@@ -180,6 +224,9 @@ async def replay_subscriptions(host: Any, send: Callable[[dict[str, Any]], Any])
     ``disconnect()`` clears them while contexts can outlive a gateway stop/start.
     """
     ws = host._ws
+    for task in list(vars(host).get("_md_resync_tasks", ())):
+        task.cancel()  # a resync of the old socket: the replay below subscribes afresh
+    _pending(host).clear()
     _management(host).ensure_running(ws)  # consumes the replay acks / rejections
     fanout: dict[str, dict[int, _Entry]] = vars(host).get("_md_fanout", {})
     routes: dict[str, Callable[[dict[str, Any]], None]] = vars(host).get("_md_routes", {})
@@ -246,9 +293,16 @@ class _Subscription:
                         handler(payload)
                     except Exception:
                         logger.exception("Coinbase market-data handler failed")
+                if self._channel == BOOK_CHANNEL:  # the resync snapshot ends the drop window
+                    for evt in payload["events"]:
+                        if evt.get("type") == "snapshot":
+                            _pending(self._host).discard(evt.get("product_id"))
 
             ws.subscribe(self._channel, None, _fan_out)
             vars(self._host).setdefault("_md_routes", {})[self._channel] = _fan_out
+        decoder = getattr(self._host, "_ws_market_decoder", None)
+        if self._channel == BOOK_CHANNEL and decoder is not None:
+            decoder.on_gap = functools.partial(_start_resync, self._host)
         if self._on_enter is not None:
             self._on_enter()
         entries[id(self)] = (self._product_id, self._handler)
@@ -303,6 +357,8 @@ class _Subscription:
             self._host._ws.unsubscribe(self._channel, None)
         if any(product == self._product_id for product, _ in entries.values()):
             return
+        if self._channel == BOOK_CHANNEL:
+            _pending(self._host).discard(self._product_id)
         with contextlib.suppress(Exception):
             await self._host._ws.send(self._frame("unsubscribe"))
 
@@ -338,6 +394,8 @@ class SubscriptionsMixin:
             for evt in payload["events"]:
                 if evt.get("product_id") != product_id:
                     continue
+                if product_id in _pending(self) and evt.get("type") != "snapshot":
+                    continue  # resync pending (#373): drop until the fresh snapshot
                 level2_evt = Level2Event.model_validate(evt)
                 update_id_counter[0] += 1
                 gap_before = gap_count > seen_gaps[0]

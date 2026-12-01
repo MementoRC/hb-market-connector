@@ -38,6 +38,7 @@ class CoinbaseMarketDecoder:
         self.gap_count = 0
         self._expected: int | None = None
         self._connected_before = False
+        self.on_gap: Callable[[], None] | None = None  # in-session gaps only, not reconnects
 
     def reset(self) -> None:
         """New connection: forget the sequence (the first frame seeds it again).
@@ -76,6 +77,8 @@ class CoinbaseMarketDecoder:
         gap = expected is not None and received != expected
         if gap:
             self.gap_count += 1
+            if self.on_gap is not None:
+                self.on_gap()
         return gap
 
 

@@ -371,32 +371,39 @@ class TestSequenceGap:
         )
         assert [u.gap_before for u in out] == [False, False, False]
 
-    async def test_skipped_number_flags_next_update_which_is_still_emitted(self, rig: Rig) -> None:
+    async def test_skipped_number_drops_updates_until_the_flagged_resync_snapshot(
+        self, rig: Rig
+    ) -> None:
+        # superseded by #373: in-session gap triggers resync
         out = await self._book(
             rig,
             [
                 l2(1, "snapshot", SNAP),
                 l2(2, "update", [("bid", "50000.00", "2")]),
-                l2(4, "update", [("offer", "50001.00", "7")]),
-                l2(5, "update", [("offer", "50001.00", "8")]),
+                l2(4, "update", [("offer", "50001.00", "7")]),  # gap: dropped
+                l2(5, "snapshot", SNAP),
+                l2(6, "update", [("offer", "50001.00", "8")]),
             ],
             4,
         )
-        assert [u.venue_seq for u in out] == [1, 2, 4, 5]
+        assert [u.venue_seq for u in out] == [1, 2, 5, 6]
         assert [u.gap_before for u in out] == [False, False, True, False]
-        assert out[2].asks == [(D("50001.00"), D("7"))]
+        assert out[2].is_snapshot is True
 
     async def test_repeated_or_backward_number_is_a_gap(self, rig: Rig) -> None:
+        # superseded by #373: in-session gap triggers resync
         out = await self._book(
             rig,
             [
                 l2(5, "snapshot", SNAP),
                 l2(6, "update", [("bid", "50000.00", "2")]),
-                l2(6, "update", [("bid", "50000.00", "3")]),
+                l2(6, "update", [("bid", "50000.00", "3")]),  # repeated: gap, dropped
+                l2(7, "snapshot", SNAP),
             ],
             3,
         )
         assert [u.gap_before for u in out] == [False, False, True]
+        assert out[2].is_snapshot is True
 
     async def test_first_frame_seeds_the_count_whatever_its_number(self, rig: Rig) -> None:
         out = await self._book(rig, [l2(5000, "snapshot", SNAP)], 1)
@@ -427,18 +434,21 @@ class TestSequenceGap:
         )
         assert [u.gap_before for u in out] == [False, False]
 
-    async def test_gap_seen_on_a_non_book_frame_flags_next_book_update(self, rig: Rig) -> None:
+    async def test_gap_seen_on_a_non_book_frame_flags_the_resync_snapshot(self, rig: Rig) -> None:
+        # superseded by #373: in-session gap triggers resync
         out = await self._book(
             rig,
             [
                 l2(1, "snapshot", SNAP),
                 heartbeat(3),  # 2 was lost
-                l2(4, "update", [("bid", "50000.00", "2")]),
-                l2(5, "update", [("bid", "50000.00", "3")]),
+                l2(4, "update", [("bid", "50000.00", "2")]),  # dropped: resync pending
+                l2(5, "snapshot", SNAP),
+                l2(6, "update", [("bid", "50000.00", "3")]),
             ],
             3,
         )
         assert [u.gap_before for u in out] == [False, True, False]
+        assert out[1].is_snapshot is True
 
 
 # ---------------------------------------------------------------------------

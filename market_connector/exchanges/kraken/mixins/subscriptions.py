@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 import zlib
 from contextlib import asynccontextmanager
@@ -23,11 +24,15 @@ from market_connector.primitives import OrderBookUpdate, TradeEvent, TradeType
 from market_connector.ws_models.decoder import WsMessageKind
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from market_connector.exchanges.kraken.mixins.protocols import HasReady, HasWs
 
+logger = logging.getLogger(__name__)
+
 _CHECKSUM_DEPTH = 10
+_RESUBSCRIBE_ATTEMPTS = 3
+_RECONNECT_POLL_S = 0.1
 _SIDE_MAP = {"b": TradeType.BUY, "s": TradeType.SELL}
 
 
@@ -99,19 +104,30 @@ class _BookStream:
     ) -> None:
         stamps = [_ts_to_ns(lv[2]) for lv in (*asks, *bids)]
         self._counter += 1
-        self._callback(
-            OrderBookUpdate(
-                trading_pair=self._pair,
-                asks=[(Decimal(lv[0]), Decimal(lv[1])) for lv in asks],
-                bids=[(Decimal(lv[0]), Decimal(lv[1])) for lv in bids],
-                update_id=self._counter,
-                recv_ts_ns=self._now_ns(),
-                exch_ts_ns=max(stamps) if stamps else None,
-                venue_seq=None,
-                is_snapshot=is_snapshot,
-                gap_before=gap_before,
-            )
+        update = OrderBookUpdate(
+            trading_pair=self._pair,
+            asks=[(Decimal(lv[0]), Decimal(lv[1])) for lv in asks],
+            bids=[(Decimal(lv[0]), Decimal(lv[1])) for lv in bids],
+            update_id=self._counter,
+            recv_ts_ns=self._now_ns(),
+            exch_ts_ns=max(stamps) if stamps else None,
+            venue_seq=None,
+            is_snapshot=is_snapshot,
+            gap_before=gap_before,
         )
+        try:
+            self._callback(update)
+        except Exception:
+            # The consumer missed this update: later deltas cannot repair it, so
+            # resynchronize from a fresh snapshot flagged with gap_before.
+            logger.exception("Kraken book callback raised for %s; resynchronizing", self._pair)
+            self.mark_gap()
+            self._resubscribe()
+
+    def mark_gap(self) -> None:
+        """Drop updates until the next snapshot, which will carry ``gap_before=True``."""
+        self._synced = False
+        self._gap_pending = True
 
     def _on_snapshot(self, payload: dict[str, Any]) -> None:
         asks, bids = payload.get("as", []), payload.get("bs", [])
@@ -145,8 +161,7 @@ class _BookStream:
         self._apply(self._bids, bids, asks=False)
         expected = payload.get("c")
         if expected is not None and int(expected) != self._checksum():
-            self._synced = False
-            self._gap_pending = True
+            self.mark_gap()
             self._resubscribe()
             return
         self._emit(asks, bids, is_snapshot=False, gap_before=False)
@@ -159,12 +174,42 @@ async def _trade_ctx(
     """Subscribe to the public ``trade`` channel; unsubscribe on exit is best-effort."""
     frame = {"event": "subscribe", "pair": [trading_pair], "subscription": {"name": "trade"}}
     await _register_route(ws, "trade", trading_pair, handler, frame)
+    watcher = _watch_reconnects(ws, lambda: ws.send(frame))
     try:
         yield
     finally:
+        if watcher is not None:
+            watcher.cancel()
         with contextlib.suppress(Exception):
             await ws.send({**frame, "event": "unsubscribe"})
         ws.unsubscribe("trade", trading_pair)
+
+
+def _watch_reconnects(
+    ws: Any, on_reconnect: Callable[[], Awaitable[None]]
+) -> asyncio.Task[None] | None:
+    """Run *on_reconnect* after each reconnect of *ws* (it replays the wire subscription).
+
+    ``WsConnectorBase`` keeps its routing table across reconnects but sends no
+    subscribe frames, so an open subscription must be re-sent on the new socket.
+    Returns ``None`` when *ws* does not expose a ``connection_generation``.
+    """
+    if not isinstance(getattr(ws, "connection_generation", None), int):
+        return None
+
+    async def _loop() -> None:
+        seen = ws.connection_generation
+        while True:
+            await asyncio.sleep(_RECONNECT_POLL_S)
+            generation = ws.connection_generation
+            if generation != seen and ws.is_connected:
+                seen = generation
+                try:
+                    await on_reconnect()
+                except Exception:
+                    logger.exception("Kraken subscription replay after reconnect failed")
+
+    return asyncio.get_running_loop().create_task(_loop())
 
 
 async def _register_route(
@@ -258,31 +303,66 @@ class SubscriptionsMixin:
             "subscription": {"name": "book", "depth": depth},
         }
         tasks: set[asyncio.Task[None]] = set()
+        state = {"closed": False}
+        watchers: list[asyncio.Task[None]] = []
 
         async def _resubscribe() -> None:
-            with contextlib.suppress(Exception):
-                await ws.send({**sub_frame, "event": "unsubscribe"})
-            await ws.send(sub_frame)
+            for attempt in range(1, _RESUBSCRIBE_ATTEMPTS + 1):
+                if state["closed"]:
+                    return
+                try:
+                    with contextlib.suppress(Exception):
+                        await ws.send({**sub_frame, "event": "unsubscribe"})
+                    if state["closed"]:
+                        return
+                    await ws.send(sub_frame)
+                except Exception:
+                    logger.warning(
+                        "Kraken book resubscribe for %s failed (attempt %d/%d)",
+                        trading_pair,
+                        attempt,
+                        _RESUBSCRIBE_ATTEMPTS,
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(attempt)
+                else:
+                    return
+            logger.error("Kraken book resubscribe for %s gave up", trading_pair)
 
         def _request_resubscribe() -> None:
+            if state["closed"]:
+                return
             task = asyncio.get_running_loop().create_task(_resubscribe())
             tasks.add(task)
             task.add_done_callback(tasks.discard)
 
         stream = _BookStream(trading_pair, depth, self._now_ns, callback, _request_resubscribe)
 
+        async def _replay() -> None:
+            # New socket: the venue has no subscription, so expect a fresh snapshot.
+            stream.mark_gap()
+            await ws.send(sub_frame)
+
         # A class (not a generator) so the route survives if the caller drops the manager
         # object after __aenter__: generator finalisation would otherwise unsubscribe it.
         class _Ctx:
             async def __aenter__(self) -> None:
                 await _register_route(ws, channel, trading_pair, stream.on_frame, sub_frame)
+                watcher = _watch_reconnects(ws, _replay)
+                if watcher is not None:
+                    watchers.append(watcher)
 
             async def __aexit__(self, *_exc: object) -> None:
+                # Close first and drain resubscribe tasks so no subscribe send can
+                # follow the final unsubscribe.
+                state["closed"] = True
+                pending = [*tasks, *watchers]
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
                 with contextlib.suppress(Exception):
                     await ws.send({**sub_frame, "event": "unsubscribe"})
                 ws.unsubscribe(channel, trading_pair)
-                for task in tasks:
-                    task.cancel()
 
         return _Ctx()
 
@@ -306,7 +386,11 @@ class SubscriptionsMixin:
                 return
             recv = now_ns()
             for index, entry in enumerate(raw[1]):
-                callback(_to_trade_event(trading_pair, entry, index, recv))
+                try:
+                    callback(_to_trade_event(trading_pair, entry, index, recv))
+                except Exception:
+                    # One failing trade must not drop the rest of the frame.
+                    logger.exception("Kraken trade callback raised for %s", trading_pair)
 
         return _trade_ctx(self._ws, trading_pair, _handler)
 

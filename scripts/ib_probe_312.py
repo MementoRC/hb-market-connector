@@ -3,6 +3,7 @@
 Default is --read-only (places nothing). --place sends ONE small marketable order.
 --flatten (with --place) then offsets the net filled quantity of the orders placed in this run
 with ONE DAY market order (skipped if nothing filled).
+--no-tif (with --place) leaves order.tif unset and reports whether IB error 10349 arrives.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import contextlib
 import os
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
@@ -148,7 +149,14 @@ async def place_and_track(
     order = MarketOrder(action, args.qty if quantity is None else quantity)
     order.orderRef = args.order_ref
     order.account = account
-    order.tif = "DAY"
+    if not args.no_tif:
+        order.tif = "DAY"
+
+    error_codes: list[int] = []
+
+    def on_error(req_id: int, error_code: int, error_string: str, contract: Any) -> None:
+        if req_id == order.orderId:
+            error_codes.append(error_code)
 
     live: LiveState = {
         "execs": [],
@@ -189,6 +197,8 @@ async def place_and_track(
 
     ib.execDetailsEvent += on_exec
     ib.orderStatusEvent += on_status
+    if args.no_tif:
+        ib.errorEvent += on_error
 
     trade = ib.placeOrder(contract, order)
     print(f"[{ts()}] placed orderId={trade.order.orderId} orderRef={args.order_ref!r}")
@@ -230,10 +240,20 @@ async def place_and_track(
     finally:
         ib.execDetailsEvent -= on_exec
         ib.orderStatusEvent -= on_status
+        if args.no_tif:
+            ib.errorEvent -= on_error
+    if args.no_tif:
+        print(f"[{ts()}] {summarize_tif_probe(error_codes, trade.orderStatus.status)}")
     live["trade"] = trade
     live["order_id"] = trade.order.orderId
     live["perm_id"] = trade.order.permId or (live["execs"][0].permId if live["execs"] else 0)
     return live
+
+
+def summarize_tif_probe(error_codes: Iterable[int], final_status: str) -> str:
+    """One line: whether IB error 10349 (TIF reset to DAY) arrived, and the final order status."""
+    got = "received" if 10349 in set(error_codes) else "not received"
+    return f"no-TIF probe: error 10349 {got}; final status={final_status}"
 
 
 def match(order_ref: str, perm_id: int) -> Matchers:
@@ -556,7 +576,7 @@ async def flatten_net(
         print(f"[{ts()}] flatten skipped: net filled quantity is 0")
         return True
     action = "SELL" if net > 0 else "BUY"
-    sub = argparse.Namespace(**{**vars(args), "order_ref": FLATTEN_REF})
+    sub = argparse.Namespace(**{**vars(args), "order_ref": FLATTEN_REF, "no_tif": False})
     try:
         live = await place_and_track(ib, sub, account, action=action, quantity=abs(net))
     except TimeoutError:
@@ -752,7 +772,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="after placing, offset the net filled qty with ONE DAY market order (needs --place)",
     )
+    p.add_argument(
+        "--no-tif",
+        action="store_true",
+        help="leave order.tif unset and report whether IB error 10349 arrives (needs --place)",
+    )
     args = p.parse_args(argv)
+    if args.no_tif and not args.place:
+        p.error("--no-tif places an order: requires --place")
     if args.flatten and not args.place:
         p.error("--flatten places an order: requires --place")
     if args.probe_tags and not (args.place and args.yes):

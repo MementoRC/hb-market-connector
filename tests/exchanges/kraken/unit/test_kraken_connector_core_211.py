@@ -1221,6 +1221,80 @@ class TestFeeRates375:
             await core.stop()
 
 
+class TestFeeRefreshReview376:
+    """Review follow-ups on #376 (added tests; the #375 acceptance rows above are untouched)."""
+
+    async def test_rules_refresh_triggers_fee_refresh_immediately(
+        self, gateway: KrakenGateway, bus: EventBus, rest: FakeKrakenRest
+    ) -> None:
+        cls = importlib.import_module(_CORE_MOD).KrakenConnectorCore
+        core = cls(
+            gateway,
+            event_bus=bus,
+            status_poll_interval=10.0,
+            trading_rules_refresh_interval=10.0,
+            balance_refresh_interval=10.0,
+            price_refresh_interval=10.0,
+        )
+        await core.start()
+        try:
+
+            async def _first_fees() -> None:
+                while not rest.bodies("trade_volume"):
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(_first_fees(), 2.0)
+            assert core.get_fee_rates(_PAIR) == _BTC_FEES
+        finally:
+            await core.stop()
+
+    async def test_removed_pair_falls_back_to_defaults(self, connector: Any) -> None:
+        await connector.update_fees()
+        assert connector.get_fee_rates("ETH-USD") == _ETH_FEES
+        del connector._wire_pairs["ETH-USD"]
+        await connector.update_fees()
+        assert connector.get_fee_rates("ETH-USD") == _DEFAULT_FEES
+        assert connector.get_fee_rates(_PAIR) == _BTC_FEES
+
+    async def test_older_response_finishing_last_is_discarded(self, connector: Any) -> None:
+        gate = asyncio.Event()
+        calls = 0
+        real = connector._gateway.get_trade_volume
+
+        async def _slow_then_fast(pairs: list[str]) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await gate.wait()
+                return {w: (Decimal("0.5"), Decimal("0.5")) for w in pairs}
+            return await real(pairs)
+
+        connector._gateway.get_trade_volume = _slow_then_fast
+        older = asyncio.ensure_future(connector.update_fees())
+        await asyncio.sleep(0)
+        await connector.update_fees()
+        gate.set()
+        await older
+        assert connector.get_fee_rates(_PAIR) == _BTC_FEES
+
+    async def test_response_for_changed_wire_mapping_is_discarded(self, connector: Any) -> None:
+        real = connector._gateway.get_trade_volume
+
+        async def _remap_during_flight(pairs: list[str]) -> Any:
+            result = await real(pairs)
+            connector._wire_pairs[_PAIR] = "RENAMED"
+            return result
+
+        connector._gateway.get_trade_volume = _remap_during_flight
+        await connector.update_fees()
+        assert connector.get_fee_rates(_PAIR) == _DEFAULT_FEES
+
+    def test_protocol_declares_get_fee_rates(self) -> None:
+        from market_connector.hb_compat.core_protocol import ConnectorCoreProtocol
+
+        assert callable(getattr(ConnectorCoreProtocol, "get_fee_rates", None))
+
+
 # ---------------------------------------------------------------------------
 # 8. event contract (comments 6881070158 + 6881520595): 7 classes, 56 fields
 # ---------------------------------------------------------------------------

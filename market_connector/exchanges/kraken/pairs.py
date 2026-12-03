@@ -30,7 +30,7 @@ class TradingRule:
     min_order_size: Decimal
     min_notional_size: Decimal
     amount_decimals: int
-    price_decimals: int
+    price_increment: Decimal
 
 
 def hb_pair_from_wsname(wsname: str) -> str | None:
@@ -64,7 +64,12 @@ def build_pair_tables(
             min_order_size=Decimal(info.ordermin),
             min_notional_size=Decimal(info.costmin),
             amount_decimals=info.lot_decimals,
-            price_decimals=info.pair_decimals,
+            # Q-KRK-PAIR-TICKSIZE-001 (tests/acceptance/oracle/quotes.toml; source
+            # https://docs.kraken.com/openapi/spot-rest.yaml): tick_size is the "Minimum
+            # increment between valid price levels"; pair_decimals only when it is absent.
+            price_increment=(
+                Decimal(info.tick_size) if info.tick_size else Decimal(10) ** -info.pair_decimals
+            ),
         )
     return rules, wire_pairs
 

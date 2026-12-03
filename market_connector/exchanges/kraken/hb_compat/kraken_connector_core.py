@@ -1196,7 +1196,7 @@ class KrakenConnectorCore:
                 trading_pair=pair,
                 min_order_size=rule.min_order_size,
                 min_notional_size=rule.min_notional_size,
-                min_price_increment=Decimal(10) ** -rule.price_decimals,
+                min_price_increment=rule.price_increment,
                 min_base_amount_increment=Decimal(10) ** -rule.amount_decimals,
             )
             for pair, rule in rules.items()

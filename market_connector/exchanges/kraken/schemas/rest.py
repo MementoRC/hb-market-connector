@@ -66,6 +66,7 @@ class AssetPairInfo(_Base):
     base: str = ""
     quote: str = ""
     pair_decimals: int = 0
+    tick_size: str = ""
     lot_decimals: int = 8
     ordermin: str = "0"
     costmin: str = "0"

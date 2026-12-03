@@ -37,8 +37,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import dataclasses
 import importlib
+import logging
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -133,6 +135,19 @@ class FakeKrakenRest:
             "XXBT": {"balance": "1.5", "credit": "0", "credit_used": "0", "hold_trade": "0.2"},
             "ZUSD": {"balance": "1000.5", "credit": "0", "credit_used": "0", "hold_trade": "0"},
         }
+        # TradeVolume (#375): percent strings, keyed by Kraken's INTERNAL pair key.
+        self.trade_volume_fees: dict[str, str] = {
+            "XXBTZUSD": "0.2600",
+            "XETHZUSD": "0.4000",
+            "SOLUSD": "0.5000",
+        }
+        self.trade_volume_fees_maker: dict[str, str] = {
+            "XXBTZUSD": "0.1600",
+            "XETHZUSD": "0.2500",
+            "SOLUSD": "0.3000",
+        }
+        self.trade_volume_error: list[str] = []
+        self.trade_volume_failures = 0  # next N TradeVolume calls raise a transport error
         self.query_orders_failures = 0  # next N QueryOrders calls raise a transport error
         self._n = 0
 
@@ -147,6 +162,9 @@ class FakeKrakenRest:
         self.calls.append((endpoint_name, body))
         if endpoint_name == "query_orders" and self.query_orders_failures > 0:
             self.query_orders_failures -= 1
+            raise httpx.ConnectError("transport down")
+        if endpoint_name == "trade_volume" and self.trade_volume_failures > 0:
+            self.trade_volume_failures -= 1
             raise httpx.ConnectError("transport down")
         return Response(
             raw=self._reply(endpoint_name, body),
@@ -194,6 +212,23 @@ class FakeKrakenRest:
             return {"error": [], "result": self.asset_pairs}
         if endpoint == "balance_ex":
             return {"error": [], "result": self.balance_ex}
+        if endpoint == "trade_volume":
+            if self.trade_volume_error:
+                return {"error": list(self.trade_volume_error)}
+            return {
+                "error": [],
+                "result": {
+                    "currency": "ZUSD",
+                    "volume": "612.1234",
+                    "fees": {
+                        k: {"fee": v, "minfee": "0.1000"} for k, v in self.trade_volume_fees.items()
+                    },
+                    "fees_maker": {
+                        k: {"fee": v, "minfee": "0.0000"}
+                        for k, v in self.trade_volume_fees_maker.items()
+                    },
+                },
+            }
         raise AssertionError(f"unexpected endpoint {endpoint}")
 
 
@@ -1070,6 +1105,120 @@ class TestBalances:
         assert connector.get_balance("USD") == Decimal("1000.5")
         assert connector.get_available_balance("USD") == Decimal("1000.5")
         assert connector.get_balance("DOGE") == Decimal(0)
+
+
+# ---------------------------------------------------------------------------
+# 5f. fee rates (#375): Tier 1 defaults, refreshed from TradeVolume
+# ---------------------------------------------------------------------------
+
+_DEFAULT_FEES = (Decimal("0.004"), Decimal("0.008"))  # (maker, taker), Kraken Pro Tier 1
+_BTC_FEES = (Decimal("0.0016"), Decimal("0.0026"))  # fixture 0.16% maker / 0.26% taker
+_ETH_FEES = (Decimal("0.0025"), Decimal("0.0040"))
+_SOL_FEES = (Decimal("0.0030"), Decimal("0.0050"))
+_FEES_LOGGER = _CORE_MOD
+
+
+class TestFeeRates375:
+    async def test_defaults_before_any_fetch(self, connector: Any, bare_connector: Any) -> None:
+        assert connector.get_fee_rates(_PAIR) == _DEFAULT_FEES
+        assert bare_connector.get_fee_rates(_PAIR) == _DEFAULT_FEES
+        maker, taker = connector.get_fee_rates(_PAIR)
+        assert isinstance(maker, Decimal)
+        assert isinstance(taker, Decimal)
+
+    async def test_update_fees_does_nothing_until_rules_loaded(
+        self, bare_connector: Any, rest: FakeKrakenRest
+    ) -> None:
+        await bare_connector.update_fees()
+        assert rest.bodies("trade_volume") == []
+        assert bare_connector.get_fee_rates(_PAIR) == _DEFAULT_FEES
+
+    async def test_update_fees_requests_all_loaded_pairs_and_stores_fractions(
+        self, connector: Any, rest: FakeKrakenRest
+    ) -> None:
+        await connector.update_fees()
+        (body,) = rest.bodies("trade_volume")
+        assert set(body["pair"].split(",")) == {"XBTUSD", "ETHUSD", "SOLUSD"}
+        assert connector.get_fee_rates(_PAIR) == _BTC_FEES  # keyed by hb pair
+        assert connector.get_fee_rates("ETH-USD") == _ETH_FEES
+        assert connector.get_fee_rates("SOL-USD") == _SOL_FEES
+        for value in connector.get_fee_rates(_PAIR):
+            assert isinstance(value, Decimal)
+
+    async def test_unknown_pair_falls_back_to_defaults_after_update(self, connector: Any) -> None:
+        await connector.update_fees()
+        assert connector.get_fee_rates("FOO-USD") == _DEFAULT_FEES
+
+    async def test_fetch_failure_keeps_last_good_values(
+        self, connector: Any, rest: FakeKrakenRest
+    ) -> None:
+        await connector.update_fees()
+        rest.trade_volume_failures = 1
+        with contextlib.suppress(Exception):
+            await connector.update_fees()
+        assert rest.trade_volume_failures == 0  # the failing call really happened
+        assert connector.get_fee_rates(_PAIR) == _BTC_FEES
+
+        rest.trade_volume_fees["XXBTZUSD"] = "0.2000"
+        await connector.update_fees()
+        assert connector.get_fee_rates(_PAIR) == (Decimal("0.0016"), Decimal("0.0020"))
+
+    async def test_fetch_failure_before_first_success_keeps_defaults(
+        self, connector: Any, rest: FakeKrakenRest
+    ) -> None:
+        rest.trade_volume_failures = 1
+        with contextlib.suppress(Exception):
+            await connector.update_fees()
+        assert connector.get_fee_rates(_PAIR) == _DEFAULT_FEES
+
+    async def test_fees_never_gate_readiness(self, connector: Any, rest: FakeKrakenRest) -> None:
+        assert callable(connector.update_fees)
+        assert not any("fee" in key for key in connector.status_dict)
+        before = dict(connector.status_dict)
+        rest.trade_volume_failures = 1
+        with contextlib.suppress(Exception):
+            await connector.update_fees()
+        assert connector.status_dict == before
+
+    async def test_permission_error_is_swallowed_and_logged_once(
+        self, connector: Any, rest: FakeKrakenRest, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rest.trade_volume_error = ["EGeneral:Permission denied"]
+        with caplog.at_level(logging.DEBUG, logger=_FEES_LOGGER):
+            for _ in range(3):
+                await connector.update_fees()  # must not raise
+        assert len(rest.bodies("trade_volume")) == 3
+        warned = [
+            r
+            for r in caplog.records
+            if r.name == _FEES_LOGGER and r.levelno >= logging.WARNING and "fee" in r.getMessage()
+        ]
+        assert len(warned) == 1
+        assert connector.get_fee_rates(_PAIR) == _DEFAULT_FEES
+
+    async def test_update_fees_runs_as_a_periodic_task_at_the_rules_interval(
+        self, gateway: KrakenGateway, bus: EventBus, rest: FakeKrakenRest
+    ) -> None:
+        cls = importlib.import_module(_CORE_MOD).KrakenConnectorCore
+        core = cls(
+            gateway,
+            event_bus=bus,
+            status_poll_interval=10.0,
+            trading_rules_refresh_interval=0.02,
+            balance_refresh_interval=10.0,
+            price_refresh_interval=10.0,
+        )
+        await core.start()
+        try:
+
+            async def _two_cycles() -> None:
+                while len(rest.bodies("trade_volume")) < 2:
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(_two_cycles(), 2.0)
+            assert core.get_fee_rates(_PAIR) == _BTC_FEES
+        finally:
+            await core.stop()
 
 
 # ---------------------------------------------------------------------------

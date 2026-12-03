@@ -245,8 +245,9 @@ class TestKrakenDescriptor:
 
     def test_default_fees(self) -> None:
         d = _kraken()
-        assert d.default_maker_fee == Decimal("0.0025")
-        assert d.default_taker_fee == Decimal("0.004")
+        # Kraken Pro spot Tier 1 (https://www.kraken.com/pro/fees, checked 2026-12-03), #375
+        assert d.default_maker_fee == Decimal("0.004")
+        assert d.default_taker_fee == Decimal("0.008")
         assert isinstance(d.default_maker_fee, Decimal)
         assert isinstance(d.default_taker_fee, Decimal)
 

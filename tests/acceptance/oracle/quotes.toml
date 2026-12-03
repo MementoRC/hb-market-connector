@@ -1,8 +1,144 @@
 # Quote register. One [[quote]] per exact line or field quoted from a stored source.
 # Code that implements a rule cites "<source url> + <quote id>".
 #
-# [[quote]]
-# id = "Q-KRK-ADDORDER-001"                        # unique, stable, never reused
-# source = "kraken-rest-addorder"                  # must exist in sources/INDEX.toml
-# text = "exact quoted text, copied verbatim from the stored file"
-# locator = "Request body table, field `reduce_only`"   # the line or field it came from
+# Fields:
+#   id      unique, stable, never reused
+#   source  must exist in sources/INDEX.toml
+#   text    exact text, copied verbatim from the stored file (single line; the row
+#           tests assert it is still a substring of the stored file)
+#   locator the line or field it came from
+#
+# All quotes below are from the stored OpenAPI spec
+# https://docs.kraken.com/openapi/spot-rest.yaml (sources id kraken-openapi-spot-rest).
+
+[[quote]]
+id = "Q-KRK-ADD-PRICE-001"
+source = "kraken-openapi-spot-rest"
+text = "* &bull; Limit price for `limit` and `iceberg` orders"
+locator = "components.schemas.add.properties.price.description"
+
+[[quote]]
+id = "Q-KRK-ADD-PRICE-002"
+source = "kraken-openapi-spot-rest"
+text = "* &bull; Trigger price for `stop-loss`, `stop-loss-limit`, `take-profit`, `take-profit-limit`, `trailing-stop` and `trailing-stop-limit` orders"
+locator = "components.schemas.add.properties.price.description"
+
+[[quote]]
+id = "Q-KRK-ADD-PRICE-003"
+source = "kraken-openapi-spot-rest"
+text = "Either `price` or `price2` can be preceded by `+`, `-`, or `#` to specify the order price as an offset relative to the last traded price."
+locator = "components.schemas.add.properties.price.description, Relative Prices note"
+
+[[quote]]
+id = "Q-KRK-ADD-PRICE-004"
+source = "kraken-openapi-spot-rest"
+text = "Prices can also be suffixed with a `%` to signify the relative amount as a percentage, rather than an absolute price difference."
+locator = "components.schemas.add.properties.price.description, Relative Prices note"
+
+[[quote]]
+id = "Q-KRK-ADD-PRICE-005"
+source = "kraken-openapi-spot-rest"
+text = "* &bull; Trailing Stops: Must use a relative price for this field, namely the `+` prefix, from which the direction will be automatic based on if the original order is a buy or sell (no need to use `-` or `#`). The `%` suffix also works for these order types to use a relative percentage price."
+locator = "components.schemas.add.properties.price.description, Trailing Stops note"
+
+[[quote]]
+id = "Q-KRK-ADD-PRICE2-001"
+source = "kraken-openapi-spot-rest"
+text = "* &bull; Limit price for `stop-loss-limit`, `take-profit-limit` and `trailing-stop-limit` orders"
+locator = "components.schemas.add.properties.price2.description"
+
+[[quote]]
+id = "Q-KRK-ADD-PRICE2-002"
+source = "kraken-openapi-spot-rest"
+text = "* &bull; Trailing Stops: Must use a relative price for this field, namely one of the `+` or `-` prefixes. This will provide the offset from the trigger price to the limit price, i.e. +0 would set the limit price equal to the trigger price. The `%` suffix also works for this field to use a relative percentage limit price."
+locator = "components.schemas.add.properties.price2.description, Trailing Stops note"
+
+[[quote]]
+id = "Q-KRK-ORDER-STATUS-001"
+source = "kraken-openapi-spot-rest"
+text = "* pending = order pending book entry"
+locator = "components.schemas.open.properties.status.description (also components.schemas.closed)"
+
+[[quote]]
+id = "Q-KRK-ORDER-STATUS-002"
+source = "kraken-openapi-spot-rest"
+text = "* open = open order"
+locator = "components.schemas.open.properties.status.description (also components.schemas.closed)"
+
+[[quote]]
+id = "Q-KRK-ORDER-STATUS-003"
+source = "kraken-openapi-spot-rest"
+text = "* closed = closed order"
+locator = "components.schemas.open.properties.status.description (also components.schemas.closed)"
+
+[[quote]]
+id = "Q-KRK-ORDER-STATUS-004"
+source = "kraken-openapi-spot-rest"
+text = "* canceled = order canceled"
+locator = "components.schemas.open.properties.status.description (also components.schemas.closed)"
+
+[[quote]]
+id = "Q-KRK-ORDER-STATUS-005"
+source = "kraken-openapi-spot-rest"
+text = "* expired = order expired"
+locator = "components.schemas.open.properties.status.description (also components.schemas.closed)"
+
+[[quote]]
+id = "Q-KRK-CLOSED-OFS-001"
+source = "kraken-openapi-spot-rest"
+text = "Result offset for pagination. Deprecated, use `with_cursor` and `cursor` instead. Offset pagination will be removed in a future release, with separate notice."
+locator = "requestBodies.closedOrders ofs.description (Get Closed Orders Request Body)"
+
+[[quote]]
+id = "Q-KRK-ADD-USERREF-001"
+source = "kraken-openapi-spot-rest"
+text = "`userref` is an optional user-specified integer id that can be associated with any number of orders."
+locator = "components.schemas.add.properties.userref.description"
+
+[[quote]]
+id = "Q-KRK-ADD-USERREF-002"
+source = "kraken-openapi-spot-rest"
+text = "This field is mutually exclusive with <code>cl_ord_id</code> parameter."
+locator = "components.schemas.add.properties.userref.description"
+
+[[quote]]
+id = "Q-KRK-ADD-USERREF-003"
+source = "kraken-openapi-spot-rest"
+text = "format: int32"
+locator = "components.schemas.add.properties.userref (type: integer, format: int32); the row checks it inside the add.userref block"
+
+[[quote]]
+id = "Q-KRK-PAIR-TICKSIZE-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Minimum increment between valid price levels"
+locator = "components.schemas.AssetPair tick_size"
+
+[[quote]]
+id = "Q-KRK-PAIR-ORDERMIN-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Minimum order size (in terms of base currency)"
+locator = "components.schemas.AssetPair ordermin"
+
+[[quote]]
+id = "Q-KRK-PAIR-COSTMIN-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Minimum order cost (in terms of quote currency)"
+locator = "components.schemas.AssetPair costmin"
+
+[[quote]]
+id = "Q-KRK-PAIR-LOTDEC-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Number of decimal places for volume (base asset terms)"
+locator = "components.schemas.AssetPair lot_decimals"
+
+[[quote]]
+id = "Q-KRK-ORDER-REFID-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Referral order transaction ID that created this order"
+locator = "components.schemas.open.properties.refid (the only doc text for refid; see conflicts.md C-001)"
+
+[[quote]]
+id = "Q-KRK-ORDER-VOLEXEC-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Volume executed (base currency)"
+locator = "components.schemas.open.properties.vol_exec"

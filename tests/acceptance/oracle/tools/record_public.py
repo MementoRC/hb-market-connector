@@ -4,16 +4,22 @@ Network is used only here and in snapshot_docs.py. Only GET requests to
 https://api.kraken.com/0/public/ are allowed. No auth headers are ever sent
 or stored.
 
+REST pair format: use the REST altname (e.g. XBTUSD, ETHUSD), NOT the WebSocket
+wsname (XBT/USD). A wsname-style pair makes Kraken answer
+{"error":["EQuery:Unknown asset pair"]}; the recorder then fails and stores
+nothing. A non-empty "error" array in any response is always a hard failure.
+
 Usage:
-    python -I record_public.py assetpairs [--pair XBT/USD] [--name NAME]
-    python -I record_public.py ticker --pair XBT/USD [--name NAME]
-    python -I record_public.py depth --pair XBT/USD --count 10 [--name NAME]
+    python -I record_public.py assetpairs [--pair XBTUSD,ETHUSD] [--name NAME]
+    python -I record_public.py ticker --pair XBTUSD [--name NAME]
+    python -I record_public.py depth --pair XBTUSD --count 10 [--name NAME]
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import sys
 import tomllib
@@ -66,6 +72,17 @@ def fetch(url: str) -> bytes:
     return data
 
 
+def check_response(raw: bytes, url: str) -> None:
+    """Fail loudly (nothing is stored) unless the body is JSON with an empty 'error' list."""
+    try:
+        body = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"non-JSON response from {url}: {raw[:200]!r}") from exc
+    errors = body.get("error") if isinstance(body, dict) else ["response is not a JSON object"]
+    if errors:
+        raise RuntimeError(f"Kraken returned error {errors} for {url}; nothing stored")
+
+
 def _esc(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -94,6 +111,7 @@ def record(name: str, url: str) -> dict[str, str]:
     if not NAME_RE.match(name):
         raise ValueError(f"invalid fixture name: {name!r}")
     raw = fetch(url)
+    check_response(raw, url)
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     (FIXTURES_DIR / f"{name}.json").write_bytes(raw)
     entry = {
@@ -110,7 +128,7 @@ def record(name: str, url: str) -> dict[str, str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("endpoint", choices=sorted(ENDPOINTS))
-    parser.add_argument("--pair", help="asset pair, e.g. XBT/USD")
+    parser.add_argument("--pair", help="REST altname, e.g. XBTUSD (not XBT/USD)")
     parser.add_argument("--count", type=int, help="depth count")
     parser.add_argument("--name", help="fixture name (default derived)")
     args = parser.parse_args(argv)

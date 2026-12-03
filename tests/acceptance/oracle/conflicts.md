@@ -6,4 +6,9 @@ an owner-decision row in decisions.md. status: candidate | open | decided | clos
 
 | id | doc quote id | observed fixture | description | owner decision | status |
 |----|--------------|------------------|-------------|----------------|--------|
-| C-001 | (none yet: known doc gap) | (none yet) | #292: `refid` on a released conditional close order is not documented by the exchange docs; the observed behaviour must be recorded before any rule is written. | (none) | candidate |
+| C-001 | Q-KRK-ORDER-REFID-001 | (none yet) | #292: `refid` is documented only as "Referral order transaction ID that created this order". It does not say that a released conditional close order carries the entry's `refid`, yet the connector classifies released closes by `refid` or shared `userref`. The observed behaviour must be recorded as a fixture before any rule is written. | (none) | candidate |
+| C-002 | Q-KRK-ADD-USERREF-003 | (none yet; private endpoint, cannot be recorded by tools/record_public.py) | The doc types `userref` as `integer`, `format: int32`, which includes negative values, but gives no statement about negative userrefs being accepted and echoed. The connector's linked-order codec relies on negative userrefs (its docstring cites a live check on 2026-11-18, not stored here). | (none) | candidate |
+
+Phase 2 found no disagreement between the stored AssetPairs, Depth and Ticker fixtures and
+the stored spec: field names, array shapes and `tick_size == 10**-pair_decimals` for both
+recorded pairs are consistent.

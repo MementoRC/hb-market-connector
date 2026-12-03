@@ -28,11 +28,10 @@ Rows are pytest functions in this directory, marked `@pytest.mark.oracle`. Each 
 a docstring header:
 
 ```
-oracle: specified | derived | property | owner-decision
-id: T7-<area>-<nnn>
-source: <quote id> | <fixture name> | <decision id> | <relation>
-issue: #<n>
+<row id> | <specified|derived|property|owner-decision> | <quote ids | fixture name + sha256 | decision id | relation>
 ```
+
+Row ids: S (specified), D (derived), P (property), O (owner-decision).
 
 ## Layout
 
@@ -47,10 +46,41 @@ issue: #<n>
 Network is used only by the two recorders; everything else is offline.
 
 - `pixi run oracle-snapshot -- id=url ...` or `-- --toml pairs.toml`: store doc copies
-- `pixi run oracle-record -- ticker --pair XBT/USD`: Kraken PUBLIC REST only
+- `pixi run oracle-record -- ticker --pair XBTUSD`: Kraken PUBLIC REST only
   (AssetPairs, Ticker, Depth). Refuses any `/0/private/` path; no auth headers.
+  Pairs use the REST altname (`XBTUSD`), not the WebSocket wsname (`XBT/USD`).
+  A response with a non-empty `error` array is a hard failure and nothing is stored.
 - `pixi run oracle-manifest`: regenerate `MANIFEST.sha256` (run after any intended change)
 - `pixi run oracle-verify`: fail on any mismatch, missing or extra file
+
+## Rows (phase 2)
+
+Run with `pixi run test -m oracle`. Helpers are in `oracle_support.py` (stored-source and
+fixture loaders that assert the pinned hashes, plus a replaying REST double).
+
+- specified (`test_rows_specified.py`): S1a/b/c AddOrder price and price2 per order type,
+  trailing prefixes, percent syntax; S2a/b/c order statuses; S3 ClosedOrders `ofs`; S4a-d
+  userref type, range and exclusivity; S5 price increment follows `tick_size`.
+- derived (`test_rows_derived.py`): D1 AssetPairs to trading rules, D2 Depth to book, D3 Ticker to prices.
+- property (`test_rows_property.py`): P1 book never crossed and replay deterministic, P2 fill
+  volumes sum to `vol_exec`, P3 status transitions follow the documented order model.
+
+Red rows are expected findings (see `decisions.md`, `conflicts.md`); never edit a row to turn it green.
+
+### No non-memory oracle (no row written)
+
+- S1 `iceberg` and `settle-position` order types: documented, but the connector does not
+  offer them. Whether to support them is a scope decision, not an exchange fact.
+- S3 ClosedOrders paging behaviour without `with_cursor`: the stored docs describe only the
+  cursor mode (50 orders per page); they do not say what a client without it must do to
+  see older orders, so "the connector must page" has no oracle.
+- P1 wire format: the stored sources include no WebSocket v1 book documentation, so the
+  snapshot and delta frames in P1 follow the layout the connector's own decoder accepts.
+  P1 asserts only invariants (no crossed book, replay determinism, equality with a reference
+  book rule), not the wire format.
+- D3 mid price: `(bid + ask) / 2` is the definition of a mid price, not a documented field.
+- P2/P3 transitions are limited to those the status list supports: the docs give status
+  meanings, not an explicit transition table, so only pending -> open -> end-state paths are used.
 
 TODO: public WebSocket v2 book recorder. Not included: the stdlib has no WebSocket
 client, and adding a dependency or hand-rolling the protocol is out of scope for phase 1.

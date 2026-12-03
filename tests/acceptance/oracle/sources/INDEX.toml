@@ -1,9 +1,44 @@
-# Stored documentation copies (raw bytes under sources/files/). One [[source]] per copy.
-# Managed by tools/snapshot_docs.py.
-#
-# [[source]]
-# id = "kraken-rest-addorder"                      # unique, used as file stem
-# url = "https://docs.kraken.com/api/docs/rest-api/add-order"
-# retrieved_utc = "2026-12-03T00:00:00Z"
-# sha256 = "<sha256 of the stored file bytes>"
-# file = "files/kraken-rest-addorder.html"
+# Stored documentation copies. Schema and example: see the README.
+# Managed by tools/snapshot_docs.py; do not hand-edit entries.
+
+[[source]]
+id = "kraken-openapi-spot-rest"
+url = "https://docs.kraken.com/openapi/spot-rest.yaml"
+retrieved_utc = "2026-12-03T23:07:37Z"
+sha256 = "bfc82d2448f0027afd321648efb591cc68cfe3c8189e3a6d8e8186219b3c542a"
+file = "files/kraken-openapi-spot-rest.yaml"
+
+[[source]]
+id = "kraken-rest-add-order"
+url = "https://docs.kraken.com/api/docs/rest-api/add-order"
+retrieved_utc = "2026-12-03T23:04:26Z"
+sha256 = "cd92ee41fae520f4a253efd0b021b1ebf2558e8545b2e718421d8739ddf37b96"
+file = "files/kraken-rest-add-order.html"
+
+[[source]]
+id = "kraken-rest-asset-pairs"
+url = "https://docs.kraken.com/api/docs/rest-api/get-tradable-asset-pairs"
+retrieved_utc = "2026-12-03T23:04:29Z"
+sha256 = "ea0f17dc45228853f2f4d253089b3efd86e362d7d177d28538b477554edc8e05"
+file = "files/kraken-rest-asset-pairs.html"
+
+[[source]]
+id = "kraken-rest-closed-orders"
+url = "https://docs.kraken.com/api/docs/rest-api/get-closed-orders"
+retrieved_utc = "2026-12-03T23:04:27Z"
+sha256 = "889670b4793fdadc45bec552f17206b278bac7a2839127234bb1e8fa6649a315"
+file = "files/kraken-rest-closed-orders.html"
+
+[[source]]
+id = "kraken-rest-order-book"
+url = "https://docs.kraken.com/api/docs/rest-api/get-order-book"
+retrieved_utc = "2026-12-03T23:04:29Z"
+sha256 = "d08e36b36ce850532b691dfb48fbafefafd78ec83a97e1b836cb74271f648fb7"
+file = "files/kraken-rest-order-book.html"
+
+[[source]]
+id = "kraken-rest-orders-info"
+url = "https://docs.kraken.com/api/docs/rest-api/get-orders-info"
+retrieved_utc = "2026-12-03T23:04:27Z"
+sha256 = "d1fc6be9b66bac743f4a9ee412d59a73654e29c2259d1b66f5c30733fcf19ce3"
+file = "files/kraken-rest-orders-info.html"

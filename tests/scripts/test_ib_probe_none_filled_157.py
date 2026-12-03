@@ -40,6 +40,11 @@ class _Event:
         self.handlers.append(handler)
         return self
 
+    def __isub__(self, handler: Any) -> _Event:
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+        return self
+
     def emit(self, *args: Any) -> None:
         for handler in list(self.handlers):
             handler(*args)

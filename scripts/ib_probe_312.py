@@ -239,14 +239,10 @@ async def place_and_track(
                 await cancel_and_wait(ib, trade)
         raise
     finally:
-        # Minimal event stand-ins (no __isub__) raise TypeError; teardown must not mask results.
-        with contextlib.suppress(TypeError):
-            ib.execDetailsEvent -= on_exec
-        with contextlib.suppress(TypeError):
-            ib.orderStatusEvent -= on_status
+        ib.execDetailsEvent -= on_exec
+        ib.orderStatusEvent -= on_status
         if args.no_tif:
-            with contextlib.suppress(TypeError):
-                ib.errorEvent -= on_error
+            ib.errorEvent -= on_error
     if args.no_tif:
         print(f"[{ts()}] {summarize_tif_probe(error_codes, trade.orderStatus.status)}")
     live["trade"] = trade

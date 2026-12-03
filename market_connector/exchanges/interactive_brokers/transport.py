@@ -464,7 +464,10 @@ def _hb_to_ib_order(hb_order: HBOrder) -> Any:
 
     if hb_order.order_type == OrderType.MARKET:
         market = Order(action=action, orderType="MKT", totalQuantity=_exact(hb_order.amount))
-        # Explicit DAY: without it IB answers 10349 and ib_async locally cancels the trade.
+        # Explicit TIF is REQUIRED. Verified live 2026-12-03 (#157): with an empty TIF,
+        # ib_async 3.0 / server 226 gets error 10052 "Invalid time in force: Empty" and the
+        # order is rejected. On 2.1 / server 178 IB answered 10349 (preset DAY) and
+        # ib_async logged the trade as Cancelled although it filled.
         market.tif = str(hb_order.time_in_force)
         if hb_order.outside_rth:
             market.outsideRth = True

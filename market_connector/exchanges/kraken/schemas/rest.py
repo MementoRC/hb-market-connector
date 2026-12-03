@@ -155,6 +155,22 @@ BalanceExResult = dict[str, BalanceExInfo]
 
 
 # ---------------------------------------------------------------------------
+# /0/private/TradeVolume
+# ---------------------------------------------------------------------------
+
+
+class TradeVolumeFee(_Base):
+    fee: str = "0"
+
+
+class TradeVolumeResult(_Base):
+    """Fee schedule per pair; ``fee`` values are percent strings (``"0.2600"`` = 0.26%)."""
+
+    fees: dict[str, TradeVolumeFee] = Field(default_factory=dict)
+    fees_maker: dict[str, TradeVolumeFee] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
 # /0/private/GetWebSocketsToken
 # ---------------------------------------------------------------------------
 

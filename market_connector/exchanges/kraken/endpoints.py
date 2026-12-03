@@ -38,6 +38,7 @@ ENDPOINT_REGISTRY: dict[str, Endpoint] = {
     "closed_orders": Endpoint(path="/0/private/ClosedOrders", method="POST"),
     "query_orders": Endpoint(path="/0/private/QueryOrders", method="POST"),
     "query_trades": Endpoint(path="/0/private/QueryTrades", method="POST"),
+    "trade_volume": Endpoint(path="/0/private/TradeVolume", method="POST"),
     # ------------------------------------------------------------------
     # Matching / trading endpoints  (rate_limit_pool="matching")
     # ------------------------------------------------------------------

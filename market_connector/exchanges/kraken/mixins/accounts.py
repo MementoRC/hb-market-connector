@@ -12,11 +12,19 @@ from market_connector.exchanges.kraken.schemas.rest import (
     BalanceExResult,
     BalanceResult,
     KrakenResponse,
+    TradeVolumeResult,
     WebSocketsTokenResult,
 )
 
 if TYPE_CHECKING:
     from market_connector.exchanges.kraken.mixins.protocols import HasReady, HasRest
+
+
+def _normalize_pair_key(key: str) -> str:
+    """Map a Kraken internal pair key (``XXBTZUSD``) to its altname form (``XBTUSD``)."""
+    if len(key) == 8 and key[0] == "X" and key[4] in "XZ":
+        return key[1:4] + key[5:]
+    return key
 
 
 class AccountsMixin:
@@ -78,6 +86,41 @@ class AccountsMixin:
         )
         raise_on_kraken_error(parsed.error)
         return parsed.result or {}
+
+    async def get_trade_volume(
+        self: HasRest & HasReady,  # type: ignore[valid-type]
+        pairs: list[str],
+    ) -> dict[str, tuple[Decimal, Decimal]]:
+        """Return the account fee schedule per requested pair as ``(maker, taker)`` fractions.
+
+        Kraken reports percent strings (``"0.2600"`` = 0.26%); they are converted to
+        Decimal fractions.  Response keys may be altnames (``XBTUSD``) or internal keys
+        (``XXBTZUSD``); results are keyed by the requested pair string.
+
+        Raises:
+            GatewayNotStartedError: If the gateway has not been started.
+            ExchangePermissionError: If the API key lacks the required permission.
+        """
+        if not self.ready:
+            raise GatewayNotStartedError("Gateway not started")
+
+        response = await self._rest.request("trade_volume", data={"pair": ",".join(pairs)})
+        parsed: KrakenResponse[TradeVolumeResult] = KrakenResponse[
+            TradeVolumeResult
+        ].model_validate(response.raw)
+        raise_on_kraken_error(parsed.error)
+        result = parsed.result
+        if result is None:
+            return {}
+        by_requested: dict[str, str] = {_normalize_pair_key(p): p for p in pairs}
+        fees: dict[str, tuple[Decimal, Decimal]] = {}
+        for key, taker in result.fees.items():
+            requested = by_requested.get(_normalize_pair_key(key))
+            maker = result.fees_maker.get(key)
+            if requested is None or maker is None:
+                continue
+            fees[requested] = (Decimal(maker.fee) / 100, Decimal(taker.fee) / 100)
+        return fees
 
     async def get_websockets_token(self: HasRest & HasReady) -> tuple[str, int]:  # type: ignore[valid-type]
         """Fetch a short-lived WebSocket authentication token from Kraken.

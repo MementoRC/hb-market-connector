@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from market_connector.exchanges.kraken.hb_compat.kraken_connector_core import KrakenConnectorCore
+from market_connector.exchanges.kraken.hb_compat.kraken_connector_core import (
+    DEFAULT_MAKER_FEE,
+    DEFAULT_TAKER_FEE,
+    KrakenConnectorCore,
+)
 from market_connector.exchanges.kraken.kraken_gateway import KrakenGateway
 from market_connector.exchanges.kraken.mixins.orders import KRAKEN_ORDER_CAPABILITIES
 from market_connector.exchanges.kraken.schemas.enums import KrakenAPITier
@@ -81,8 +84,8 @@ KRAKEN_DESCRIPTOR = ExchangeDescriptor(
         ),
     ),
     example_pair="ETH-USDC",
-    default_maker_fee=Decimal("0.0025"),
-    default_taker_fee=Decimal("0.004"),
+    default_maker_fee=DEFAULT_MAKER_FEE,
+    default_taker_fee=DEFAULT_TAKER_FEE,
     order_capabilities=KRAKEN_ORDER_CAPABILITIES,
     has_core=True,
     create=_create,

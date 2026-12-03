@@ -43,7 +43,11 @@ from data_type_primitives import OrderBookEntry, OrderBookSnapshot, TradingRules
 from data_type_primitives.common import OrderType, PositionAction, PriceType, TradeType
 from data_type_primitives.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 
-from market_connector.exceptions import ExchangeCancelOnlyError, ExchangeUnavailableError
+from market_connector.exceptions import (
+    ExchangeCancelOnlyError,
+    ExchangePermissionError,
+    ExchangeUnavailableError,
+)
 from market_connector.exchanges.kraken.errors import KrakenAPIError
 from market_connector.exchanges.kraken.hb_compat.kraken_core_support import (
     NAN,
@@ -89,6 +93,11 @@ if TYPE_CHECKING:
     from market_connector.hb_compat.event_bus import EventBus
 
 logger = get_logger(__name__)
+
+# Kraken Pro spot Tier 1 fee fractions, used until TradeVolume answers:
+# https://www.kraken.com/pro/fees (checked 2026-12-03)
+DEFAULT_MAKER_FEE = Decimal("0.004")
+DEFAULT_TAKER_FEE = Decimal("0.008")
 
 KRAKEN_ORDER_STATE_MAP: Mapping[KrakenOrderState, OrderState] = {
     KrakenOrderState.PENDING: OrderState.PENDING_CREATE,
@@ -292,6 +301,10 @@ class KrakenConnectorCore:
         self._available: dict[str, Decimal] = {}
         self._rules_loaded = False
         self._balances_loaded = False
+        self._fees: dict[str, tuple[Decimal, Decimal]] = {}  # hb pair -> (maker, taker)
+        self._fee_permission_warned = False
+        self._fee_seq = 0
+        self._fee_applied_seq = 0
 
     # ------------------------------------------------------------------
     # Readiness
@@ -344,7 +357,7 @@ class KrakenConnectorCore:
             return
         loop = asyncio.get_running_loop()
         self._loop_tasks = [
-            loop.create_task(self._periodic(self.update_trading_rules, self._rules_interval)),
+            loop.create_task(self._periodic(self._refresh_rules_and_fees, self._rules_interval)),
             loop.create_task(self._periodic(self.update_balances, self._balance_interval)),
             loop.create_task(self._periodic(self._refresh_prices, self._price_interval)),
         ]
@@ -380,6 +393,16 @@ class KrakenConnectorCore:
 
     def _live_tasks(self) -> set[asyncio.Task[Any]]:
         return {t for t in self._tasks if not t.done()}
+
+    async def _refresh_rules_and_fees(self) -> None:
+        """Refresh trading rules, then account fees right away (fee failures never fail rules)."""
+        await self.update_trading_rules()
+        try:
+            await self.update_fees()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.warning("fee refresh failed; keeping last good rates", exc_info=True)
 
     async def _periodic(self, refresh: Callable[[], Awaitable[None]], interval: float) -> None:
         failures = 0
@@ -1213,6 +1236,39 @@ class KrakenConnectorCore:
             available[asset] = available.get(asset, Decimal(0)) + total - Decimal(entry.hold_trade)
         self._balances, self._available = balances, available
         self._balances_loaded = True
+
+    async def update_fees(self) -> None:
+        """Refresh per-pair ``(maker, taker)`` fee fractions from TradeVolume.
+
+        No-op until the trading rules are loaded. Never gates readiness. A failure keeps
+        the last good values; a missing API-key permission is logged once, then ignored.
+        """
+        if not self._rules_loaded:
+            return
+        wire = dict(self._wire_pairs)
+        if not wire:
+            return
+        self._fee_seq += 1
+        seq = self._fee_seq
+        try:
+            fees = await self._gateway.get_trade_volume(sorted(set(wire.values())))
+        except ExchangePermissionError:
+            if not self._fee_permission_warned:
+                self._fee_permission_warned = True
+                logger.warning(
+                    "TradeVolume denied (API key lacks permission); using default fee rates"
+                )
+            return
+        self._fee_permission_warned = False
+        if seq < self._fee_applied_seq or self._wire_pairs != wire:
+            return  # a newer refresh already landed, or the pair table changed mid-flight
+        self._fee_applied_seq = seq
+        kept = {pair: rate for pair, rate in self._fees.items() if pair in wire}
+        self._fees = {**kept, **{pair: fees[w] for pair, w in wire.items() if w in fees}}
+
+    def get_fee_rates(self, trading_pair: str) -> tuple[Decimal, Decimal]:
+        """``(maker, taker)`` fee fractions; Tier 1 defaults until TradeVolume answers."""
+        return self._fees.get(trading_pair, (DEFAULT_MAKER_FEE, DEFAULT_TAKER_FEE))
 
     def get_balance(self, asset: str) -> Decimal:
         return self._balances.get(asset, Decimal(0))

@@ -65,6 +65,7 @@ class TestEndpointRegistry:
             ("open_orders", "/0/private/OpenOrders"),
             ("query_orders", "/0/private/QueryOrders"),
             ("query_trades", "/0/private/QueryTrades"),
+            ("trade_volume", "/0/private/TradeVolume"),  # #375
         ],
     )
     def test_private_endpoints_post_method(self, name: str, expected_path: str) -> None:
@@ -105,6 +106,7 @@ class TestEndpointRegistry:
             "query_trades",
             "add_order",
             "cancel_order",
+            "trade_volume",  # #375
         }
         missing = expected - set(ENDPOINT_REGISTRY.keys())
         assert not missing, f"Missing endpoints: {missing}"

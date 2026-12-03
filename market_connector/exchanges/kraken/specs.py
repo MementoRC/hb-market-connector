@@ -157,6 +157,7 @@ KRAKEN_RATE_LIMIT_SPEC: TieredRateLimitSpec = TieredRateLimitSpec(
         "query_orders": [("private", 1)],
         "query_trades": [("private", 2)],
         "get_websockets_token": [("private", 1)],
+        "trade_volume": [("private", 1)],
     },
     keyed_endpoint_pools={
         "add_order": [("matching", 1)],

@@ -6,7 +6,11 @@ from decimal import Decimal
 
 import pytest
 
-from market_connector.exceptions import AuthenticationError, GatewayNotStartedError
+from market_connector.exceptions import (
+    AuthenticationError,
+    ExchangePermissionError,
+    GatewayNotStartedError,
+)
 from market_connector.exchanges.kraken.mixins.accounts import AccountsMixin
 from market_connector.testing.mock_transport import MockRestClient
 
@@ -111,6 +115,82 @@ async def test_get_balances_not_ready_raises():
     mixin._started = False
     with pytest.raises(GatewayNotStartedError):
         await mixin.get_balances()
+
+
+# ---------------------------------------------------------------------------
+# get_trade_volume (#375): TradeVolume fee schedule, percent strings -> fractions
+# ---------------------------------------------------------------------------
+
+
+class _RecordingRest(MockRestClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[tuple[str, dict]] = []
+
+    async def request(self, endpoint_name, params=None, data=None, headers=None):  # type: ignore[no-untyped-def]
+        self.requests.append((endpoint_name, dict(data or params or {})))
+        return await super().request(endpoint_name, params=params, data=data, headers=headers)
+
+
+def _trade_volume_fixture(fees: dict, fees_maker: dict) -> dict:
+    return {
+        "error": [],
+        "result": {
+            "currency": "ZUSD",
+            "volume": "612.1234",
+            "fees": {k: {"fee": v, "minfee": "0.1000"} for k, v in fees.items()},
+            "fees_maker": {k: {"fee": v, "minfee": "0.0000"} for k, v in fees_maker.items()},
+        },
+    }
+
+
+async def test_get_trade_volume_375_posts_comma_joined_pairs_and_parses_fractions():
+    rest = _RecordingRest()
+    rest.register(
+        "trade_volume",
+        _trade_volume_fixture(
+            {"XBTUSD": "0.2600", "ETHUSD": "0.4000"},
+            {"XBTUSD": "0.1600", "ETHUSD": "0.2500"},
+        ),
+    )
+    mixin = _TestableAccounts(rest)
+    fees = await mixin.get_trade_volume(["XBTUSD", "ETHUSD"])
+    assert rest.requests == [("trade_volume", {"pair": "XBTUSD,ETHUSD"})]
+    # value is (maker, taker) as Decimal fractions (percent / 100), keyed by requested pair
+    assert fees == {
+        "XBTUSD": (Decimal("0.0016"), Decimal("0.0026")),
+        "ETHUSD": (Decimal("0.0025"), Decimal("0.0040")),
+    }
+    for maker, taker in fees.values():
+        assert isinstance(maker, Decimal)
+        assert isinstance(taker, Decimal)
+
+
+async def test_get_trade_volume_375_maps_internal_keys_back_to_requested_pair():
+    rest = _RecordingRest()
+    rest.register(
+        "trade_volume",
+        _trade_volume_fixture({"XXBTZUSD": "0.4000"}, {"XXBTZUSD": "0.2500"}),
+    )
+    mixin = _TestableAccounts(rest)
+    fees = await mixin.get_trade_volume(["XBTUSD"])
+    assert fees == {"XBTUSD": (Decimal("0.0025"), Decimal("0.0040"))}
+
+
+async def test_get_trade_volume_375_not_ready_raises():
+    rest = _RecordingRest()
+    mixin = _TestableAccounts(rest)
+    mixin._started = False
+    with pytest.raises(GatewayNotStartedError):
+        await mixin.get_trade_volume(["XBTUSD"])
+
+
+async def test_get_trade_volume_375_permission_error_raises():
+    rest = _RecordingRest()
+    rest.register("trade_volume", {"error": ["EGeneral:Permission denied"], "result": None})
+    mixin = _TestableAccounts(rest)
+    with pytest.raises(ExchangePermissionError):
+        await mixin.get_trade_volume(["XBTUSD"])
 
 
 # ---------------------------------------------------------------------------

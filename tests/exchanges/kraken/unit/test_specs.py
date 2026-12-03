@@ -152,13 +152,13 @@ class TestKrakenRateLimitSpec:
         assert (pool.capacity, pool.refill_rate) == (1, 1.0)
 
     def test_endpoint_pools_covers_private_endpoints(self) -> None:
-        expected = {"balance", "open_orders", "query_orders", "query_trades"}
+        expected = {"balance", "open_orders", "query_orders", "query_trades", "trade_volume"}
         assert expected <= set(KRAKEN_RATE_LIMIT_SPEC.endpoint_pools.keys())
 
     def test_query_trades_costs_two(self) -> None:
         assert KRAKEN_RATE_LIMIT_SPEC.endpoint_pools["query_trades"] == [("private", 2)]
 
-    @pytest.mark.parametrize("name", ["balance", "open_orders", "query_orders"])
+    @pytest.mark.parametrize("name", ["balance", "open_orders", "query_orders", "trade_volume"])
     def test_other_private_endpoints_cost_one(self, name: str) -> None:
         assert KRAKEN_RATE_LIMIT_SPEC.endpoint_pools[name] == [("private", 1)]
 

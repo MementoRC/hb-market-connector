@@ -1,0 +1,9 @@
+# Recorded public fixtures (raw response bytes). Managed by tools/record_public.py.
+# Fields: name, url, recorded_utc, sha256, file.
+#
+# [[fixture]]
+# name = "kraken-ticker-XBTUSD"
+# url = "https://api.kraken.com/0/public/Ticker?pair=XBT%2FUSD"
+# recorded_utc = "2026-12-03T00:00:00Z"
+# sha256 = "<sha256 of raw response bytes>"
+# file = "fixtures/kraken-ticker-XBTUSD.json"

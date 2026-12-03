@@ -1,0 +1,9 @@
+# Stored documentation copies (raw bytes under sources/files/). One [[source]] per copy.
+# Managed by tools/snapshot_docs.py.
+#
+# [[source]]
+# id = "kraken-rest-addorder"                      # unique, used as file stem
+# url = "https://docs.kraken.com/api/docs/rest-api/add-order"
+# retrieved_utc = "2026-12-03T00:00:00Z"
+# sha256 = "<sha256 of the stored file bytes>"
+# file = "files/kraken-rest-addorder.html"

@@ -1,0 +1,51 @@
+# T7 oracle store tamper guard: verifies MANIFEST.sha256 and requires a manifest
+# update whenever a PR touches tests/acceptance/oracle/.
+name: Oracle guard
+
+on:
+  push:
+    branches: [development]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  oracle-guard:
+    name: Oracle manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          environments: default
+
+      - name: Verify oracle manifest
+        run: pixi run oracle-verify
+
+      - name: Require manifest update with oracle changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- tests/acceptance/oracle/)"
+          if [ -z "$changed" ]; then
+            echo "no oracle changes"
+            exit 0
+          fi
+          if ! printf '%s\n' "$changed" | grep -qx 'tests/acceptance/oracle/MANIFEST.sha256'; then
+            echo "::error::tests/acceptance/oracle/ changed without MANIFEST.sha256"
+            printf '%s\n' "$changed"
+            exit 1
+          fi

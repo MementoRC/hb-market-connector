@@ -1,0 +1,8 @@
+# Quote register. One [[quote]] per exact line or field quoted from a stored source.
+# Code that implements a rule cites "<source url> + <quote id>".
+#
+# [[quote]]
+# id = "Q-KRK-ADDORDER-001"                        # unique, stable, never reused
+# source = "kraken-rest-addorder"                  # must exist in sources/INDEX.toml
+# text = "exact quoted text, copied verbatim from the stored file"
+# locator = "Request body table, field `reduce_only`"   # the line or field it came from

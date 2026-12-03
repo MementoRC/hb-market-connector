@@ -172,7 +172,7 @@ async def place_and_track(
         e = fill.execution
         live["execs"].append(e)
         live["max_cum"] = max(live["max_cum"], e.cumQty)
-        lag = trade.orderStatus.filled < e.cumQty
+        lag = (trade.orderStatus.filled or 0) < e.cumQty
         if lag:
             live["lag_seen"] = True
         print(
@@ -186,8 +186,9 @@ async def place_and_track(
             return
         s = trade.orderStatus
         live["statuses"].append((s.status, s.filled, s.remaining))
-        live["last_filled"] = s.filled
-        lag = s.filled < live["max_cum"]
+        filled = s.filled if s.filled is not None else 0  # ib_async 3.0: unset sentinel is None
+        live["last_filled"] = filled
+        lag = filled < live["max_cum"]
         if lag:
             live["lag_seen"] = True
         print(
@@ -238,10 +239,14 @@ async def place_and_track(
                 await cancel_and_wait(ib, trade)
         raise
     finally:
-        ib.execDetailsEvent -= on_exec
-        ib.orderStatusEvent -= on_status
+        # Minimal event stand-ins (no __isub__) raise TypeError; teardown must not mask results.
+        with contextlib.suppress(TypeError):
+            ib.execDetailsEvent -= on_exec
+        with contextlib.suppress(TypeError):
+            ib.orderStatusEvent -= on_status
         if args.no_tif:
-            ib.errorEvent -= on_error
+            with contextlib.suppress(TypeError):
+                ib.errorEvent -= on_error
     if args.no_tif:
         print(f"[{ts()}] {summarize_tif_probe(error_codes, trade.orderStatus.status)}")
     live["trade"] = trade
@@ -587,7 +592,7 @@ async def flatten_net(
         f"[{ts()}] flatten result {action} {abs(net)} {args.symbol}: "
         f"status={t.orderStatus.status} filled={t.orderStatus.filled}"
     )
-    complete = t.orderStatus.status == "Filled" and t.orderStatus.filled >= abs(net)
+    complete = t.orderStatus.status == "Filled" and (t.orderStatus.filled or 0) >= abs(net)
     if not complete:
         print(f"[{ts()}] FLATTEN INCOMPLETE: exposure may remain open; check the account")
     return complete

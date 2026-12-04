@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from market_connector.exceptions import GatewayNotStartedError
 from market_connector.exchanges.kraken.errors import raise_on_kraken_error
+from market_connector.exchanges.kraken.pairs import internal_key_altnames
 from market_connector.exchanges.kraken.schemas.rest import (
     BalanceExInfo,
     BalanceExResult,
@@ -20,11 +22,7 @@ if TYPE_CHECKING:
     from market_connector.exchanges.kraken.mixins.protocols import HasReady, HasRest
 
 
-def _normalize_pair_key(key: str) -> str:
-    """Map a Kraken internal pair key (``XXBTZUSD``) to its altname form (``XBTUSD``)."""
-    if len(key) == 8 and key[0] == "X" and key[4] in "XZ":
-        return key[1:4] + key[5:]
-    return key
+logger = logging.getLogger(__name__)
 
 
 class AccountsMixin:
@@ -112,10 +110,30 @@ class AccountsMixin:
         result = parsed.result
         if result is None:
             return {}
-        by_requested: dict[str, str] = {_normalize_pair_key(p): p for p in pairs}
+        requested_pairs = set(pairs)
+        altnames: dict[str, str] | None = None
         fees: dict[str, tuple[Decimal, Decimal]] = {}
         for key, taker in result.fees.items():
-            requested = by_requested.get(_normalize_pair_key(key))
+            requested = key if key in requested_pairs else None
+            if requested is None:
+                if altnames is None:
+                    try:
+                        altnames = await internal_key_altnames(self)
+                    except Exception:  # noqa: BLE001 - mapping must not discard direct fees
+                        logger.warning(
+                            "AssetPairs lookup failed; mapping only directly requested fee keys",
+                            exc_info=True,
+                        )
+                        altnames = {}
+                altname = altnames.get(key)
+                if altname is None and key in altnames.values():
+                    altname = key  # response key is already an altname
+                if altname is None:
+                    logger.warning("TradeVolume fee key %r not in AssetPairs; skipping", key)
+                    continue
+                # The caller may have requested the altname or the internal key.
+                equivalent = [altname] + [k for k, a in altnames.items() if a == altname]
+                requested = next((p for p in equivalent if p in requested_pairs), None)
             maker = result.fees_maker.get(key)
             if requested is None or maker is None:
                 continue

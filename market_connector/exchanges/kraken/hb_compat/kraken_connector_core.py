@@ -1065,6 +1065,10 @@ class KrakenConnectorCore:
                 OrderState.PARTIALLY_FILLED if partial else OrderState.OPEN,
                 time.time(),
             )
+        elif state is OrderState.PENDING_CREATE and order.current_state is OrderState.UNKNOWN:
+            # OD-005 (tests/acceptance/oracle/decisions.md): an UNKNOWN order Kraken reports
+            # ``pending`` becomes PENDING_CREATE; a more advanced state is never regressed.
+            self._set_state(order, OrderState.PENDING_CREATE, time.time())
 
     def _apply_terminal(self, order: InFlightOrder, info: OrderInfo, state: OrderState) -> None:
         if not self._fills_reconciled(order, info):

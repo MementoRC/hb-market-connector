@@ -170,6 +170,10 @@ async def test_get_trade_volume_375_posts_comma_joined_pairs_and_parses_fraction
 async def test_get_trade_volume_375_maps_internal_keys_back_to_requested_pair():
     rest = _RecordingRest()
     rest.register(
+        "asset_pairs",
+        {"error": [], "result": {"XXBTZUSD": {"altname": "XBTUSD", "wsname": "XBT/USD"}}},
+    )
+    rest.register(
         "trade_volume",
         _trade_volume_fixture({"XXBTZUSD": "0.4000"}, {"XXBTZUSD": "0.2500"}),
     )

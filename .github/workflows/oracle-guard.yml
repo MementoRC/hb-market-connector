@@ -39,7 +39,18 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- tests/acceptance/oracle/)"
+          # Diff from the merge base so unrelated base-branch progress is not counted.
+          merge_base="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+          changed="$(git diff --name-only "$merge_base" "$HEAD_SHA" -- tests/acceptance/ .github/workflows/oracle-guard.yml .github/CODEOWNERS)"
+          {
+            echo "### Protected files changed by this PR"
+            if [ -z "$changed" ]; then echo "none"; else printf -- '- %s\n' $changed; fi
+            echo
+            echo "The hash check alone is not the guarantee: a PR controls this workflow, the verifier"
+            echo "and the manifest. Review and approval (CODEOWNERS) plus"
+            echo "\`git diff <acceptance sha> -- tests/acceptance/\` are the hard guard."
+          } >> "$GITHUB_STEP_SUMMARY"
+          changed="$(git diff --name-only "$merge_base" "$HEAD_SHA" -- tests/acceptance/oracle/)"
           if [ -z "$changed" ]; then
             echo "no oracle changes"
             exit 0

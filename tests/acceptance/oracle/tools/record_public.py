@@ -48,8 +48,8 @@ def validate_url(url: str) -> None:
         raise ValueError(f"refusing private endpoint: {url}")
     if parsed.scheme != "https" or parsed.netloc != "api.kraken.com":
         raise ValueError(f"refusing non-Kraken URL: {url}")
-    if not parsed.path.startswith("/0/public/"):
-        raise ValueError(f"refusing non-public path: {url}")
+    if parsed.path not in {f"/0/public/{name}" for name in ENDPOINTS.values()}:
+        raise ValueError(f"refusing path outside AssetPairs/Ticker/Depth: {url}")
 
 
 def build_url(endpoint: str, pair: str | None, count: int | None) -> str:
@@ -64,23 +64,34 @@ def build_url(endpoint: str, pair: str | None, count: int | None) -> str:
     return url
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: a public Kraken endpoint must answer directly."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]  # noqa: ANN001, ANN201
+        raise RuntimeError(f"refusing redirect ({code}) from {req.full_url} to {newurl}")
+
+
 def fetch(url: str) -> bytes:
     validate_url(url)
     request = urllib.request.Request(url, method="GET", headers={"User-Agent": "oracle-record/1"})  # noqa: S310
-    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(request, timeout=30) as response:
         data: bytes = response.read()
     return data
 
 
 def check_response(raw: bytes, url: str) -> None:
-    """Fail loudly (nothing is stored) unless the body is JSON with an empty 'error' list."""
+    """Fail loudly (nothing stored) unless the body is a JSON object, error == [], with a result."""
     try:
         body = json.loads(raw)
     except ValueError as exc:
         raise RuntimeError(f"non-JSON response from {url}: {raw[:200]!r}") from exc
-    errors = body.get("error") if isinstance(body, dict) else ["response is not a JSON object"]
-    if errors:
-        raise RuntimeError(f"Kraken returned error {errors} for {url}; nothing stored")
+    if not isinstance(body, dict):
+        raise RuntimeError(f"response from {url} is not a JSON object; nothing stored")
+    if body.get("error") != []:
+        raise RuntimeError(f"Kraken returned error {body.get('error')!r} for {url}; nothing stored")
+    if "result" not in body:
+        raise RuntimeError(f"response from {url} has no 'result'; nothing stored")
 
 
 def _esc(value: str) -> str:

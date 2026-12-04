@@ -334,3 +334,70 @@ def test_p3_status_transitions_follow_documented_order_model(path: list[str]) ->
     venue.orders["OTX-1"] = _order("open", "0", [])
     _poll(core)
     assert order.current_state is final, "end state must be absorbing"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("pending", OrderState.PENDING_CREATE), ("open", OrderState.OPEN)],
+    ids=["recovered-pending", "recovered-open"],
+)
+def test_p4_lost_add_order_recovery_follows_reported_status(
+    status: str, expected: OrderState
+) -> None:
+    """P4 | property | lost-AddOrder recovery: Q-KRK-ORDER-STATUS-001, -002, OD-001, OD-005.
+
+    A placed order whose AddOrder reply is lost (transport error) is tracked UNKNOWN without a
+    txid. When the userref lookup finds it on Kraken, the recovered order takes the state of the
+    reported status: ``pending`` gives PENDING_CREATE (OD-005), ``open`` gives OPEN. The
+    userref comes from the request the connector actually sent; the real placement and
+    recovery path is exercised, not a preassigned txid.
+    """
+    import copy
+
+    import httpx
+
+    quote("Q-KRK-ORDER-STATUS-001")
+    quote("Q-KRK-ORDER-STATUS-002")
+    pairs = fixture("kraken-assetpairs-XBTUSDETHUSD", ASSETPAIRS_SHA)
+    found: dict[str, dict[str, Any]] = {}
+
+    def respond(endpoint: str, _body: dict[str, Any]) -> dict[str, Any]:
+        if endpoint == "asset_pairs":
+            return copy.deepcopy(pairs)
+        if endpoint == "add_order":
+            raise httpx.ConnectError("reply lost")
+        if endpoint == "open_orders":
+            return {"error": [], "result": {"open": copy.deepcopy(found)}}
+        if endpoint == "closed_orders":
+            return {"error": [], "result": {"closed": {}, "count": 0}}
+        raise AssertionError(f"unexpected endpoint {endpoint}")
+
+    rest = FakeRest(respond)
+    core = importlib.import_module(CORE_MOD).KrakenConnectorCore(
+        make_gateway(rest), event_bus=EventBus(name="oracle-p4")
+    )
+
+    async def scenario() -> InFlightOrder:
+        await core.update_trading_rules()
+        cid = core.buy("BTC-USD", Decimal("0.001"), OrderType.LIMIT, Decimal("100"))
+        await asyncio.gather(*list(core._tasks))
+        order = core.in_flight_orders[cid]
+        assert order.current_state is OrderState.UNKNOWN and order.exchange_order_id is None
+        sent = rest.bodies("add_order")[0]
+        found["OTX-LOST-1"] = {
+            **_order(status, "0", []),
+            "userref": sent["userref"],
+            "vol": sent["volume"],
+            "descr": {
+                "pair": "XBTUSD",
+                "type": sent["type"],
+                "ordertype": sent["ordertype"],
+                "price": sent["price"],
+            },
+        }
+        await core._resolve_unknown_orders()
+        return order
+
+    order = asyncio.run(scenario())
+    assert order.exchange_order_id == "OTX-LOST-1"
+    assert order.current_state is expected, f"recovered {status}: {order.current_state}"

@@ -181,7 +181,8 @@ def test_s2b_terminal_statuses_map_to_terminal_states() -> None:
     Documented end states (closed order, order canceled, order expired) map to done states;
     ``pending`` and ``open`` do not. ``expired`` maps exactly to CANCELED (OD-003). No
     exact state is asserted for ``canceled`` or ``closed`` (no quote or decision names one);
-    their exact mapping is covered by the consistency check S2d.
+    their exact mapping is only consistency-checked outside the oracle (tests/exchanges/
+    kraken/unit/test_status_paths_consistency_378.py).
     """
     from data_type_primitives.in_flight_order import OrderState
 
@@ -221,19 +222,6 @@ def test_s2c_pending_and_expired_states_on_both_paths() -> None:
     for status, state in expected.items():
         assert core.KRAKEN_ORDER_STATE_MAP[KrakenOrderState(status)] is state, f"tracker {status}"
         assert _lookup_state(status) is state, f"lookup {status}"
-
-
-def test_s2d_lookup_and_tracker_paths_agree() -> None:
-    """S2d | CONSISTENCY CHECK, not an oracle | Q-KRK-ORDER-STATUS-001..005.
-
-    For every documented status the leg-lookup snapshot and the tracker's status map give
-    the same state. No expected value is independent of the connector here; the exact
-    states for pending and expired are pinned by S2c (OD-001, OD-003).
-    """
-    core = importlib.import_module(CORE_MOD)
-    for status in _documented_statuses(r"\n    open:\n      title: OpenOrder"):
-        tracker = core.KRAKEN_ORDER_STATE_MAP[KrakenOrderState(status)]
-        assert _lookup_state(status) == tracker, f"{status}: paths disagree"
 
 
 def test_s3_closed_orders_do_not_use_deprecated_ofs() -> None:
@@ -349,6 +337,21 @@ def test_s4d_out_of_int32_userref_is_never_sent() -> None:
         error = _place(rest, userref=bad)
         assert isinstance(error, ValueError), f"userref {bad}: expected ValueError, got {error!r}"
         assert rest.bodies("add_order") == [], f"userref {bad} must not be sent"
+
+
+def test_s4e_non_integer_userref_is_rejected_before_sending() -> None:
+    """S4e | specified | Q-KRK-ADD-USERREF-003 (userref ``type: integer``) | extends OD-002.
+
+    The userref is documented as an integer. A bool or a float, even one within the int32
+    range (True, 5.0, 1.5), is not an integer value and is rejected with ValueError before
+    any request is sent.
+    """
+    quote("Q-KRK-ADD-USERREF-003")
+    for bad in (True, False, 5.0, 1.5, float(INT32_MAX)):
+        rest = _add_order_rest()
+        error = _place(rest, userref=bad)
+        assert isinstance(error, ValueError), f"userref {bad!r}: expected ValueError, got {error!r}"
+        assert rest.bodies("add_order") == [], f"userref {bad!r} must not be sent"
 
 
 def test_s5_price_increment_follows_tick_size() -> None:

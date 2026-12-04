@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import sys
 import tomllib
 import urllib.request
@@ -65,23 +66,50 @@ def write_index(entries: dict[str, dict[str, str]], path: Path = INDEX_PATH) -> 
     path.write_text("".join(parts), encoding="utf-8")
 
 
-def fetch(url: str) -> bytes:
+ALLOWED_HOSTS = frozenset({"docs.kraken.com"})
+SID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+
+def validate_url(url: str) -> None:
+    """https on an allowlisted docs host; no userinfo, port, query or fragment."""
     parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"unsupported URL scheme: {url}")
+    if parsed.scheme != "https":
+        raise ValueError(f"only https URLs are allowed: {url}")
+    if parsed.netloc not in ALLOWED_HOSTS:
+        raise ValueError(f"host not allowlisted (userinfo and ports are refused): {url}")
+    if parsed.query or parsed.fragment or parsed.params:
+        raise ValueError(f"query strings, params and fragments are refused: {url}")
+
+
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to URLs that pass the same rules as the original."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]  # noqa: ANN001, ANN201
+        validate_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url: str) -> bytes:
+    validate_url(url)
     request = urllib.request.Request(url, headers={"User-Agent": "oracle-snapshot/1"})  # noqa: S310
-    with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+    opener = urllib.request.build_opener(_CheckedRedirect)
+    with opener.open(request, timeout=60) as response:
+        validate_url(response.geturl())
         data: bytes = response.read()
     return data
 
 
 def snapshot(sid: str, url: str) -> dict[str, str]:
-    if not sid or "/" in sid or sid.startswith("."):
-        raise ValueError(f"invalid source id: {sid!r}")
+    if not SID_RE.match(sid):
+        raise ValueError(f"invalid source id (need ^[a-z0-9][a-z0-9._-]*$): {sid!r}")
+    validate_url(url)
+    name = f"{sid}{_ext_for(url)}"
+    destination = (FILES_DIR / name).resolve()
+    if destination.parent != FILES_DIR.resolve():
+        raise ValueError(f"destination escapes sources/files: {destination}")
     raw = fetch(url)
     FILES_DIR.mkdir(parents=True, exist_ok=True)
-    name = f"{sid}{_ext_for(url)}"
-    (FILES_DIR / name).write_bytes(raw)
+    destination.write_bytes(raw)
     return {
         "id": sid,
         "url": url,

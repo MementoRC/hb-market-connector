@@ -53,6 +53,21 @@ Network is used only by the two recorders; everything else is offline.
 - `pixi run oracle-manifest`: regenerate `MANIFEST.sha256` (run after any intended change)
 - `pixi run oracle-verify`: fail on any mismatch, missing or extra file
 
+## What guards this store (and what does not)
+
+`MANIFEST.sha256`, `test_oracle_manifest.py` and the `oracle-guard` workflow catch accidental
+and naive tampering, but a PR controls the workflow, the verifier, the pixi task and the
+hashes alike, so the hash check alone is NOT a hard guarantee. The hard guarantee is:
+
+1. CODEOWNERS review: `/tests/acceptance/oracle/` and `/.github/workflows/oracle-guard.yml`
+   require the owner's (@MementoRC) approval.
+2. An independent diff against the acceptance commit, run by a reviewer who does not trust the
+   PR: `git diff <acceptance sha> -- tests/acceptance/`. Any output outside the intended
+   acceptance changes is a violation.
+
+The guard also lists the changed protected files in the job summary (diffed from the merge
+base) so the reviewer sees them at a glance.
+
 ## Rows (phase 2)
 
 Run with `pixi run test -m oracle`. Helpers are in `oracle_support.py` (stored-source and
@@ -62,7 +77,10 @@ fixture loaders that assert the pinned hashes, plus a replaying REST double).
   trailing prefixes, percent syntax; S2a/b/c order statuses (S2b/S2c use OD-001, OD-003);
   S3 ClosedOrders `ofs`; S4a-d userref type, range and exclusivity (S4b OD-004, S4d OD-002);
   S5 price increment follows `tick_size`.
-- consistency (not an oracle, labelled in its docstring): S2d lookup path and tracker agree.
+- S2d (lookup path and tracker agree) is a consistency check, not an oracle, so it lives
+  outside this path as `tests/exchanges/kraken/unit/test_status_paths_consistency_378.py`.
+- S4e: bool and float userrefs are rejected before sending (userref `type: integer`).
+- P4: lost-AddOrder recovery yields the reported status (pending gives PENDING_CREATE, OD-005).
 - derived (`test_rows_derived.py`): D1 AssetPairs to trading rules, D2 Depth to book, D3 Ticker to prices.
 - property (`test_rows_property.py`): P1 WS v1 book follows the documented update rule, P2 fill
   volumes and quote amounts match the fills, P3 status transitions follow the documented order model.

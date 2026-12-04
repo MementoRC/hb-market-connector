@@ -7,6 +7,7 @@ fixtures or record what the connector sent.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -122,9 +123,13 @@ def make_gateway(rest: FakeRest) -> KrakenGateway:
 
 
 def replay(replies: dict[str, dict[str, Any]]) -> FakeRest:
-    """A FakeRest answering each endpoint with a fixed raw reply."""
+    """A FakeRest answering each endpoint with a fixed raw reply.
+
+    Every call gets its own deep copy, so the connector can never mutate the originals the
+    rows compute their expectations from.
+    """
 
     def _respond(endpoint: str, _body: dict[str, Any]) -> dict[str, Any]:
-        return replies[endpoint]
+        return copy.deepcopy(replies[endpoint])
 
     return FakeRest(_respond)

@@ -98,6 +98,22 @@ async def resolve_wire_pair(owner: HasRest, pair: str) -> str:
     """
     if "-" not in pair:
         return pair
+    table = await _load_pair_tables(owner)
+    try:
+        return table[pair]
+    except KeyError:
+        raise ValueError(f"Unknown Kraken trading pair {pair!r}: not in AssetPairs") from None
+
+
+async def internal_key_altnames(owner: HasRest) -> dict[str, str]:
+    """AssetPairs internal key (``XXBTZUSD``) -> ``altname`` map, from the owner's cache."""
+    await _load_pair_tables(owner)
+    internal: dict[str, str] = owner._wire_pair_internal  # type: ignore[attr-defined]
+    return {key: altname for altname, key in internal.items()}
+
+
+async def _load_pair_tables(owner: HasRest) -> dict[str, str]:
+    """Fetch ``AssetPairs`` once per *owner*; cache the wire-pair map and key tables on it."""
     table: dict[str, str] | None = getattr(owner, "_wire_pair_map", None)
     if table is None:
         lock: asyncio.Lock | None = getattr(owner, "_wire_pair_lock", None)
@@ -116,7 +132,4 @@ async def resolve_wire_pair(owner: HasRest, pair: str) -> str:
                     info.altname: key for key, info in pairs.items() if info.altname
                 }
                 owner._wire_pair_map = table  # type: ignore[attr-defined]
-    try:
-        return table[pair]
-    except KeyError:
-        raise ValueError(f"Unknown Kraken trading pair {pair!r}: not in AssetPairs") from None
+    return table

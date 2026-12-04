@@ -70,7 +70,7 @@ from market_connector.exchanges.kraken.mixins.orders import (
     validate_order_args,
     warn_legacy_trigger,
 )
-from market_connector.exchanges.kraken.schemas.enums import KrakenOrderState
+from market_connector.exchanges.kraken.schemas.enums import KRAKEN_ORDER_STATE_MAP, KrakenOrderState
 from market_connector.exchanges.kraken.specs import KRAKEN_SYMBOL_MAPPER
 from market_connector.hb_compat.logging import get_logger
 from market_connector.hb_compat.order_events import (
@@ -81,7 +81,7 @@ from market_connector.hb_compat.order_events import (
 from market_connector.protocols import LegFill
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable
 
     from data_type_primitives import TriggerSpec
     from data_type_primitives.in_flight_order import TradeUpdate
@@ -98,15 +98,6 @@ logger = get_logger(__name__)
 # https://www.kraken.com/pro/fees (checked 2026-12-03)
 DEFAULT_MAKER_FEE = Decimal("0.004")
 DEFAULT_TAKER_FEE = Decimal("0.008")
-
-KRAKEN_ORDER_STATE_MAP: Mapping[KrakenOrderState, OrderState] = {
-    KrakenOrderState.PENDING: OrderState.PENDING_CREATE,
-    KrakenOrderState.OPEN: OrderState.OPEN,
-    KrakenOrderState.CLOSED: OrderState.FILLED,
-    KrakenOrderState.CANCELED: OrderState.CANCELED,
-    KrakenOrderState.EXPIRED: OrderState.CANCELED,
-}
-
 
 _UNRESOLVED: frozenset[OrderState] = frozenset({OrderState.PENDING_CREATE, OrderState.UNKNOWN})
 # Kraken userref is a signed int32. The per-order counter only produces non-negative values

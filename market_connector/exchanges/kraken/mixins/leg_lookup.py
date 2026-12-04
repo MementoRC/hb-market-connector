@@ -29,6 +29,7 @@ from market_connector.exchanges.kraken.linked_order_codec import (
     KrakenUserrefLinkCodec,
 )
 from market_connector.exchanges.kraken.pairs import pair_names, resolve_wire_pair
+from market_connector.exchanges.kraken.schemas.enums import KRAKEN_ORDER_STATE_MAP
 from market_connector.protocols import LegSnapshot
 
 if TYPE_CHECKING:
@@ -37,7 +38,9 @@ if TYPE_CHECKING:
     from market_connector.exchanges.kraken.schemas.rest import OrderInfo
 
 _USERREF_MIN = -(2**31)
-_CLOSED_STATES = {"closed": OrderState.FILLED, "canceled": OrderState.CANCELED}
+_STATE_BY_STATUS: dict[str, OrderState] = {
+    str(status): state for status, state in KRAKEN_ORDER_STATE_MAP.items()
+}
 _USERREF_CODEC = KrakenUserrefLinkCodec()
 _CL_ORD_ID_CODEC = KrakenClOrdIdLinkCodec()
 
@@ -93,10 +96,12 @@ def _on_pair(info: OrderInfo, names: frozenset[str]) -> bool:
 
 def _snapshot(txid: str, info: OrderInfo, tag: str, *, open_order: bool) -> LegSnapshot:
     filled = Decimal(info.vol_exec)
-    if open_order:
-        state = OrderState.PARTIALLY_FILLED if filled > 0 else OrderState.OPEN
-    else:
-        state = _CLOSED_STATES.get(info.status, OrderState.CANCELED)
+    # OD-001: same status mapping as the order tracker, so ``pending`` is PENDING_CREATE.
+    state = _STATE_BY_STATUS.get(
+        info.status, OrderState.OPEN if open_order else OrderState.CANCELED
+    )
+    if open_order and state is OrderState.OPEN and filled > 0:
+        state = OrderState.PARTIALLY_FILLED
     return LegSnapshot(
         client_order_id=tag,
         link_tag=tag,

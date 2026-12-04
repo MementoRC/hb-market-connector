@@ -1,6 +1,9 @@
 """Kraken-specific enum types."""
 
+from collections.abc import Mapping
 from enum import StrEnum
+
+from data_type_primitives import OrderState
 
 
 class _StrValue(StrEnum):
@@ -30,3 +33,15 @@ class KrakenOrderState(_StrValue):
     CLOSED = "closed"
     CANCELED = "canceled"
     EXPIRED = "expired"
+
+
+# One status mapping for the order tracker and the leg lookup (OD-001, decisions.md).
+# Q-KRK-ORDER-STATUS-001..005 (tests/acceptance/oracle/quotes.toml; source
+# https://docs.kraken.com/openapi/spot-rest.yaml): "pending = order pending book entry".
+KRAKEN_ORDER_STATE_MAP: Mapping[KrakenOrderState, OrderState] = {
+    KrakenOrderState.PENDING: OrderState.PENDING_CREATE,
+    KrakenOrderState.OPEN: OrderState.OPEN,
+    KrakenOrderState.CLOSED: OrderState.FILLED,
+    KrakenOrderState.CANCELED: OrderState.CANCELED,
+    KrakenOrderState.EXPIRED: OrderState.CANCELED,
+}

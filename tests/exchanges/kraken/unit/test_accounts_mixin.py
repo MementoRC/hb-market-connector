@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
 
 import pytest
@@ -257,8 +258,23 @@ async def test_get_trade_volume_377_does_not_collapse_xz_lookalike_keys():
     assert fees == {"XTZUSD": (Decimal("0.0016"), Decimal("0.0026"))}
 
 
-# TODO(#377): behaviour for a TradeVolume key ABSENT from the AssetPairs table is not
-# specified by the issue (drop vs. raise vs. fall back); intentionally not asserted.
+async def test_get_trade_volume_377_unknown_key_is_skipped_and_warned(caplog):
+    # User decision: a fee key absent from AssetPairs is skipped + WARNING naming the key;
+    # other pairs in the same response still map normally.
+    rest = _RecordingRest()
+    rest.register("asset_pairs", _ASSET_PAIRS_377)
+    rest.register(
+        "trade_volume",
+        _trade_volume_fixture(
+            {"XXBTZUSD": "0.4000", "FOOZUSD": "0.9000"},
+            {"XXBTZUSD": "0.2500", "FOOZUSD": "0.8000"},
+        ),
+    )
+    mixin = _TestableAccounts(rest)
+    with caplog.at_level(logging.WARNING):
+        fees = await mixin.get_trade_volume(["XBTUSD", "FOOUSD"])
+    assert fees == {"XBTUSD": (Decimal("0.0025"), Decimal("0.0040"))}
+    assert any(r.levelno == logging.WARNING and "FOOZUSD" in r.getMessage() for r in caplog.records)
 
 
 async def test_get_trade_volume_375_not_ready_raises():

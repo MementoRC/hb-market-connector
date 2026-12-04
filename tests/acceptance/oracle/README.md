@@ -59,25 +59,45 @@ Run with `pixi run test -m oracle`. Helpers are in `oracle_support.py` (stored-s
 fixture loaders that assert the pinned hashes, plus a replaying REST double).
 
 - specified (`test_rows_specified.py`): S1a/b/c AddOrder price and price2 per order type,
-  trailing prefixes, percent syntax; S2a/b/c order statuses; S3 ClosedOrders `ofs`; S4a-d
-  userref type, range and exclusivity; S5 price increment follows `tick_size`.
+  trailing prefixes, percent syntax; S2a/b/c order statuses (S2b/S2c use OD-001, OD-003);
+  S3 ClosedOrders `ofs`; S4a-d userref type, range and exclusivity (S4b OD-004, S4d OD-002);
+  S5 price increment follows `tick_size`.
+- consistency (not an oracle, labelled in its docstring): S2d lookup path and tracker agree.
 - derived (`test_rows_derived.py`): D1 AssetPairs to trading rules, D2 Depth to book, D3 Ticker to prices.
-- property (`test_rows_property.py`): P1 book never crossed and replay deterministic, P2 fill
-  volumes sum to `vol_exec`, P3 status transitions follow the documented order model.
+- property (`test_rows_property.py`): P1 WS v1 book follows the documented update rule, P2 fill
+  volumes and quote amounts match the fills, P3 status transitions follow the documented order model.
+
+P2 and P3 use hand-written QueryOrders / QueryTrades answers (there is no private fixture).
+Fields used and their quotes: order `vol` Q-KRK-ORDER-VOL-001, `vol_exec` Q-KRK-ORDER-VOLEXEC-001,
+`trades` Q-KRK-ORDER-TRADES-001, `status` Q-KRK-ORDER-STATUS-001..005; trade `ordertxid`
+Q-KRK-TRADE-ORDERTXID-001, `price` Q-KRK-TRADE-PRICE-001, `cost` Q-KRK-TRADE-COST-001, `vol`
+Q-KRK-TRADE-VOL-001. Other fields in those answers (opentm, fee, margin, descr) are
+filler required by the connector's schema, not asserted on.
 
 Red rows are expected findings (see `decisions.md`, `conflicts.md`); never edit a row to turn it green.
 
 ### No non-memory oracle (no row written)
 
-- S1 `iceberg` and `settle-position` order types: documented, but the connector does not
-  offer them. Whether to support them is a scope decision, not an exchange fact.
+- S1 scope: `iceberg` is a documented priced order type (needs `displayvol`) that the
+  connector does not offer; S1a asserts it is rejected with ValueError or UnsupportedOrderError
+  (listed in `OUT_OF_SCOPE_TYPES`), never silently built. `settle-position` has no price
+  semantics in the quotes and is not exercised. Supporting either is a scope decision.
+- S2 `canceled` and `closed` exact tracked states: no quote or owner decision names them
+  (OD-001 covers `pending`, OD-003 `expired`); S2d only checks the two code paths agree, and
+  P3 asserts only done / filled / not filled for them.
 - S3 ClosedOrders paging behaviour without `with_cursor`: the stored docs describe only the
   cursor mode (50 orders per page); they do not say what a client without it must do to
   see older orders, so "the connector must page" has no oracle.
-- P1 wire format: the stored sources include no WebSocket v1 book documentation, so the
-  snapshot and delta frames in P1 follow the layout the connector's own decoder accepts.
-  P1 asserts only invariants (no crossed book, replay determinism, equality with a reference
-  book rule), not the wire format.
+- P1 book checksum: the stored WS v1 book page (`kraken-ws-v1-book`) says only that `c` is a
+  "book checksum as a quoted unsigned 32-bit integer", present on the last update
+  (Q-KRK-WS1-BOOK-006/007), and gives no algorithm, so the connector's CRC32 check has no
+  non-memory oracle and is not asserted. P1 frames carry no `c`.
+- P1 depth truncation: the page lists the subscription depths and says the snapshot is at the
+  specified depth, but not what a client must do when updates push levels past it. P1 keeps
+  every side at or below 10 levels and asserts nothing about trimming.
+- P1 level order inside a payload: see conflicts.md C-003; P1 relies on no order.
+- P1 uses the private `_BookStream`; if it is refactored the row's call site, not the
+  expectations, must be updated by the acceptance agent.
 - D3 mid price: `(bid + ask) / 2` is the definition of a mid price, not a documented field.
 - P2/P3 transitions are limited to those the status list supports: the docs give status
   meanings, not an explicit transition table, so only pending -> open -> end-state paths are used.

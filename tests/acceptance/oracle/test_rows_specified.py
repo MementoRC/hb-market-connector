@@ -60,45 +60,53 @@ def _fields(ordertype: str, price: str, limit_price: str | None, *, pct: bool) -
     )
 
 
-def _supported(ordertype: str) -> bool:
-    try:
-        _fields(ordertype, "100", "99" if ordertype.endswith("-limit") else None, pct=False)
-    except Exception:  # noqa: BLE001 - probing support, any rejection means unsupported
-        return False
-    return True
-
-
-def _documented_priced_types() -> list[str]:
-    limit, trigger, _ = _price_roles()
-    return sorted((limit | trigger) & set(_doc_order_types()))
+# Documented priced order types the connector does not offer, with the reason (README "S1 scope").
+# Each must be REJECTED with a clear error, never silently built.
+OUT_OF_SCOPE_TYPES = {"iceberg": "needs displayvol; not offered by the connector (README S1 scope)"}
 
 
 def test_s1a_add_order_price_price2_by_type() -> None:
     """S1a | specified | Q-KRK-ADD-PRICE-001, -002, Q-KRK-ADD-PRICE2-001.
 
-    ``price`` is the limit price for limit orders and the trigger for the six conditional
-    types; ``price2`` is present only for the three ``*-limit`` conditional types.
-    Types the connector rejects outright (iceberg) are covered by README note "S1 scope".
+    The documented priced types are listed from the quotes (limit, iceberg, six conditional
+    types), not probed from the connector. ``price`` is the limit price for limit orders and
+    the trigger for the conditional types; ``price2`` is present only for the three ``*-limit``
+    conditional types. A documented type is either built correctly or, if listed in
+    OUT_OF_SCOPE_TYPES, rejected with ValueError or UnsupportedOrderError.
     """
+    from market_connector.exceptions import UnsupportedOrderError
+
     limit_types, trigger_types, price2_types = _price_roles()
-    checked = 0
-    for ordertype in _documented_priced_types():
-        if not _supported(ordertype):
-            continue
-        checked += 1
+    documented = limit_types | trigger_types
+    assert documented == {
+        "limit",
+        "iceberg",
+        "stop-loss",
+        "stop-loss-limit",
+        "take-profit",
+        "take-profit-limit",
+        "trailing-stop",
+        "trailing-stop-limit",
+    }
+    assert documented <= set(_doc_order_types())
+    assert set(OUT_OF_SCOPE_TYPES) <= documented
+    for ordertype in sorted(documented):
         has_price2 = ordertype in price2_types
         trailing = ordertype.startswith("trailing-stop")
-        fields = _fields(
-            ordertype, "5" if trailing else "90.5", "1" if has_price2 else None, pct=False
-        )
+        try:
+            fields = _fields(
+                ordertype, "5" if trailing else "90.5", "1" if has_price2 else None, pct=False
+            )
+        except (ValueError, UnsupportedOrderError) as exc:
+            assert ordertype in OUT_OF_SCOPE_TYPES, f"{ordertype} documented but rejected: {exc}"
+            assert str(exc), f"{ordertype}: rejection must carry a message"
+            continue
+        assert ordertype not in OUT_OF_SCOPE_TYPES, f"{ordertype} was expected to be rejected"
         assert fields["ordertype"] == ordertype
         assert ("price2" in fields) == has_price2, f"{ordertype}: price2 presence"
         assert "price" in fields, f"{ordertype}: price missing"
-        if ordertype in limit_types:
-            assert Decimal(fields["price"]) == Decimal("90.5")
-        if ordertype in trigger_types and not trailing:
-            assert Decimal(fields["price"]) == Decimal("90.5"), f"{ordertype}: trigger price"
-    assert checked >= 7, "fewer documented priced order types exercised than expected"
+        if ordertype in limit_types or not trailing:
+            assert Decimal(fields["price"]) == Decimal("90.5"), f"{ordertype}: price"
 
 
 def test_s1b_trailing_stop_relative_prefixes() -> None:
@@ -120,24 +128,26 @@ def test_s1b_trailing_stop_relative_prefixes() -> None:
 
 
 def test_s1c_percent_suffix_and_relative_prefix() -> None:
-    """S1c | specified | Q-KRK-ADD-PRICE-003, Q-KRK-ADD-PRICE-004, Q-KRK-ADD-PRICE-005.
+    """S1c | specified | Q-KRK-ADD-PRICE-003, -004, -005, Q-KRK-ADD-PRICE2-002.
 
-    A relative-percentage price carries a relative prefix (``+``, ``-`` or ``#``) and the
-    ``%`` suffix; trailing stops use ``+`` ... ``%`` for price and ``+``/``-`` ... ``%`` for price2.
+    Only what is quoted: a relative-percentage price is suffixed with ``%`` (004); the relative
+    prefix ``+``/``-``/``#`` is optional ("can be preceded", 003), so it is not required for
+    conditional types. Trailing stops must use ``+`` ... ``%`` for price (005) and a ``+`` or
+    ``-`` prefix with ``%`` for price2 (PRICE2-002).
     """
     quote("Q-KRK-ADD-PRICE-003")
     quote("Q-KRK-ADD-PRICE-004")
+    quote("Q-KRK-ADD-PRICE-005")
+    quote("Q-KRK-ADD-PRICE2-002")
     _, trigger_types, price2_types = _price_roles()
-    for ordertype in sorted(trigger_types & set(_doc_order_types())):
-        if not _supported(ordertype):
-            continue
+    assert trigger_types
+    for ordertype in sorted(trigger_types):
         trailing = ordertype.startswith("trailing-stop")
         fields = _fields(ordertype, "2", "1" if ordertype in price2_types else None, pct=True)
         price = fields["price"]
         assert price.endswith("%"), f"{ordertype}: percent price lacks % suffix: {price!r}"
-        assert price[0] in "+-#", f"{ordertype}: percent price lacks relative prefix: {price!r}"
         if trailing:
-            assert price.startswith("+")
+            assert price.startswith("+"), f"{ordertype}: trailing price must start with +"
         if trailing and "price2" in fields:
             assert fields["price2"][0] in "+-"
             assert fields["price2"].endswith("%")
@@ -166,39 +176,64 @@ def test_s2a_documented_statuses_all_mapped() -> None:
 
 
 def test_s2b_terminal_statuses_map_to_terminal_states() -> None:
-    """S2b | specified | Q-KRK-ORDER-STATUS-003, -004, -005 (closed, canceled, expired).
+    """S2b | specified | Q-KRK-ORDER-STATUS-003, -004, -005 | owner decision OD-003.
 
-    Documented end states (closed order, order canceled, order expired) must map to done
-    states; ``pending`` and ``open`` must not.
+    Documented end states (closed order, order canceled, order expired) map to done states;
+    ``pending`` and ``open`` do not. ``expired`` maps exactly to CANCELED (OD-003). No
+    exact state is asserted for ``canceled`` or ``closed`` (no quote or decision names one);
+    their exact mapping is covered by the consistency check S2d.
     """
+    from data_type_primitives.in_flight_order import OrderState
+
     core = importlib.import_module(CORE_MOD)
-    done = {core.OrderState.FILLED, core.OrderState.CANCELED, core.OrderState.FAILED}
+    done = {OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED}
     state_map = core.KRAKEN_ORDER_STATE_MAP
     for status in ("closed", "canceled", "expired"):
         assert state_map[KrakenOrderState(status)] in done, f"{status} must be terminal"
+    assert state_map[KrakenOrderState("expired")] is OrderState.CANCELED  # OD-003
     for status in ("pending", "open"):
         assert state_map[KrakenOrderState(status)] not in done, f"{status} must not be terminal"
 
 
-def test_s2c_lookup_path_agrees_with_status_map() -> None:
-    """S2c | specified | Q-KRK-ORDER-STATUS-001..005 | owner decision OD-001 (decisions.md).
-
-    The leg-lookup snapshot (OpenOrders/ClosedOrders listing) must give each documented status
-    the same state as the status map used by the order tracker (zero executed volume);
-    in particular ``pending`` is PENDING_CREATE in both paths (OD-001).
-    """
+def _lookup_state(status: str) -> Any:
     from market_connector.exchanges.kraken.mixins.leg_lookup import _snapshot
     from market_connector.exchanges.kraken.schemas.rest import OrderInfo
 
+    info = OrderInfo.model_validate(
+        {"status": status, "descr": {"pair": "XBTUSD"}, "vol": "1", "vol_exec": "0"}
+    )
+    return _snapshot("TX", info, "tag", open_order=status in {"pending", "open"}).state
+
+
+def test_s2c_pending_and_expired_states_on_both_paths() -> None:
+    """S2c | specified | Q-KRK-ORDER-STATUS-001, -005 | owner decisions OD-001, OD-003.
+
+    OD-001: ``pending`` is PENDING_CREATE in BOTH the leg-lookup and the tracker path.
+    OD-003: ``expired`` is CANCELED in both paths. Expected values come from the decisions,
+    not from the connector.
+    """
+    from data_type_primitives.in_flight_order import OrderState
+
+    quote("Q-KRK-ORDER-STATUS-001")
+    quote("Q-KRK-ORDER-STATUS-005")
     core = importlib.import_module(CORE_MOD)
-    open_statuses = {"pending", "open"}
+    expected = {"pending": OrderState.PENDING_CREATE, "expired": OrderState.CANCELED}
+    for status, state in expected.items():
+        assert core.KRAKEN_ORDER_STATE_MAP[KrakenOrderState(status)] is state, f"tracker {status}"
+        assert _lookup_state(status) is state, f"lookup {status}"
+
+
+def test_s2d_lookup_and_tracker_paths_agree() -> None:
+    """S2d | CONSISTENCY CHECK, not an oracle | Q-KRK-ORDER-STATUS-001..005.
+
+    For every documented status the leg-lookup snapshot and the tracker's status map give
+    the same state. No expected value is independent of the connector here; the exact
+    states for pending and expired are pinned by S2c (OD-001, OD-003).
+    """
+    core = importlib.import_module(CORE_MOD)
     for status in _documented_statuses(r"\n    open:\n      title: OpenOrder"):
-        info = OrderInfo.model_validate(
-            {"status": status, "descr": {"pair": "XBTUSD"}, "vol": "1", "vol_exec": "0"}
-        )
-        snap = _snapshot("TX", info, "tag", open_order=status in open_statuses)
-        expected = core.KRAKEN_ORDER_STATE_MAP[KrakenOrderState(status)]
-        assert snap.state == expected, f"{status}: lookup {snap.state} vs tracker {expected}"
+        tracker = core.KRAKEN_ORDER_STATE_MAP[KrakenOrderState(status)]
+        assert _lookup_state(status) == tracker, f"{status}: paths disagree"
 
 
 def test_s3_closed_orders_do_not_use_deprecated_ofs() -> None:
@@ -243,7 +278,8 @@ def test_s4b_connector_generated_userrefs_are_int32() -> None:
     """S4b | specified | Q-KRK-ADD-USERREF-003 (int32: -2**31 .. 2**31-1).
 
     Userrefs the connector generates itself (linked-order codec at its bounds, the per-order
-    counter including wrap-around) are all integers within int32.
+    counter including wrap-around) are all integers within int32. Owner decision OD-004: a
+    group id above the codec maximum raises ValueError (no wrap or clamp), checked at the end.
     """
     from market_connector.exchanges.kraken.linked_order_codec import KrakenUserrefLinkCodec
 
@@ -267,7 +303,7 @@ def test_s4b_connector_generated_userrefs_are_int32() -> None:
         assert type(value) is int
         assert INT32_MIN <= value <= INT32_MAX, f"userref {value} outside int32"
     with pytest.raises(ValueError):
-        codec.encode(codec.max_group_id + 1, 0)  # must not wrap or clamp
+        codec.encode(codec.max_group_id + 1, 0)  # OD-004: must not wrap or clamp
 
 
 def _place(rest: FakeRest, **kwargs: Any) -> Exception | None:

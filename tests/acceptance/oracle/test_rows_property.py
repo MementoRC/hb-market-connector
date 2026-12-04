@@ -1,7 +1,9 @@
 """T7 oracle rows of type ``property`` (invariants and metamorphic relations).
 
 Inputs are the recorded fixtures (or sequences synthesised from them / from the documented
-order model); expected values are relations, never numbers taken from the connector.
+order model); expected values are relations or hand-written constants, never numbers taken
+from the connector. The QueryOrders / QueryTrades shapes used by P2 and P3 are hand-written
+(there is no private fixture); every field used is tied to a quote id in the row docstrings.
 """
 
 from __future__ import annotations
@@ -34,38 +36,60 @@ def _tick() -> Decimal:
     return Decimal(raw["result"]["XXBTZUSD"]["tick_size"])
 
 
-def _book_frames() -> list[list[Any]]:
-    """Kraken book snapshot frame from the depth fixture plus deltas derived from it.
+def _book_sequence() -> tuple[list[list[Any]], list[tuple[Decimal, Decimal]]]:
+    """WS v1 book frames from the depth fixture, and the expected (best bid, best ask) after each.
 
-    Deltas only resize, delete and re-add levels away from the spread, so no delta crosses
-    the book; each keeps at most 10 levels per side.
+    Frame layout per Q-KRK-WS1-BOOK-008/009: [channel_id, payload, pair, "book-<depth>"];
+    snapshot payload {as, bs}, update payload {a, b}; a level is [price, volume, timestamp];
+    volume 0 removes the level (Q-KRK-WS1-BOOK-004/005). The updates resize, remove the best
+    level, insert a new best level and refill on each side, never crossing and never holding
+    more than 10 levels per side.
     """
     raw = fixture("kraken-depth-XBTUSD-10", DEPTH_SHA)
     (book,) = raw["result"].values()
     asks = [[p, s, str(t)] for p, s, t in book["asks"]]
     bids = [[p, s, str(t)] for p, s, t in book["bids"]]
     tick = _tick()
-    best_ask, best_bid = asks[0], bids[0]
-    worst_ask = Decimal(asks[-1][0]) + tick
-    worst_bid = Decimal(bids[-1][0]) - tick
     ts = "1796339300.000000"
+    zero = "0.00000000"
+    best_ask, best_bid = Decimal(asks[0][0]), Decimal(bids[0][0])
+    second_ask, second_bid = Decimal(asks[1][0]), Decimal(bids[1][0])
+    new_ask, new_bid = second_ask - tick, second_bid + tick
+    assert second_bid < new_bid < new_ask < second_ask
 
     def frame(payload: dict[str, Any]) -> list[Any]:
         return [1, payload, "book-10", "XBT/USD"]
 
-    return [
+    frames = [
         frame({"as": asks, "bs": bids}),
         frame(
             {
-                "a": [[best_ask[0], str(Decimal(best_ask[1]) * 2), ts]],
-                "b": [[best_bid[0], str(Decimal(best_bid[1]) * 2), ts]],
+                "a": [[asks[0][0], str(Decimal(asks[0][1]) * 2), ts]],
+                "b": [[bids[0][0], str(Decimal(bids[0][1]) * 2), ts]],
             }
         ),
-        frame({"a": [[best_ask[0], "0.00000000", ts]]}),
-        frame({"a": [[str(worst_ask), "0.50000000", ts]]}),
-        frame({"b": [[best_bid[0], "0.00000000", ts]]}),
-        frame({"b": [[str(worst_bid), "0.50000000", ts]]}),
+        frame({"a": [[asks[0][0], zero, ts]], "b": [[bids[0][0], zero, ts]]}),
+        frame(
+            {
+                "a": [[asks[-1][0], zero, ts], [str(new_ask), "0.70000000", ts]],
+                "b": [[bids[-1][0], zero, ts], [str(new_bid), "0.70000000", ts]],
+            }
+        ),
+        frame(
+            {
+                "a": [[asks[-1][0], "0.30000000", ts]],
+                "b": [[bids[-1][0], "0.30000000", ts]],
+            }
+        ),
     ]
+    expected_best = [
+        (best_bid, best_ask),
+        (best_bid, best_ask),
+        (second_bid, second_ask),
+        (new_bid, new_ask),
+        (new_bid, new_ask),
+    ]
+    return frames, expected_best
 
 
 def _apply(side: dict[Decimal, Decimal], levels: list[Level]) -> None:
@@ -96,37 +120,50 @@ def _run_stream(frames: list[list[Any]]) -> tuple[list[Any], list[BookState]]:
     return updates, states
 
 
+def _levels(raw: list[list[str]]) -> list[Level]:
+    return [(Decimal(p), Decimal(s)) for p, s, _ in raw]
+
+
 def _reference_states(frames: list[list[Any]]) -> list[BookState]:
-    """The book after each frame by the plain rule: size 0 deletes a level, otherwise sets it."""
+    """The book after each frame by the documented rule: volume 0 removes a level, else sets it."""
     asks: dict[Decimal, Decimal] = {}
     bids: dict[Decimal, Decimal] = {}
     states: list[BookState] = []
     for _, payload, _, _ in frames:
         if "as" in payload or "bs" in payload:
             asks, bids = {}, {}
-        _apply(
-            asks, [(Decimal(p), Decimal(s)) for p, s, _ in payload.get("as", payload.get("a", []))]
-        )
-        _apply(
-            bids, [(Decimal(p), Decimal(s)) for p, s, _ in payload.get("bs", payload.get("b", []))]
-        )
+        _apply(asks, _levels(payload.get("as", payload.get("a", []))))
+        _apply(bids, _levels(payload.get("bs", payload.get("b", []))))
         states.append((dict(asks), dict(bids)))
     return states
 
 
-def test_p1_book_never_crossed_and_replay_deterministic() -> None:
-    """P1 | property | order book (snapshot from fixture kraken-depth-XBTUSD-10, then deltas).
+def test_p1_book_follows_documented_update_rule() -> None:
+    """P1 | property | WS v1 book: Q-KRK-WS1-BOOK-001, -004, -005, -008, -009, -010, -011.
 
-    (1) After the snapshot and after every delta, best bid < best ask. (2) The book rebuilt
-    from the connector's emitted updates equals the reference book after every frame.
-    (3) Replaying the same snapshot and deltas twice gives identical updates and books.
+    Snapshot from fixture kraken-depth-XBTUSD-10 (sha256 0695661e...87b85), then deltas that
+    resize, remove the best level, insert a new best level and refill on each side. After
+    every frame: (1) best bid < best ask and the best levels equal the expected ones computed
+    from the fixture; (2) the book rebuilt from the connector's emitted updates equals the
+    reference book (volume 0 removes, otherwise sets); (3) replaying twice is identical.
     """
-    frames = _book_frames()
+    for qid in (
+        "Q-KRK-WS1-BOOK-001",
+        "Q-KRK-WS1-BOOK-004",
+        "Q-KRK-WS1-BOOK-005",
+        "Q-KRK-WS1-BOOK-008",
+        "Q-KRK-WS1-BOOK-009",
+        "Q-KRK-WS1-BOOK-010",
+        "Q-KRK-WS1-BOOK-011",
+    ):
+        quote(qid)
+    frames, expected_best = _book_sequence()
     updates, states = _run_stream(frames)
     assert len(updates) == len(frames), "every frame must produce one update"
-    for asks, bids in states:
-        assert bids and asks
+    for (asks, bids), (best_bid, best_ask) in zip(states, expected_best, strict=True):
         assert max(bids) < min(asks), "crossed book"
+        assert (max(bids), min(asks)) == (best_bid, best_ask)
+        assert len(asks) <= 10 and len(bids) <= 10
     assert states == _reference_states(frames)
     updates2, states2 = _run_stream(frames)
     assert states2 == states
@@ -135,8 +172,7 @@ def test_p1_book_never_crossed_and_replay_deterministic() -> None:
     ]
 
 
-def _trade(price: str, vol: str, order_txid: str = "OTX-1") -> dict[str, Any]:
-    cost = Decimal(price) * Decimal(vol)
+def _trade(price: str, vol: str, cost: str, order_txid: str = "OTX-1") -> dict[str, Any]:
     return {
         "ordertxid": order_txid,
         "pair": "XBTUSD",
@@ -144,7 +180,7 @@ def _trade(price: str, vol: str, order_txid: str = "OTX-1") -> dict[str, Any]:
         "type": "buy",
         "ordertype": "limit",
         "price": price,
-        "cost": str(cost),
+        "cost": cost,
         "fee": "0",
         "vol": vol,
         "margin": "0",
@@ -179,7 +215,9 @@ class _Venue:
         return {"error": [], "result": {i: table[i] for i in ids if i in table}}
 
 
-def _tracked_order() -> tuple[Any, InFlightOrder, _Venue]:
+def _tracked_order(
+    initial: OrderState = OrderState.PENDING_CREATE,
+) -> tuple[Any, InFlightOrder, _Venue]:
     venue = _Venue()
     gateway = make_gateway(FakeRest(venue.respond))
     core = importlib.import_module(CORE_MOD).KrakenConnectorCore(
@@ -194,7 +232,7 @@ def _tracked_order() -> tuple[Any, InFlightOrder, _Venue]:
         creation_timestamp=0.0,
         price=Decimal("100"),
         exchange_order_id="OTX-1",
-        initial_state=OrderState.PENDING_CREATE,
+        initial_state=initial,
     )
     core.in_flight_orders["c1"] = order
     core._txid_to_cid["OTX-1"] = "c1"
@@ -205,79 +243,91 @@ def _poll(core: Any) -> None:
     asyncio.run(core.update_order_status("c1"))
 
 
-def test_p2_fill_volumes_sum_to_vol_exec() -> None:
-    """P2 | property | fills (synthesised sequence consistent with Q-KRK-ORDER-VOLEXEC-001).
+def test_p2_fill_volumes_and_quote_amounts_match_the_fills() -> None:
+    """P2 | property | fills: Q-KRK-ORDER-VOL-001, -VOLEXEC-001, -TRADES-001, Q-KRK-TRADE-*.
 
-    Order vol 1 filled by trades 0.25 + 0.25 + 0.5. After every status poll the booked
-    volume equals the polled vol_exec and the sum of the booked fills, and no fill exceeds
-    the order volume; replaying a poll never double-counts; the quote amount equals the sum
-    of the fills' costs.
+    Hand-written, doc-shaped sequence: order vol 1 (Q-KRK-ORDER-VOL-001) filled by trades
+    (ordertxid Q-KRK-TRADE-ORDERTXID-001, price Q-KRK-TRADE-PRICE-001, cost
+    Q-KRK-TRADE-COST-001, vol Q-KRK-TRADE-VOL-001): 0.25 @ 100 (cost 25), 0.25 @ 101
+    (25.25), 0.5 @ 102 (51). After every status poll (vol_exec per Q-KRK-ORDER-VOLEXEC-001,
+    trade ids per Q-KRK-ORDER-TRADES-001) the booked base volume equals vol_exec and the
+    cumulative fill volume, the booked quote amount equals the independently summed costs
+    (25, 50.25, 50.25, 101.25 by hand), no fill exceeds the order volume, and a replayed poll
+    never double-counts.
     """
-    quote("Q-KRK-ORDER-VOLEXEC-001")
+    for qid in (
+        "Q-KRK-ORDER-VOL-001",
+        "Q-KRK-ORDER-VOLEXEC-001",
+        "Q-KRK-ORDER-TRADES-001",
+        "Q-KRK-TRADE-ORDERTXID-001",
+        "Q-KRK-TRADE-PRICE-001",
+        "Q-KRK-TRADE-COST-001",
+        "Q-KRK-TRADE-VOL-001",
+    ):
+        quote(qid)
     core, order, venue = _tracked_order()
     venue.trades = {
-        "T1": _trade("100", "0.25"),
-        "T2": _trade("101", "0.25"),
-        "T3": _trade("102", "0.5"),
+        "T1": _trade("100", "0.25", "25"),
+        "T2": _trade("101", "0.25", "25.25"),
+        "T3": _trade("102", "0.5", "51"),
     }
     steps = [
-        ("open", "0.25", ["T1"]),
-        ("open", "0.5", ["T1", "T2"]),
-        ("open", "0.5", ["T1", "T2"]),  # replayed poll
-        ("closed", "1", ["T1", "T2", "T3"]),
+        ("open", "0.25", ["T1"], "25"),
+        ("open", "0.5", ["T1", "T2"], "50.25"),
+        ("open", "0.5", ["T1", "T2"], "50.25"),  # replayed poll
+        ("closed", "1", ["T1", "T2", "T3"], "101.25"),
     ]
-    for status, vol_exec, trades in steps:
+    for status, vol_exec, trades, expected_quote in steps:
         venue.orders["OTX-1"] = _order(status, vol_exec, trades)
         _poll(core)
         fills = [f.fill_base_amount for f in order.order_fills.values()]
         assert order.executed_amount_base == Decimal(vol_exec)
         assert sum(fills, Decimal(0)) == Decimal(vol_exec)
         assert all(fill <= order.amount for fill in fills)
-        assert order.executed_amount_quote == sum(
-            (f.fill_quote_amount for f in order.order_fills.values()), Decimal(0)
-        )
-    assert Decimal(0) < order.executed_amount_base <= order.amount
-    assert order.current_state is OrderState.FILLED
+        assert order.executed_amount_quote == Decimal(expected_quote)
+    assert order.is_filled
 
 
 @pytest.mark.parametrize(
-    ("path", "final"),
-    [
-        (["pending", "open", "closed"], OrderState.FILLED),
-        (["pending", "open", "canceled"], OrderState.CANCELED),
-        (["open", "expired"], OrderState.CANCELED),
-    ],
+    "path",
+    [["pending", "open", "closed"], ["pending", "open", "canceled"], ["open", "expired"]],
     ids=["pending-open-closed", "pending-open-canceled", "open-expired"],
 )
-def test_p3_status_transitions_follow_documented_order_model(
-    path: list[str], final: OrderState
-) -> None:
-    """P3 | property | order state machine from Q-KRK-ORDER-STATUS-001..005.
+def test_p3_status_transitions_follow_documented_order_model(path: list[str]) -> None:
+    """P3 | property | order state machine: Q-KRK-ORDER-STATUS-001..005, OD-001, OD-003.
 
     Documented progression: pending (not yet on the book) -> open -> closed | canceled |
-    expired (end states). Along a documented path the tracked order stays in flight and
-    non-terminal until the end status, then finishes; an end state is absorbing (a later
-    stale ``open`` status cannot reopen it). A fully executed closed order is FILLED; a
-    canceled or expired order with nothing executed is not.
+    expired (end states). A tracked order that was UNKNOWN (outcome not yet known) becomes
+    PENDING_CREATE when Kraken reports ``pending`` (OD-001; open question OD-005) and OPEN
+    on ``open``; it stays in flight until an end status, then finishes. A fully executed
+    ``closed`` order is filled; a ``canceled`` order with nothing executed is done and not
+    filled; ``expired`` is CANCELED (OD-003). An end state is absorbing (a later stale
+    ``open`` cannot reopen it).
     """
     for qid in range(1, 6):
         quote(f"Q-KRK-ORDER-STATUS-00{qid}")
-    core, order, venue = _tracked_order()
-    venue.trades = {"T1": _trade("100", "1")}
+    start = OrderState.UNKNOWN if path[0] == "pending" else OrderState.PENDING_CREATE
+    core, order, venue = _tracked_order(start)
+    venue.trades = {"T1": _trade("100", "1", "100")}
     end_states = {"closed", "canceled", "expired"}
     for status in path:
-        done = status in end_states
         full = status == "closed"
         venue.orders["OTX-1"] = _order(status, "1" if full else "0", ["T1"] if full else [])
         _poll(core)
-        if not done:
+        if status not in end_states:
             assert "c1" in core.in_flight_orders
-            assert order.current_state in {OrderState.PENDING_CREATE, OrderState.OPEN}
-            assert order.current_state is (
-                OrderState.OPEN if status == "open" else OrderState.PENDING_CREATE
-            )
+            expected = OrderState.OPEN if status == "open" else OrderState.PENDING_CREATE
+            assert order.current_state is expected, f"after {status}: {order.current_state}"
     assert "c1" not in core.in_flight_orders
-    assert order.current_state is final
+    assert order.is_done
+    if path[-1] == "closed":
+        assert order.is_filled
+    else:
+        assert not order.is_filled
+        assert order.executed_amount_base == 0
+    if path[-1] == "expired":
+        assert order.current_state is OrderState.CANCELED  # OD-003
+    final = order.current_state
     venue.orders["OTX-1"] = _order("open", "0", [])
     _poll(core)
     assert order.current_state is final, "end state must be absorbing"

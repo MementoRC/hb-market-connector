@@ -104,8 +104,8 @@ locator = "components.schemas.add.properties.userref.description"
 [[quote]]
 id = "Q-KRK-ADD-USERREF-003"
 source = "kraken-openapi-spot-rest"
-text = "format: int32"
-locator = "components.schemas.add.properties.userref (type: integer, format: int32); the row checks it inside the add.userref block"
+text = "with fewer API calls by using `userref` instead of our `txid`, where supported.\n          type: integer\n          format: int32"
+locator = "components.schemas.add.properties.userref: end of the description, then type: integer and format: int32 (whitespace-normalised span, unique to the userref field)"
 
 [[quote]]
 id = "Q-KRK-PAIR-TICKSIZE-001"
@@ -142,3 +142,123 @@ id = "Q-KRK-ORDER-VOLEXEC-001"
 source = "kraken-openapi-spot-rest"
 text = "description: Volume executed (base currency)"
 locator = "components.schemas.open.properties.vol_exec"
+
+[[quote]]
+id = "Q-KRK-TICKER-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Ask `[<price>, <whole lot volume>, <lot volume>]`"
+locator = "components.schemas.ticker a"
+
+[[quote]]
+id = "Q-KRK-TICKER-002"
+source = "kraken-openapi-spot-rest"
+text = "description: Bid `[<price>, <whole lot volume>, <lot volume>]`"
+locator = "components.schemas.ticker b"
+
+[[quote]]
+id = "Q-KRK-TICKER-003"
+source = "kraken-openapi-spot-rest"
+text = "description: Last trade closed `[<price>, <lot volume>]`"
+locator = "components.schemas.ticker c"
+
+[[quote]]
+id = "Q-KRK-ORDER-VOL-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Volume of order (base currency)"
+locator = "components.schemas.open.properties.vol"
+
+[[quote]]
+id = "Q-KRK-ORDER-TRADES-001"
+source = "kraken-openapi-spot-rest"
+text = "description: List of trade IDs related to order (if trades info requested and data available)"
+locator = "components.schemas.open.properties.trades"
+
+[[quote]]
+id = "Q-KRK-TRADE-ORDERTXID-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Order responsible for execution of trade"
+locator = "components.schemas.trade-2.properties.ordertxid"
+
+[[quote]]
+id = "Q-KRK-TRADE-PRICE-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Average price order was executed at (quote currency)"
+locator = "components.schemas.trade-2.properties.price"
+
+[[quote]]
+id = "Q-KRK-TRADE-COST-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Total cost of order (quote currency)"
+locator = "components.schemas.trade-2.properties.cost"
+
+[[quote]]
+id = "Q-KRK-TRADE-VOL-001"
+source = "kraken-openapi-spot-rest"
+text = "description: Volume (base currency)"
+locator = "components.schemas.trade-2.properties.vol"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-001"
+source = "kraken-ws-v1-book"
+text = "Order book levels. On subscription, a snapshot is published at the specified depth, followed by level updates. Subscription depth options are 10, 25, 100, 500, or 1000 levels per side."
+locator = "WebSocket v1 book: channel description"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-002"
+source = "kraken-ws-v1-book"
+text = "Ask price levels, ascending from best ask."
+locator = "WebSocket v1 book: Snapshot, object field `as`"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-003"
+source = "kraken-ws-v1-book"
+text = "Bid price levels, ascending from best bid."
+locator = "WebSocket v1 book: Snapshot, object field `bs` (see conflicts.md C-003)"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-004"
+source = "kraken-ws-v1-book"
+text = "Price level volume, for updates volume = 0 for level removal/deletion."
+locator = "WebSocket v1 book: Snapshot, level element [1] volume"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-005"
+source = "kraken-ws-v1-book"
+text = "The cumulative volume at this price level. If volume is 0, remove level from book."
+locator = "WebSocket v1 book: Update, level element [1] volume (fields `a` and `b`)"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-006"
+source = "kraken-ws-v1-book"
+text = "Note, there is no checksum on the snapshot."
+locator = "WebSocket v1 book: Snapshot"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-007"
+source = "kraken-ws-v1-book"
+text = "Book checksum as a quoted unsigned 32-bit integer."
+locator = "WebSocket v1 book: Update, field `c`"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-008"
+source = "kraken-ws-v1-book"
+text = "[0] channel_id"
+locator = "WebSocket v1 book: frame element 0 (array frame: channel_id, payload, pair, channel_name)"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-009"
+source = "kraken-ws-v1-book"
+text = "[3] channel_name"
+locator = "WebSocket v1 book: frame element 3 (Value: book-[depth])"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-010"
+source = "kraken-ws-v1-book"
+text = "Ask price levels."
+locator = "WebSocket v1 book: Update, object field `a`"
+
+[[quote]]
+id = "Q-KRK-WS1-BOOK-011"
+source = "kraken-ws-v1-book"
+text = "Bid price levels."
+locator = "WebSocket v1 book: Update, object field `b`"

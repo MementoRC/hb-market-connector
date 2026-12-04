@@ -103,16 +103,27 @@ def test_d2_depth_fixture_to_order_book_snapshot() -> None:
 def test_d3_ticker_fixture_to_prices() -> None:
     """D3 | derived | fixture kraken-ticker-XBTUSD sha256 db91d0ff319d...6f02ae.
 
-    The gateway ticker keeps the raw ask (a), bid (b) and last-trade (c) arrays, and the
+    Quotes Q-KRK-TICKER-001..003. The gateway ticker's ask (a), bid (b) and last-trade (c)
+    arrays have the documented arity and, parsed as Decimal, the fixture's values; the
     core's price cache holds best bid = b[0], best ask = a[0], last trade = c[0] and the
     mid price (b[0] + a[0]) / 2.
     """
+    import re
+
     raw = fixture(*TICKER)
     (tick,) = raw["result"].values()
     gateway = make_gateway(replay({"ticker": raw}))
     parsed = asyncio.run(gateway.get_ticker("XBTUSD"))
-    for key in ("a", "b", "c"):
-        assert parsed[key] == tick[key], key
+    # Schema (Q-KRK-TICKER-001..003): a and b are [price, whole lot volume, lot volume],
+    # c is [price, lot volume]; the arity comes from the quoted placeholders.
+    for key, qid in (
+        ("a", "Q-KRK-TICKER-001"),
+        ("b", "Q-KRK-TICKER-002"),
+        ("c", "Q-KRK-TICKER-003"),
+    ):
+        arity = len(re.findall(r"<[^>]+>", quote(qid)))
+        assert len(parsed[key]) == len(tick[key]) == arity, f"{key}: arity"
+        assert [Decimal(v) for v in parsed[key]] == [Decimal(v) for v in tick[key]], key
 
     core = _core({"asset_pairs": fixture(*ASSETPAIRS), "ticker": raw})
     asyncio.run(core.update_trading_rules())

@@ -42,3 +42,10 @@ url = "https://docs.kraken.com/api/docs/rest-api/get-orders-info"
 retrieved_utc = "2026-12-03T23:04:27Z"
 sha256 = "d1fc6be9b66bac743f4a9ee412d59a73654e29c2259d1b66f5c30733fcf19ce3"
 file = "files/kraken-rest-orders-info.html"
+
+[[source]]
+id = "kraken-ws-v1-book"
+url = "https://docs.kraken.com/api/docs/websocket-v1/book"
+retrieved_utc = "2026-12-04T02:32:36Z"
+sha256 = "e3aa72c29f440b6bb87d11c50e1af673e58312a8b7b9bd92e0f7c2f641c02838"
+file = "files/kraken-ws-v1-book.html"

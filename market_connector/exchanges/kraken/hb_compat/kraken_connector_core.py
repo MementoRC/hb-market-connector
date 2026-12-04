@@ -70,7 +70,7 @@ from market_connector.exchanges.kraken.mixins.orders import (
     validate_order_args,
     warn_legacy_trigger,
 )
-from market_connector.exchanges.kraken.schemas.enums import KrakenOrderState
+from market_connector.exchanges.kraken.schemas.enums import KRAKEN_ORDER_STATE_MAP, KrakenOrderState
 from market_connector.exchanges.kraken.specs import KRAKEN_SYMBOL_MAPPER
 from market_connector.hb_compat.logging import get_logger
 from market_connector.hb_compat.order_events import (
@@ -81,7 +81,7 @@ from market_connector.hb_compat.order_events import (
 from market_connector.protocols import LegFill
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable
 
     from data_type_primitives import TriggerSpec
     from data_type_primitives.in_flight_order import TradeUpdate
@@ -98,15 +98,6 @@ logger = get_logger(__name__)
 # https://www.kraken.com/pro/fees (checked 2026-12-03)
 DEFAULT_MAKER_FEE = Decimal("0.004")
 DEFAULT_TAKER_FEE = Decimal("0.008")
-
-KRAKEN_ORDER_STATE_MAP: Mapping[KrakenOrderState, OrderState] = {
-    KrakenOrderState.PENDING: OrderState.PENDING_CREATE,
-    KrakenOrderState.OPEN: OrderState.OPEN,
-    KrakenOrderState.CLOSED: OrderState.FILLED,
-    KrakenOrderState.CANCELED: OrderState.CANCELED,
-    KrakenOrderState.EXPIRED: OrderState.CANCELED,
-}
-
 
 _UNRESOLVED: frozenset[OrderState] = frozenset({OrderState.PENDING_CREATE, OrderState.UNKNOWN})
 # Kraken userref is a signed int32. The per-order counter only produces non-negative values
@@ -722,14 +713,24 @@ class KrakenConnectorCore:
         userref = self._userrefs.get(cid)
         if userref is None:
             return
-        found = _pick_request_match(
-            order, await self._gateway.get_open_orders(userref=userref)
-        ) or _pick_request_match(order, await self._gateway.get_closed_orders(userref=userref))
+        open_orders = await self._gateway.get_open_orders(userref=userref)
+        found = _pick_request_match(order, open_orders)
+        matched = open_orders
+        if not found:
+            matched = await self._gateway.get_closed_orders(userref=userref)
+            found = _pick_request_match(order, matched)
         # The lookups awaited: AddOrder may have completed or the order been finished meanwhile.
         if order.exchange_order_id is not None or cid not in self.in_flight_orders:
             return
         if found:
-            self._on_placed(order, found)
+            # OD-005: the recovered order takes the state of the reported status, so
+            # ``pending`` is PENDING_CREATE (shared map); anything else is adopted as OPEN.
+            pending = matched[found].status == KrakenOrderState.PENDING
+            self._on_placed(
+                order,
+                found,
+                KRAKEN_ORDER_STATE_MAP[KrakenOrderState.PENDING] if pending else OrderState.OPEN,
+            )
         elif cid in self._submitting:  # a live AddOrder request may still land
             return
         elif self._clock() - self._created_at.get(cid, float("-inf")) >= self._unknown_grace:
@@ -784,13 +785,15 @@ class KrakenConnectorCore:
             self._held[cid] = (since, canceled)
         return False
 
-    def _on_placed(self, order: InFlightOrder, txid: str) -> None:
+    def _on_placed(
+        self, order: InFlightOrder, txid: str, state: OrderState = OrderState.OPEN
+    ) -> None:
         cid = order.client_order_id
         if order.exchange_order_id is not None:
             return  # already adopted by the userref resolver
         now = time.time()
         self._txid_to_cid[txid] = cid
-        self._set_state(order, OrderState.OPEN, now, txid)
+        self._set_state(order, state, now, txid)
         self._emit(created_event(order, txid, now))
         for trade_id, detail in self._pending_trades.pop_for(txid, self._clock()):
             self._apply_ws_trade(order, trade_id, detail)
@@ -1074,6 +1077,10 @@ class KrakenConnectorCore:
                 OrderState.PARTIALLY_FILLED if partial else OrderState.OPEN,
                 time.time(),
             )
+        elif state is OrderState.PENDING_CREATE and order.current_state is OrderState.UNKNOWN:
+            # OD-005 (tests/acceptance/oracle/decisions.md): an UNKNOWN order Kraken reports
+            # ``pending`` becomes PENDING_CREATE; a more advanced state is never regressed.
+            self._set_state(order, OrderState.PENDING_CREATE, time.time())
 
     def _apply_terminal(self, order: InFlightOrder, info: OrderInfo, state: OrderState) -> None:
         if not self._fills_reconciled(order, info):
@@ -1196,7 +1203,7 @@ class KrakenConnectorCore:
                 trading_pair=pair,
                 min_order_size=rule.min_order_size,
                 min_notional_size=rule.min_notional_size,
-                min_price_increment=Decimal(10) ** -rule.price_decimals,
+                min_price_increment=rule.price_increment,
                 min_base_amount_increment=Decimal(10) ** -rule.amount_decimals,
             )
             for pair, rule in rules.items()

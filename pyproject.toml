@@ -105,6 +105,10 @@ test-kraken-vectors-short = "pytest tests/exchanges/kraken/unit/test_signature_v
 test-kraken-vectors-log = "pytest tests/exchanges/kraken/unit/test_signature_vectors.py --tb=short -p no:warnings -q --junitxml=/tmp/kraken_vectors.xml"
 lint-kraken = "ruff check market_connector/exchanges/kraken/ tests/exchanges/kraken/ --output-format=junit --output-file=/tmp/kraken_lint.xml"
 lint-kraken-fix = "ruff check market_connector/exchanges/kraken/specs.py tests/exchanges/kraken/unit/test_signature_vectors.py --select=I --fix"
+oracle-verify = "python -I tests/acceptance/oracle/tools/manifest.py --verify"
+oracle-manifest = "python -I tests/acceptance/oracle/tools/manifest.py --write"
+oracle-snapshot = "python -I tests/acceptance/oracle/tools/snapshot_docs.py"
+oracle-record = "python -I tests/acceptance/oracle/tools/record_public.py"
 test = "pytest tests/"
 test-unit = "pytest tests/unit/"
 test-integration = "pytest tests/integration/"
@@ -146,6 +150,7 @@ markers = [
     "integration: integration tests",
     "ib_gateway: integration test requiring a running IB Gateway (Docker or local). Skipped by default; run with `-m ib_gateway`.",
     "ib_orders: gated live test that places/modifies/cancels orders on the paper account",
+    "oracle: T7 acceptance row backed by the protected oracle store (tests/acceptance/oracle/)",
 ]
 timeout = 30
 timeout_method = "thread"

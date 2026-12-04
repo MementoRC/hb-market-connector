@@ -592,8 +592,8 @@ class OrdersMixin:
         Raises:
             GatewayNotStartedError: If the gateway is not ready.
             ValueError: For an unknown dashed pair, unsupported order types,
-                inconsistent price arguments, both ``userref`` and ``cl_ord_id``, or an
-                invalid ``cl_ord_id``; raised before any request.
+                inconsistent price arguments, both ``userref`` and ``cl_ord_id``, a
+                ``userref`` outside int32, or an invalid ``cl_ord_id``; raised before any request.
             UnsupportedOrderError: A canonical order type Kraken does not map; a
                 ``trigger.reference`` other than LAST (``feature="trigger_reference"``); a
                 relative-offset trigger on a non-trailing type
@@ -649,6 +649,15 @@ class OrdersMixin:
             if userref is not None:
                 raise ValueError("userref and cl_ord_id are mutually exclusive")
             _validate_cl_ord_id(cl_ord_id)
+        # OD-002 (tests/acceptance/oracle/decisions.md), Q-KRK-ADD-USERREF-003 (add.userref is
+        # ``type: integer, format: int32``, https://docs.kraken.com/openapi/spot-rest.yaml):
+        # reject locally anything that is not an int (bool and float included) or not in range.
+        if userref is not None and (
+            not isinstance(userref, int)
+            or isinstance(userref, bool)
+            or not -(2**31) <= userref <= 2**31 - 1
+        ):
+            raise ValueError(f"userref {userref!r} is not an int32 integer")
 
         fields = _order_fields(
             order_type, side, amount, price, limit_price, price_in_percent, trigger

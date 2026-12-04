@@ -4,3 +4,8 @@
 # Ownership of specific directories or files
 /market_connector/ @MementoRC
 /.github/ @MementoRC
+
+# T7 acceptance oracle store and its guard: changes need the owner's review (see
+# tests/acceptance/oracle/README.md). The last matching pattern wins, so list them last.
+/tests/acceptance/oracle/ @MementoRC
+/.github/workflows/oracle-guard.yml @MementoRC

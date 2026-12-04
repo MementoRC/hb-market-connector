@@ -117,12 +117,23 @@ class AccountsMixin:
             requested = key if key in requested_pairs else None
             if requested is None:
                 if altnames is None:
-                    altnames = await internal_key_altnames(self)
+                    try:
+                        altnames = await internal_key_altnames(self)
+                    except Exception:  # noqa: BLE001 - mapping must not discard direct fees
+                        logger.warning(
+                            "AssetPairs lookup failed; mapping only directly requested fee keys",
+                            exc_info=True,
+                        )
+                        altnames = {}
                 altname = altnames.get(key)
+                if altname is None and key in altnames.values():
+                    altname = key  # response key is already an altname
                 if altname is None:
                     logger.warning("TradeVolume fee key %r not in AssetPairs; skipping", key)
                     continue
-                requested = altname if altname in requested_pairs else None
+                # The caller may have requested the altname or the internal key.
+                equivalent = [altname] + [k for k, a in altnames.items() if a == altname]
+                requested = next((p for p in equivalent if p in requested_pairs), None)
             maker = result.fees_maker.get(key)
             if requested is None or maker is None:
                 continue

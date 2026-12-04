@@ -281,6 +281,32 @@ async def test_get_trade_volume_377_unknown_key_is_skipped_and_warned(caplog):
     assert any(r.levelno == logging.WARNING and "FOOZUSD" in r.getMessage() for r in caplog.records)
 
 
+async def test_get_trade_volume_383_internal_key_requested_altname_returned():
+    rest = _RecordingRest()
+    rest.register("asset_pairs", _ASSET_PAIRS_377)
+    rest.register(
+        "trade_volume",
+        _trade_volume_fixture({"XBTUSD": "0.4000"}, {"XBTUSD": "0.2500"}),
+    )
+    mixin = _TestableAccounts(rest)
+    fees = await mixin.get_trade_volume(["XXBTZUSD"])
+    assert fees == {"XXBTZUSD": (Decimal("0.0025"), Decimal("0.0040"))}
+
+
+async def test_get_trade_volume_383_asset_pairs_failure_keeps_direct_fees():
+    rest = _RecordingRest()  # no "asset_pairs" registered: the lookup fails
+    rest.register(
+        "trade_volume",
+        _trade_volume_fixture(
+            {"XBTUSD": "0.2600", "XXBTZUSD": "0.4000"},
+            {"XBTUSD": "0.1600", "XXBTZUSD": "0.2500"},
+        ),
+    )
+    mixin = _TestableAccounts(rest)
+    fees = await mixin.get_trade_volume(["XBTUSD", "ETHUSD"])
+    assert fees == {"XBTUSD": (Decimal("0.0016"), Decimal("0.0026"))}
+
+
 async def test_get_trade_volume_375_not_ready_raises():
     rest = _RecordingRest()
     mixin = _TestableAccounts(rest)

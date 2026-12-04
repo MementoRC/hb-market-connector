@@ -650,9 +650,14 @@ class OrdersMixin:
                 raise ValueError("userref and cl_ord_id are mutually exclusive")
             _validate_cl_ord_id(cl_ord_id)
         # OD-002 (tests/acceptance/oracle/decisions.md), Q-KRK-ADD-USERREF-003 (add.userref is
-        # ``format: int32``, https://docs.kraken.com/openapi/spot-rest.yaml): reject locally.
-        if userref is not None and not -(2**31) <= userref <= 2**31 - 1:
-            raise ValueError(f"userref {userref} is outside the int32 range")
+        # ``type: integer, format: int32``, https://docs.kraken.com/openapi/spot-rest.yaml):
+        # reject locally anything that is not an int (bool and float included) or not in range.
+        if userref is not None and (
+            not isinstance(userref, int)
+            or isinstance(userref, bool)
+            or not -(2**31) <= userref <= 2**31 - 1
+        ):
+            raise ValueError(f"userref {userref!r} is not an int32 integer")
 
         fields = _order_fields(
             order_type, side, amount, price, limit_price, price_in_percent, trigger

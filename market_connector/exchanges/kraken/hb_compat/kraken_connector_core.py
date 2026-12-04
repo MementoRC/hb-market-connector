@@ -713,14 +713,24 @@ class KrakenConnectorCore:
         userref = self._userrefs.get(cid)
         if userref is None:
             return
-        found = _pick_request_match(
-            order, await self._gateway.get_open_orders(userref=userref)
-        ) or _pick_request_match(order, await self._gateway.get_closed_orders(userref=userref))
+        open_orders = await self._gateway.get_open_orders(userref=userref)
+        found = _pick_request_match(order, open_orders)
+        matched = open_orders
+        if not found:
+            matched = await self._gateway.get_closed_orders(userref=userref)
+            found = _pick_request_match(order, matched)
         # The lookups awaited: AddOrder may have completed or the order been finished meanwhile.
         if order.exchange_order_id is not None or cid not in self.in_flight_orders:
             return
         if found:
-            self._on_placed(order, found)
+            # OD-005: the recovered order takes the state of the reported status, so
+            # ``pending`` is PENDING_CREATE (shared map); anything else is adopted as OPEN.
+            pending = matched[found].status == KrakenOrderState.PENDING
+            self._on_placed(
+                order,
+                found,
+                KRAKEN_ORDER_STATE_MAP[KrakenOrderState.PENDING] if pending else OrderState.OPEN,
+            )
         elif cid in self._submitting:  # a live AddOrder request may still land
             return
         elif self._clock() - self._created_at.get(cid, float("-inf")) >= self._unknown_grace:
@@ -775,13 +785,15 @@ class KrakenConnectorCore:
             self._held[cid] = (since, canceled)
         return False
 
-    def _on_placed(self, order: InFlightOrder, txid: str) -> None:
+    def _on_placed(
+        self, order: InFlightOrder, txid: str, state: OrderState = OrderState.OPEN
+    ) -> None:
         cid = order.client_order_id
         if order.exchange_order_id is not None:
             return  # already adopted by the userref resolver
         now = time.time()
         self._txid_to_cid[txid] = cid
-        self._set_state(order, OrderState.OPEN, now, txid)
+        self._set_state(order, state, now, txid)
         self._emit(created_event(order, txid, now))
         for trade_id, detail in self._pending_trades.pop_for(txid, self._clock()):
             self._apply_ws_trade(order, trade_id, detail)

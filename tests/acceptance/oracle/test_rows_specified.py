@@ -181,10 +181,11 @@ def test_s2b_terminal_statuses_map_to_terminal_states() -> None:
 
 
 def test_s2c_lookup_path_agrees_with_status_map() -> None:
-    """S2c | specified | Q-KRK-ORDER-STATUS-001..005.
+    """S2c | specified | Q-KRK-ORDER-STATUS-001..005 | owner decision OD-001 (decisions.md).
 
     The leg-lookup snapshot (OpenOrders/ClosedOrders listing) must give each documented status
-    the same state as the status map used by the order tracker (zero executed volume).
+    the same state as the status map used by the order tracker (zero executed volume);
+    in particular ``pending`` is PENDING_CREATE in both paths (OD-001).
     """
     from market_connector.exchanges.kraken.mixins.leg_lookup import _snapshot
     from market_connector.exchanges.kraken.schemas.rest import OrderInfo
@@ -301,19 +302,17 @@ def test_s4c_userref_and_cl_ord_id_mutually_exclusive() -> None:
 
 
 def test_s4d_out_of_int32_userref_is_never_sent() -> None:
-    """S4d | specified | Q-KRK-ADD-USERREF-003.
+    """S4d | specified | Q-KRK-ADD-USERREF-003 | owner decision OD-002 (decisions.md).
 
-    A userref outside int32 is not a valid AddOrder userref; it must be rejected locally
-    or at least never put on the wire.
+    A userref outside the documented int32 range is rejected locally with ValueError
+    before anything is sent (OD-002).
     """
     quote("Q-KRK-ADD-USERREF-003")
     for bad in (INT32_MAX + 1, INT32_MIN - 1):
         rest = _add_order_rest()
-        _place(rest, userref=bad)
-        for body in rest.bodies("add_order"):
-            assert "userref" not in body or INT32_MIN <= body["userref"] <= INT32_MAX, (
-                f"userref {body['userref']} outside int32 was sent"
-            )
+        error = _place(rest, userref=bad)
+        assert isinstance(error, ValueError), f"userref {bad}: expected ValueError, got {error!r}"
+        assert rest.bodies("add_order") == [], f"userref {bad} must not be sent"
 
 
 def test_s5_price_increment_follows_tick_size() -> None:

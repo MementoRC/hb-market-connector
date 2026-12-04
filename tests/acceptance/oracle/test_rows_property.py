@@ -251,9 +251,9 @@ def test_p2_fill_volumes_and_quote_amounts_match_the_fills() -> None:
     Q-KRK-TRADE-COST-001, vol Q-KRK-TRADE-VOL-001): 0.25 @ 100 (cost 25), 0.25 @ 101
     (25.25), 0.5 @ 102 (51). After every status poll (vol_exec per Q-KRK-ORDER-VOLEXEC-001,
     trade ids per Q-KRK-ORDER-TRADES-001) the booked base volume equals vol_exec and the
-    cumulative fill volume, the booked quote amount equals the independently summed costs
-    (25, 50.25, 50.25, 101.25 by hand), no fill exceeds the order volume, and a replayed poll
-    never double-counts.
+    cumulative fill volume, the booked quote amount equals the sum of price * vol computed
+    in the test from the synthesised fills (no literal expectations), no fill exceeds the
+    order volume, and a replayed poll never double-counts.
     """
     for qid in (
         "Q-KRK-ORDER-VOL-001",
@@ -266,25 +266,28 @@ def test_p2_fill_volumes_and_quote_amounts_match_the_fills() -> None:
     ):
         quote(qid)
     core, order, venue = _tracked_order()
-    venue.trades = {
-        "T1": _trade("100", "0.25", "25"),
-        "T2": _trade("101", "0.25", "25.25"),
-        "T3": _trade("102", "0.5", "51"),
-    }
+    synth = {
+        "T1": (Decimal("100"), Decimal("0.25")),
+        "T2": (Decimal("101"), Decimal("0.25")),
+        "T3": (Decimal("102"), Decimal("0.5")),
+    }  # trade id -> (price, vol); cost = price * vol
+    venue.trades = {tid: _trade(str(p), str(v), str(p * v)) for tid, (p, v) in synth.items()}
     steps = [
-        ("open", "0.25", ["T1"], "25"),
-        ("open", "0.5", ["T1", "T2"], "50.25"),
-        ("open", "0.5", ["T1", "T2"], "50.25"),  # replayed poll
-        ("closed", "1", ["T1", "T2", "T3"], "101.25"),
+        ("open", ["T1"]),
+        ("open", ["T1", "T2"]),
+        ("open", ["T1", "T2"]),  # replayed poll
+        ("closed", ["T1", "T2", "T3"]),
     ]
-    for status, vol_exec, trades, expected_quote in steps:
-        venue.orders["OTX-1"] = _order(status, vol_exec, trades)
+    for status, trades in steps:
+        expected_base = sum((synth[t][1] for t in trades), Decimal(0))
+        expected_quote = sum((synth[t][0] * synth[t][1] for t in trades), Decimal(0))
+        venue.orders["OTX-1"] = _order(status, str(expected_base), trades)
         _poll(core)
         fills = [f.fill_base_amount for f in order.order_fills.values()]
-        assert order.executed_amount_base == Decimal(vol_exec)
-        assert sum(fills, Decimal(0)) == Decimal(vol_exec)
+        assert order.executed_amount_base == expected_base
+        assert sum(fills, Decimal(0)) == expected_base
         assert all(fill <= order.amount for fill in fills)
-        assert order.executed_amount_quote == Decimal(expected_quote)
+        assert order.executed_amount_quote == expected_quote
     assert order.is_filled
 
 

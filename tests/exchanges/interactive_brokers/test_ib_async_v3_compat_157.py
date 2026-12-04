@@ -1,6 +1,6 @@
 """Acceptance tests for issue #157: the IB adapter must run on ib_async 2.1.x AND 3.0.
 
-ib_async 3.0 (branch ``next-protobuf``) changed behaviour the adapter relied on. Each test pins
+ib_async 3.0 (tag ``v3.0.0``) changed behaviour the adapter relied on. Each test pins
 the v3 behaviour explicitly so it is meaningful under the installed (2.1) library too:
 
 - ``Wrapper.ticker2ReqId`` / ``Wrapper.reqId2Ticker`` are gone: reqId error routing for trades, L1

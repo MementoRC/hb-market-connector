@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
 PRIVATE_DIR = FIXTURES_DIR / "private"
-TOOL_VERSION = "1"
+TOOL_VERSION = "2"
 HOST = "https://api.kraken.com"
 PUBLIC_PREFIX = "/0/public/"
 PRIVATE_PREFIX = "/0/private/"
@@ -75,6 +75,10 @@ Json = dict[str, Any]
 
 class ApiError(RuntimeError):
     """Kraken returned a non-empty error array (only the array is ever shown)."""
+
+    def __init__(self, message: str, errors: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.errors: list[str] = errors if errors is not None else [message]
 
 
 # --------------------------------------------------------------------------- transport
@@ -145,7 +149,7 @@ def _checked(raw: bytes, method: str) -> Json:
     if not isinstance(body, dict) or "result" not in body and body.get("error") == []:
         raise RuntimeError(f"unexpected response shape from {method}")
     if body.get("error") != []:
-        raise ApiError(f"{method} returned error {body.get('error')!r}")
+        raise ApiError(f"{method} returned error {body.get('error')!r}", list(body["error"]))
     result: Json = body["result"]
     return result
 
@@ -251,26 +255,40 @@ def fmt(value: Decimal) -> str:
 
 def request_plan(pair: str, plan: Json) -> list[tuple[str, Params]]:
     """The ordered private requests (placeholders for txids; never contains secrets)."""
-    volume = fmt(plan["volume"])
-    return [
-        (
-            "AddOrder",
-            {
-                "pair": pair,
-                "type": "buy",
-                "ordertype": "market",
-                "volume": volume,
-                "userref": str(TEST_USERREF),
-                "cl_ord_id": plan["cl_ord_id"],
-                "close[ordertype]": "limit",
-                "close[price]": fmt(plan["close_price"]),
-            },
-        ),
-        ("QueryOrders", {"txid": "<entry txid>"}),
-        ("OpenOrders", {}),
-        ("CancelOrder", {"txid": "<released close txid>"}),
-        ("AddOrder", {"pair": pair, "type": "sell", "ordertype": "market", "volume": volume}),
-    ]
+    probe = entry_params(pair, plan, userref=True, cl_ord_id=True)
+    probe["validate"] = "true"
+    out: list[tuple[str, Params]] = [("AddOrder", probe)]
+    for label, identity in (("A", {"userref": True}), ("B", {"cl_ord_id": True})):
+        out += [
+            ("AddOrder", entry_params(pair, plan, **identity)),
+            ("QueryOrders", {"txid": f"<{label} entry txid>"}),
+            ("OpenOrders", {}),
+            ("CancelOrder", {"txid": f"<{label} released close txid>"}),
+            ("AddOrder", flatten_params(pair, plan)),
+            ("QueryOrders", {"txid": f"<{label} flatten txid>"}),
+        ]
+    return out
+
+
+def entry_params(pair: str, plan: Json, userref: bool = False, cl_ord_id: bool = False) -> Params:
+    """Entry AddOrder with a conditional close. Only the probe may carry both identifiers."""
+    params: Params = {
+        "pair": pair,
+        "type": "buy",
+        "ordertype": "market",
+        "volume": fmt(plan["volume"]),
+    }
+    if userref:
+        params["userref"] = str(TEST_USERREF)
+    if cl_ord_id:
+        params["cl_ord_id"] = plan["cl_ord_id"]
+    params["close[ordertype]"] = "limit"
+    params["close[price]"] = fmt(plan["close_price"])
+    return params
+
+
+def flatten_params(pair: str, plan: Json) -> Params:
+    return {"pair": pair, "type": "sell", "ordertype": "market", "volume": fmt(plan["volume"])}
 
 
 def print_plan(pair: str, plan: Json) -> None:
@@ -304,12 +322,25 @@ class Run:
         self.steps: list[Json] = []
         self.created: list[str] = []
         self.settled: set[str] = set()
-        self.entry_txid: str | None = None
-        self.entry_filled = False
         self.sell_done = False
 
-    def call(self, step: str, method: str, params: Params) -> Json:
-        result = self.t.private(method, params)
+    def call(self, step: str, method: str, params: Params, tolerate: bool = False) -> Json:
+        """One private call. With tolerate, an API error is recorded as the step's error."""
+        try:
+            result = self.t.private(method, params)
+        except ApiError as exc:
+            if not tolerate:
+                raise
+            self.steps.append(
+                {
+                    "step": step,
+                    "endpoint": method,
+                    "_request": dict(params),
+                    "_result": {},
+                    "_error": list(exc.errors),
+                }
+            )
+            return {}
         self.steps.append(
             {"step": step, "endpoint": method, "_request": dict(params), "_result": result}
         )
@@ -322,6 +353,64 @@ class Run:
         return txid
 
 
+def wait_closed(
+    run: Run,
+    step: str,
+    txid: str,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None:
+    """Poll QueryOrders until the order is closed; settled orders are never cancelled later."""
+    deadline = clock() + ENTRY_TIMEOUT_S
+    while True:
+        info = run.call(step, "QueryOrders", {"txid": txid})[txid]
+        status = info.get("status")
+        if status == "closed":
+            run.settled.add(txid)
+            return
+        if status in ("canceled", "expired"):
+            run.settled.add(txid)
+            raise RuntimeError(f"order ended as {status!r} before filling")
+        if clock() > deadline:
+            raise RuntimeError("timeout waiting for an order to close")
+        sleep(POLL_INTERVAL_S)
+
+
+def wait_released_close(
+    run: Run, prefix: str, entry: str, sleep: Callable[[float], None], clock: Callable[[], float]
+) -> str:
+    """Poll OpenOrders until the close released by the entry (refid == entry txid) appears."""
+    deadline = clock() + CLOSE_TIMEOUT_S
+    while True:
+        open_orders = run.call(f"{prefix}poll_open_orders", "OpenOrders", {}).get("open", {})
+        for txid, order in open_orders.items():
+            if order.get("refid") == entry:
+                run.red.txid(txid)
+                run.created.append(txid)
+                return str(txid)
+        if clock() > deadline:
+            raise RuntimeError("timeout waiting for the released close order in OpenOrders")
+        sleep(POLL_INTERVAL_S)
+
+
+def run_cycle(
+    run: Run,
+    prefix: str,
+    entry_request: Params,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None:
+    """Entry (with close) -> fill -> released close -> cancel it -> flatten -> confirm flatten."""
+    entry = run.add(f"{prefix}entry_add_order", entry_request)
+    wait_closed(run, f"{prefix}entry_query_orders", entry, sleep, clock)
+    close_txid = wait_released_close(run, prefix, entry, sleep, clock)
+    run.call(f"{prefix}cancel_released_close", "CancelOrder", {"txid": close_txid})
+    run.settled.add(close_txid)
+    sell = run.add(f"{prefix}flatten_market_sell", flatten_params(run.pair, run.plan))
+    run.settled.add(sell)
+    wait_closed(run, f"{prefix}flatten_query_orders", sell, sleep, clock)
+
+
 def run_live(
     transport: Any,  # noqa: ANN401
     pair: str,
@@ -332,50 +421,14 @@ def run_live(
 ) -> Run:
     """Execute the live sequence; ALWAYS clean up in finally. The Run carries the evidence."""
     run = Run(transport, pair, plan, red)
-    volume = fmt(plan["volume"])
     ok = False
     try:
-        entry = run.add("entry_add_order", request_plan(pair, plan)[0][1])
-        run.entry_txid = entry
-
-        deadline = clock() + ENTRY_TIMEOUT_S
-        while True:
-            info = run.call("entry_query_orders", "QueryOrders", {"txid": entry})[entry]
-            if info.get("status") == "closed":
-                run.entry_filled = True
-                run.settled.add(entry)
-                break
-            if info.get("status") in ("canceled", "expired"):
-                run.settled.add(entry)
-                raise RuntimeError(f"entry order ended as {info.get('status')!r} before filling")
-            if clock() > deadline:
-                raise RuntimeError("timeout waiting for the entry order to close")
-            sleep(POLL_INTERVAL_S)
-
-        deadline = clock() + CLOSE_TIMEOUT_S
-        close_txid: str | None = None
-        while close_txid is None:
-            open_orders = run.call("poll_open_orders", "OpenOrders", {}).get("open", {})
-            for txid, order in open_orders.items():
-                if order.get("refid") == entry:
-                    close_txid = txid
-                    break
-            if close_txid is None:
-                if clock() > deadline:
-                    raise RuntimeError("timeout waiting for the released close order in OpenOrders")
-                sleep(POLL_INTERVAL_S)
-        red.txid(close_txid)
-        run.created.append(close_txid)
-
-        run.call("cancel_released_close", "CancelOrder", {"txid": close_txid})
-        run.settled.add(close_txid)
-
-        sell = run.add(
-            "flatten_market_sell",
-            {"pair": pair, "type": "sell", "ordertype": "market", "volume": volume},
-        )
+        probe = entry_params(pair, plan, userref=True, cl_ord_id=True)
+        probe["validate"] = "true"
+        run.call("probe_add_order", "AddOrder", probe, tolerate=True)
+        run_cycle(run, "a_", entry_params(pair, plan, userref=True), sleep, clock)
+        run_cycle(run, "b_", entry_params(pair, plan, cl_ord_id=True), sleep, clock)
         run.sell_done = True
-        run.settled.add(sell)
         ok = True
     except Exception as exc:
         exc.run = run  # type: ignore[attr-defined]  # evidence of a partial run is still stored
@@ -420,12 +473,14 @@ def cleanup(run: Run, scan: bool = True) -> None:
 def print_manual_instructions(run: Run) -> None:
     print("RUN DID NOT COMPLETE. Check your Kraken account manually:", file=sys.stderr)
     print(
-        f"  1. Open Orders: cancel any order on {run.pair} with userref {TEST_USERREF}.",
+        f"  1. Open Orders: cancel any order on {run.pair} with userref {TEST_USERREF} "
+        f"or cl_ord_id {run.plan['cl_ord_id']}.",
         file=sys.stderr,
     )
     if not run.sell_done:
         print(
-            f"  2. If the entry buy of {fmt(run.plan['volume'])} {run.pair} filled, you are LONG: "
+            f"  2. For each entry buy of {fmt(run.plan['volume'])} {run.pair} that filled "
+            "(userref cycle and cl_ord_id cycle), you may be LONG: "
             "sell that volume at market to flatten.",
             file=sys.stderr,
         )
@@ -455,7 +510,7 @@ def build_fixture(run: Run, args_pair: str, today: str, tool_sha: str) -> Json:
                 "step": s["step"],
                 "endpoint": s["endpoint"],
                 "request": req,
-                "response": {"error": [], "result": body},
+                "response": {"error": [red.scrub(e) for e in s.get("_error", [])], "result": body},
             }
         )
     return {
@@ -477,30 +532,62 @@ def build_fixture(run: Run, args_pair: str, today: str, tool_sha: str) -> Json:
     }
 
 
+def _cycle_facts(steps: list[Json], prefix: str) -> tuple[Json, Json | None, Json, bool]:
+    """(entry request, released close order, entry query info, flatten confirmed) of one cycle."""
+    entry_add = next((s for s in steps if s["step"] == f"{prefix}entry_add_order"), None)
+    entry_id = entry_add["response"]["result"]["txid"][0] if entry_add else None
+    entry_req: Json = entry_add["request"] if entry_add else {}
+    entry_info: Json = {}
+    released: Json | None = None
+    flatten_ok = False
+    for s in steps:
+        result = s["response"]["result"]
+        if s["step"] == f"{prefix}entry_query_orders" and entry_id:
+            entry_info = result.get(entry_id, {})
+        elif s["step"] == f"{prefix}poll_open_orders":
+            for order in result["open"].values():
+                if order.get("refid") == entry_id:
+                    released = order
+        elif s["step"] == f"{prefix}flatten_query_orders":
+            info = next(iter(result.values()), {})
+            flatten_ok = (
+                info.get("status") == "closed"
+                and "vol" in info
+                and "vol_exec" in info
+                and decimals(info["vol_exec"]) >= decimals(info["vol"])
+            )
+    return entry_req, released, entry_info, flatten_ok
+
+
 def findings(steps: list[Json]) -> Json:
     """Derived facts, computed from the redacted steps only."""
-    entry_id = next(
-        (s["response"]["result"]["txid"][0] for s in steps if s["step"] == "entry_add_order"), None
-    )
-    entry_q = next((s for s in steps if s["step"] == "entry_query_orders"), None)
-    entry_info = entry_q["response"]["result"].get(entry_id, {}) if entry_q and entry_id else {}
-    released = None
-    for s in steps:
-        if s["step"] == "poll_open_orders":
-            for txid, order in s["response"]["result"]["open"].items():
-                if order.get("refid") == entry_id:
-                    released = (txid, order)
-    out: Json = {"entry_userref_echoed_in_query_orders": entry_info.get("userref") == TEST_USERREF}
-    if released:
-        _txid, order = released
-        out["C-001_released_close_refid_equals_entry_txid"] = True
-        out["C-001_released_close_inherits_userref"] = order.get("userref") == entry_info.get(
-            "userref"
+    out: Json = {}
+    probe = next((s for s in steps if s["step"] == "probe_add_order"), None)
+    if probe is not None:
+        errors = probe["response"]["error"]
+        out["userref_and_cl_ord_id_mutually_exclusive"] = any(
+            "userref" in e and "cl_ord_id" in e for e in errors
         )
-        out["C-001_released_close_cl_ord_id_present"] = "cl_ord_id" in order
-        out["C-002_negative_userref_echoed_in_open_orders"] = order.get("userref") == TEST_USERREF
-    else:
-        out["C-001_released_close_refid_equals_entry_txid"] = False
+    _, a_close, a_entry, a_flat = _cycle_facts(steps, "a_")
+    out["entry_userref_echoed_in_query_orders"] = a_entry.get("userref") == TEST_USERREF
+    out["C-001_released_close_refid_equals_entry_txid"] = a_close is not None
+    out["C-001_released_close_inherits_userref"] = a_close is not None and a_close.get(
+        "userref"
+    ) == a_entry.get("userref")
+    out["C-002_negative_userref_echoed_in_open_orders"] = (
+        a_close is not None and a_close.get("userref") == TEST_USERREF
+    )
+    out["a_flatten_confirmed"] = a_flat
+    b_req, b_close, _, b_flat = _cycle_facts(steps, "b_")
+    sent_cl_ord_id = b_req.get("cl_ord_id")
+    out["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] = b_close is not None
+    out["C-001_released_close_cl_ord_id_present"] = b_close is not None and "cl_ord_id" in b_close
+    out["C-001_released_close_cl_ord_id_equals_entry"] = (
+        b_close is not None
+        and sent_cl_ord_id is not None
+        and b_close.get("cl_ord_id") == sent_cl_ord_id
+    )
+    out["b_flatten_confirmed"] = b_flat
     return out
 
 

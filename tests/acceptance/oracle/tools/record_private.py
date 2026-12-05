@@ -48,7 +48,8 @@ if TYPE_CHECKING:
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
 PRIVATE_DIR = FIXTURES_DIR / "private"
-TOOL_VERSION = "2"
+TOOL_VERSION = "3"
+CL_ORD_ID_CLOSE_ERROR = "EOrder:cl_ord_id is not supported on conditional close"
 HOST = "https://api.kraken.com"
 PUBLIC_PREFIX = "/0/public/"
 PRIVATE_PREFIX = "/0/private/"
@@ -311,6 +312,19 @@ def print_plan(pair: str, plan: Json) -> None:
 # --------------------------------------------------------------------------- live flow
 
 
+def _never(_errors: list[str]) -> bool:
+    return False
+
+
+def _always(_errors: list[str]) -> bool:
+    return True
+
+
+def cl_ord_id_close_rejected(errors: list[str]) -> bool:
+    """True only for Kraken's exact conditional-close rejection (anything else is ambiguous)."""
+    return any(CL_ORD_ID_CLOSE_ERROR in e for e in errors)
+
+
 class Run:
     """State of one live run: what was created, what is settled, what was observed."""
 
@@ -324,12 +338,18 @@ class Run:
         self.settled: set[str] = set()
         self.sell_done = False
 
-    def call(self, step: str, method: str, params: Params, tolerate: bool = False) -> Json:
-        """One private call. With tolerate, an API error is recorded as the step's error."""
+    def call(
+        self,
+        step: str,
+        method: str,
+        params: Params,
+        tolerate: Callable[[list[str]], bool] | None = None,
+    ) -> Json:
+        """One private call. An API error `tolerate` accepts is recorded as the step's error."""
         try:
             result = self.t.private(method, params)
         except ApiError as exc:
-            if not tolerate:
+            if tolerate is None or not tolerate(exc.errors):
                 raise
             self.steps.append(
                 {
@@ -346,10 +366,22 @@ class Run:
         )
         return result
 
-    def add(self, step: str, params: Params) -> str:
-        txid = self.call(step, "AddOrder", params)["txid"][0]
+    def add_tolerant(
+        self, step: str, params: Params, tolerate: Callable[[list[str]], bool]
+    ) -> str | None:
+        """AddOrder; returns None when `tolerate` accepted the rejection (nothing was placed)."""
+        result = self.call(step, "AddOrder", params, tolerate)
+        if not result:
+            return None
+        txid = result["txid"][0]
         self.red.txid(txid)
         self.created.append(txid)
+        return str(txid)
+
+    def add(self, step: str, params: Params) -> str:
+        txid = self.add_tolerant(step, params, _never)
+        if txid is None:
+            raise RuntimeError(f"AddOrder {step} returned no order")
         return txid
 
 
@@ -399,9 +431,15 @@ def run_cycle(
     entry_request: Params,
     sleep: Callable[[float], None],
     clock: Callable[[], float],
+    tolerate_entry: Callable[[list[str]], bool] = _never,
 ) -> None:
-    """Entry (with close) -> fill -> released close -> cancel it -> flatten -> confirm flatten."""
-    entry = run.add(f"{prefix}entry_add_order", entry_request)
+    """Entry (with close) -> fill -> released close -> cancel it -> flatten -> confirm flatten.
+
+    A rejection of the entry accepted by `tolerate_entry` is recorded and ends the cycle.
+    """
+    entry = run.add_tolerant(f"{prefix}entry_add_order", entry_request, tolerate_entry)
+    if entry is None:
+        return
     wait_closed(run, f"{prefix}entry_query_orders", entry, sleep, clock)
     close_txid = wait_released_close(run, prefix, entry, sleep, clock)
     run.call(f"{prefix}cancel_released_close", "CancelOrder", {"txid": close_txid})
@@ -425,9 +463,16 @@ def run_live(
     try:
         probe = entry_params(pair, plan, userref=True, cl_ord_id=True)
         probe["validate"] = "true"
-        run.call("probe_add_order", "AddOrder", probe, tolerate=True)
+        run.call("probe_add_order", "AddOrder", probe, tolerate=_always)
         run_cycle(run, "a_", entry_params(pair, plan, userref=True), sleep, clock)
-        run_cycle(run, "b_", entry_params(pair, plan, cl_ord_id=True), sleep, clock)
+        run_cycle(
+            run,
+            "b_",
+            entry_params(pair, plan, cl_ord_id=True),
+            sleep,
+            clock,
+            tolerate_entry=cl_ord_id_close_rejected,
+        )
         run.sell_done = True
         ok = True
     except Exception as exc:
@@ -535,7 +580,8 @@ def build_fixture(run: Run, args_pair: str, today: str, tool_sha: str) -> Json:
 def _cycle_facts(steps: list[Json], prefix: str) -> tuple[Json, Json | None, Json, bool]:
     """(entry request, released close order, entry query info, flatten confirmed) of one cycle."""
     entry_add = next((s for s in steps if s["step"] == f"{prefix}entry_add_order"), None)
-    entry_id = entry_add["response"]["result"]["txid"][0] if entry_add else None
+    entry_txids = entry_add["response"]["result"]["txid"] if entry_add else []
+    entry_id = entry_txids[0] if entry_txids else None
     entry_req: Json = entry_add["request"] if entry_add else {}
     entry_info: Json = {}
     released: Json | None = None
@@ -580,6 +626,15 @@ def findings(steps: list[Json]) -> Json:
     out["a_flatten_confirmed"] = a_flat
     b_req, b_close, _, b_flat = _cycle_facts(steps, "b_")
     sent_cl_ord_id = b_req.get("cl_ord_id")
+    b_entry = next((s for s in steps if s["step"] == "b_entry_add_order"), None)
+    rejected = b_entry is not None and cl_ord_id_close_rejected(b_entry["response"]["error"])
+    out["cl_ord_id_rejected_on_conditional_close"] = rejected
+    if rejected:  # nothing was placed, so there is no cycle B outcome to report
+        out["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] = None
+        out["C-001_released_close_cl_ord_id_present"] = None
+        out["C-001_released_close_cl_ord_id_equals_entry"] = None
+        out["b_flatten_confirmed"] = None
+        return out
     out["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] = b_close is not None
     out["C-001_released_close_cl_ord_id_present"] = b_close is not None and "cl_ord_id" in b_close
     out["C-001_released_close_cl_ord_id_equals_entry"] = (

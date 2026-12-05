@@ -123,13 +123,42 @@ async def _load_pair_tables(owner: HasRest) -> dict[str, str]:
         async with lock:
             table = getattr(owner, "_wire_pair_map", None)
             if table is None:
+                ticket = begin_pair_fetch(owner)
                 response = await owner._rest.request("asset_pairs")
                 envelope = KrakenResponse[dict[str, AssetPairInfo]].model_validate(response.raw)
                 raise_on_kraken_error(envelope.error)
                 pairs = envelope.result or {}
-                table = build_pair_tables(pairs)[1]
-                owner._wire_pair_internal = {  # type: ignore[attr-defined]
-                    info.altname: key for key, info in pairs.items() if info.altname
-                }
-                owner._wire_pair_map = table  # type: ignore[attr-defined]
+                table = store_pair_tables(owner, pairs, ticket)
+    return table
+
+
+def begin_pair_fetch(owner: HasRest) -> int:
+    """Take a monotonically increasing ticket just before an ``AssetPairs`` request."""
+    ticket: int = getattr(owner, "_wire_pair_ticket", 0) + 1
+    owner._wire_pair_ticket = ticket  # type: ignore[attr-defined]
+    return ticket
+
+
+def store_pair_tables(
+    owner: HasRest, pairs: dict[str, AssetPairInfo], ticket: int | None = None
+) -> dict[str, str]:
+    """(Re)populate *owner*'s pair tables from one ``AssetPairs`` result; return the wire map.
+
+    Shared by the lazy load and the ``get_asset_pairs`` refresh so both use one table.
+    A response is not published when it is empty while a table already exists (a bad
+    response must not wipe the last good mapping), nor when a request started later has
+    already published (``ticket`` older than the last published one).
+    """
+    current: dict[str, str] | None = getattr(owner, "_wire_pair_map", None)
+    if ticket is not None and ticket < getattr(owner, "_wire_pair_published", 0):
+        return current if current is not None else {}
+    if not pairs and current:
+        return current
+    if ticket is not None:
+        owner._wire_pair_published = ticket  # type: ignore[attr-defined]
+    table = build_pair_tables(pairs)[1]
+    owner._wire_pair_internal = {  # type: ignore[attr-defined]
+        info.altname: key for key, info in pairs.items() if info.altname
+    }
+    owner._wire_pair_map = table  # type: ignore[attr-defined]
     return table

@@ -127,9 +127,18 @@ async def _load_pair_tables(owner: HasRest) -> dict[str, str]:
                 envelope = KrakenResponse[dict[str, AssetPairInfo]].model_validate(response.raw)
                 raise_on_kraken_error(envelope.error)
                 pairs = envelope.result or {}
-                table = build_pair_tables(pairs)[1]
-                owner._wire_pair_internal = {  # type: ignore[attr-defined]
-                    info.altname: key for key, info in pairs.items() if info.altname
-                }
-                owner._wire_pair_map = table  # type: ignore[attr-defined]
+                table = store_pair_tables(owner, pairs)
+    return table
+
+
+def store_pair_tables(owner: HasRest, pairs: dict[str, AssetPairInfo]) -> dict[str, str]:
+    """(Re)populate *owner*'s pair tables from one ``AssetPairs`` result; return the wire map.
+
+    Shared by the lazy load and the ``get_asset_pairs`` refresh so both use one table.
+    """
+    table = build_pair_tables(pairs)[1]
+    owner._wire_pair_internal = {  # type: ignore[attr-defined]
+        info.altname: key for key, info in pairs.items() if info.altname
+    }
+    owner._wire_pair_map = table  # type: ignore[attr-defined]
     return table

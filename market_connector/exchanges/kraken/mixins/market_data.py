@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from market_connector.exceptions import GatewayNotStartedError
 from market_connector.exchanges.kraken.errors import raise_on_kraken_error
-from market_connector.exchanges.kraken.pairs import resolve_wire_pair
+from market_connector.exchanges.kraken.pairs import resolve_wire_pair, store_pair_tables
 from market_connector.exchanges.kraken.schemas.rest import (
     AssetPairInfo,
     DepthResult,
@@ -104,7 +104,9 @@ class MarketDataMixin:
         response = await self._rest.request("asset_pairs")
         envelope = KrakenResponse[dict[str, AssetPairInfo]].model_validate(response.raw)
         raise_on_kraken_error(envelope.error)
-        return envelope.result or {}
+        pairs = envelope.result or {}
+        store_pair_tables(self, pairs)
+        return pairs
 
     async def get_server_time(
         self: HasRest & HasReady,  # type: ignore[valid-type]

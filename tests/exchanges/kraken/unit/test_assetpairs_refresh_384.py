@@ -161,6 +161,21 @@ async def test_assetpairs_384_cold_refresh_cycle_makes_no_more_requests_than_bef
     assert rest.count("asset_pairs") <= 2
 
 
+async def test_assetpairs_384_warm_refresh_cycle_makes_at_most_one_request(
+    core: Any, gateway: KrakenGateway, rest: FakeKrakenRest
+) -> None:
+    # Warm cycle costs 1 AssetPairs request today: rules and gateway must share one table.
+    await core.update_trading_rules()
+    await gateway.get_trade_volume(["XBTUSD"])  # prime: one full cycle
+    rest.calls.clear()
+
+    await core.update_trading_rules()
+    fees = await gateway.get_trade_volume(["XBTUSD"])
+
+    assert fees == {"XBTUSD": (Decimal("0.0016"), Decimal("0.0026"))}
+    assert rest.count("asset_pairs") <= 1
+
+
 async def test_assetpairs_384_refresh_cycle_with_new_pair_makes_bounded_requests(
     core: Any, gateway: KrakenGateway, rest: FakeKrakenRest
 ) -> None:

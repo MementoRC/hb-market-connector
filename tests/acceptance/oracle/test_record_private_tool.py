@@ -132,7 +132,7 @@ def test_redaction_keeps_refid_to_entry_placeholder_and_strips_secrets() -> None
     assert orders[close_ph]["refid"] == entry_ph
     assert orders[close_ph]["userref"] == -17
     assert orders[close_ph]["cl_ord_id"] == "abc"
-    assert open_step["response"]["result"]["other_open_orders_dropped"] == 1
+    assert "other_open_orders_dropped" not in open_step["response"]["result"]
     for leaked in (
         ENTRY,
         CLOSE,

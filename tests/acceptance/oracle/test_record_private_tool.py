@@ -568,15 +568,28 @@ def test_rejected_cycle_b_sets_flag_true_and_cycle_b_findings_null() -> None:
     assert findings["userref_and_cl_ord_id_mutually_exclusive"] is True
 
 
-def test_other_cycle_b_entry_error_is_tolerated_but_flag_is_false() -> None:
-    fake = FakeKraken(cl_ord_id_close_error="EOrder:Insufficient funds")
-    fixture = _fixture(fake)
-    (entry,) = _steps(fixture, "b_")
-    assert entry["response"]["error"] == ["EOrder:Insufficient funds"]
-    assert fixture["findings"]["cl_ord_id_rejected_on_conditional_close"] is False
-    assert fixture["provenance"]["complete"] is True
-    for name in B_NULL_FINDINGS:
-        assert fixture["findings"][name] is None
+def test_ambiguous_cycle_b_entry_error_is_fatal_runs_cleanup_and_is_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # EService:Unavailable may mean the order WAS placed: only the exact conditional-close
+    # rejection is tolerated, anything else on the cycle B entry aborts like any other error.
+    monkeypatch.setattr(rp, "PRIVATE_DIR", tmp_path)
+    fake = FakeKraken(cl_ord_id_close_error="EService:Unavailable")
+    red = rp.Redactor()
+    plan = rp.build_plan(fake, "XBTUSD")
+    with pytest.raises(rp.ApiError, match="EService:Unavailable") as excinfo:
+        rp.run_live(fake, "XBTUSD", plan, red, sleep=_no_sleep)
+    methods = [m for m, _ in fake.private_calls]
+    assert methods.count("OpenOrders") == 2  # cycle A poll + the cleanup scan
+    assert all(m != "CancelAll" for m in methods)
+    err = capsys.readouterr().err
+    assert "DID NOT COMPLETE" in err
+    assert "-17" in err and "cl_ord_id" in err
+    run = excinfo.value.run  # type: ignore[attr-defined]
+    fixture = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
+    assert fixture["provenance"]["complete"] is False
+    path = rp.write_fixture(fixture, red, KEY, SECRET, "2026-12-05")
+    assert path.name == "kraken_c001_c002_2026-12-05_partial.json"
 
 
 def test_accepted_cycle_b_entry_runs_full_cycle_and_flag_is_false() -> None:

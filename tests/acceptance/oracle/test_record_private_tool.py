@@ -234,6 +234,50 @@ def test_finally_cancels_unseen_released_close_by_refid() -> None:
     assert FOREIGN not in cancels  # foreign orders are never touched
 
 
+def test_entry_add_order_sends_non_empty_cl_ord_id_and_fixture_keeps_it() -> None:
+    plan = rp.plan_order(PAIR_INFO, rp.Decimal("100000.0"))
+    method, params = rp.request_plan("XBTUSD", plan)[0]
+    assert method == "AddOrder"
+    assert params.get("cl_ord_id")
+
+    fake = FakeKraken()
+    run, _ = _live(fake)
+    sent = next(p for m, p in fake.private_calls if m == "AddOrder")
+    assert sent.get("cl_ord_id")
+    fixture = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
+    entry_step = next(s for s in fixture["steps"] if s["step"] == "entry_add_order")
+    assert entry_step["request"].get("cl_ord_id") == sent["cl_ord_id"]
+
+
+def test_empty_fee_schedule_is_flagged_with_worst_case_fee() -> None:
+    plan = rp.plan_order({**PAIR_INFO, "fees": []}, rp.Decimal("100000.0"))
+    assert plan["fee_known"] is False
+    assert plan["fee_pct"] == rp.Decimal("0.40")
+    assert plan["fee_each"] > 0
+
+
+def test_empty_fee_schedule_summary_says_unavailable(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = rp.plan_order({**PAIR_INFO, "fees": []}, rp.Decimal("100000.0"))
+    rp.print_plan("XBTUSD", plan)
+    assert "unavailable" in capsys.readouterr().out.lower()
+
+
+def test_populated_fee_schedule_is_known_and_uses_first_tier() -> None:
+    plan = rp.plan_order(PAIR_INFO, rp.Decimal("100000.0"))
+    assert plan["fee_known"] is True
+    assert plan["fee_pct"] == rp.Decimal("0.4")
+
+
+def test_redacted_open_orders_do_not_expose_other_open_order_count() -> None:
+    run, _ = _live(FakeKraken())
+    fixture = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
+    open_steps = [s for s in fixture["steps"] if s["endpoint"] == "OpenOrders"]
+    assert open_steps
+    assert "other_open_orders_dropped" not in json.dumps(fixture)
+
+
 def test_private_methods_are_allowlisted() -> None:
     transport = rp.Transport(KEY, SECRET)
     for method in ("CancelAll", "Balance", "AddOrderBatch"):

@@ -31,14 +31,41 @@ PAIR_INFO = {
 }
 
 
-class FakeKraken:
-    """Scripted transport. `fail_on` makes the first call to that private method raise."""
+ENTRY_B = "ODDDDD-44444-DDDDDD"
+CLOSE_B = "OEEEEE-55555-EEEEEE"
+SELL_B = "OFFFFF-66666-FFFFFF"
+EXCLUSIVE_ERROR = "EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"
+CYCLE_METHODS = ["AddOrder", "QueryOrders", "OpenOrders", "CancelOrder", "AddOrder", "QueryOrders"]
+CLOSES = {ENTRY: CLOSE, ENTRY_B: CLOSE_B}
+FLATTENS = (SELL, SELL_B)
 
-    def __init__(self, fail_on: str | None = None) -> None:
+
+class FakeKraken:
+    """Scripted transport mirroring the live rules: userref and cl_ord_id are mutually exclusive.
+
+    `fail_on` makes the `fail_at`-th call to that private method raise. Live AddOrders get the
+    txids ENTRY, SELL (cycle A) then ENTRY_B, SELL_B (cycle B); `validate=true` places nothing.
+    """
+
+    def __init__(
+        self,
+        fail_on: str | None = None,
+        fail_at: int = 1,
+        probe_ok: bool = False,
+        close_inherits_cl_ord_id: bool = True,
+        flatten_vol_exec: str = "0.0001",
+    ) -> None:
         self.private_calls: list[tuple[str, dict[str, str]]] = []
         self.fail_on = fail_on
-        self.adds = 0
-        self.entry_done = False
+        self.fail_at = fail_at
+        self.probe_ok = probe_ok
+        self.close_inherits_cl_ord_id = close_inherits_cl_ord_id
+        self.flatten_vol_exec = flatten_vol_exec
+        self.counts: dict[str, int] = {}
+        self.live_txids = [ENTRY, SELL, ENTRY_B, SELL_B]
+        self.sent: dict[str, dict[str, str]] = {}
+        self.queried: set[str] = set()
+        self.cancelled: set[str] = set()
 
     def public(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         if method == "AssetPairs":
@@ -47,56 +74,83 @@ class FakeKraken:
 
     def private(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         self.private_calls.append((method, dict(params)))
-        if self.fail_on == method:
-            self.fail_on = None
+        self.counts[method] = self.counts.get(method, 0) + 1
+        if self.fail_on == method and self.counts[method] == self.fail_at:
             raise rp.ApiError(f"{method} returned error ['EGeneral:Injected']")
         if method == "AddOrder":
-            self.adds += 1
-            return {
-                "descr": {"order": f"order {ENTRY}"},
-                "txid": [ENTRY if self.adds == 1 else SELL],
-            }
+            return self._add_order(params)
         if method == "QueryOrders":
-            self.entry_done = True
-            return {
-                ENTRY: {
-                    "status": "closed",
-                    "userref": -17,
-                    "vol": "0.0001",
-                    "vol_exec": "0.0001",
-                    "opentm": 1.7e9,
-                    "fee": "0.04",
-                    "trades": ["TRADE-ID-1"],
-                    "descr": {"pair": "XBTUSD", "type": "buy", "ordertype": "market"},
-                }
-            }
+            return self._query_orders(params["txid"])
         if method == "OpenOrders":
-            open_orders: dict[str, Any] = {
-                FOREIGN: {
-                    "status": "open",
-                    "refid": None,
-                    "userref": 5,
-                    "descr": {"pair": "ETHUSD"},
-                }
-            }
-            if self.entry_done:
-                open_orders[CLOSE] = {
-                    "status": "open",
-                    "refid": ENTRY,
-                    "userref": -17,
-                    "cl_ord_id": "abc",
-                    "opentm": 1.7e9,
-                    "descr": {
-                        "pair": "XBTUSD",
-                        "type": "sell",
-                        "ordertype": "limit",
-                        "price": "150000.0",
-                    },
-                }
-            return {"open": open_orders}
+            return {"open": self._open_orders()}
         if method == "CancelOrder":
+            self.cancelled.add(params["txid"])
             return {"count": 1}
         raise AssertionError(method)
+
+    def _add_order(self, params: dict[str, str]) -> dict[str, Any]:
+        both = "userref" in params and "cl_ord_id" in params
+        validate = params.get("validate") == "true"
+        if both and not (validate and self.probe_ok):
+            raise rp.ApiError(f"AddOrder returned error ['{EXCLUSIVE_ERROR}']")
+        if validate:
+            return {"descr": {"order": "buy 0.00010000 XBTUSD @ market"}}
+        txid = self.live_txids.pop(0)
+        self.sent[txid] = dict(params)
+        return {"descr": {"order": f"order {txid}"}, "txid": [txid]}
+
+    def _identity(self, entry: str) -> dict[str, Any]:
+        sent = self.sent[entry]
+        out: dict[str, Any] = {}
+        if "userref" in sent:
+            out["userref"] = int(sent["userref"])
+        if "cl_ord_id" in sent:
+            out["cl_ord_id"] = sent["cl_ord_id"]
+        return out
+
+    def _query_orders(self, txid: str) -> dict[str, Any]:
+        self.queried.add(txid)
+        info: dict[str, Any] = {
+            "status": "closed",
+            "vol": "0.0001",
+            "vol_exec": self.flatten_vol_exec if txid in FLATTENS else "0.0001",
+            "opentm": 1.7e9,
+            "fee": "0.04",
+            "trades": ["TRADE-ID-1"],
+            "descr": {"pair": "XBTUSD", "type": "buy", "ordertype": "market"},
+        }
+        if txid in CLOSES:
+            info.update(self._identity(txid))
+        return {txid: info}
+
+    def _open_orders(self) -> dict[str, Any]:
+        open_orders: dict[str, Any] = {
+            FOREIGN: {
+                "status": "open",
+                "refid": None,
+                "userref": 5,
+                "descr": {"pair": "ETHUSD"},
+            }
+        }
+        for entry, close in CLOSES.items():
+            if entry not in self.queried or close in self.cancelled:
+                continue
+            identity = self._identity(entry)
+            if not self.close_inherits_cl_ord_id:
+                identity.pop("cl_ord_id", None)
+            open_orders[close] = {
+                "status": "open",
+                "refid": entry,
+                "opentm": 1.7e9,
+                **identity,
+                "descr": {
+                    "pair": "XBTUSD",
+                    "type": "sell",
+                    "ordertype": "limit",
+                    "price": "150000.0",
+                },
+            }
+        return open_orders
 
 
 def _no_sleep(_: float) -> None:
@@ -107,6 +161,23 @@ def _live(fake: FakeKraken) -> Any:  # noqa: ANN401
     red = rp.Redactor()
     plan = rp.build_plan(fake, "XBTUSD")
     return rp.run_live(fake, "XBTUSD", plan, red, sleep=_no_sleep), red
+
+
+def _fixture(fake: FakeKraken) -> Any:  # noqa: ANN401
+    run, _ = _live(fake)
+    return rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
+
+
+def _steps(fixture: Any, prefix: str, endpoint: str | None = None) -> list[Any]:  # noqa: ANN401
+    return [
+        s
+        for s in fixture["steps"]
+        if s["step"].startswith(prefix) and (endpoint is None or s["endpoint"] == endpoint)
+    ]
+
+
+def _adds(fake: FakeKraken) -> list[dict[str, str]]:
+    return [p for m, p in fake.private_calls if m == "AddOrder"]
 
 
 def test_plan_volume_is_max_of_ordermin_and_costmin_rounded_up() -> None:
@@ -124,19 +195,29 @@ def test_redaction_keeps_refid_to_entry_placeholder_and_strips_secrets() -> None
     run, red = _live(fake)
     fixture = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
     text = json.dumps(fixture)
-    open_step = next(s for s in fixture["steps"] if s["step"] == "poll_open_orders")
+    open_step = _steps(fixture, "a_", "OpenOrders")[0]
     orders = open_step["response"]["result"]["open"]
-    entry_ph = fixture["steps"][0]["response"]["result"]["txid"][0]
+    entry_ph = _steps(fixture, "a_", "AddOrder")[0]["response"]["result"]["txid"][0]
     assert entry_ph == "TXID-1"
     (close_ph,) = orders
     assert orders[close_ph]["refid"] == entry_ph
     assert orders[close_ph]["userref"] == -17
-    assert orders[close_ph]["cl_ord_id"] == "abc"
+    assert "cl_ord_id" not in orders[close_ph]
     assert "other_open_orders_dropped" not in open_step["response"]["result"]
+    b_open = _steps(fixture, "b_", "OpenOrders")[0]["response"]["result"]["open"]
+    b_entry_ph = _steps(fixture, "b_", "AddOrder")[0]["response"]["result"]["txid"][0]
+    (b_close_ph,) = b_open
+    assert b_entry_ph not in (entry_ph, close_ph)
+    assert b_open[b_close_ph]["refid"] == b_entry_ph
+    assert "userref" not in b_open[b_close_ph]
+    assert b_open[b_close_ph]["cl_ord_id"] == _adds(fake)[3]["cl_ord_id"]
     for leaked in (
         ENTRY,
         CLOSE,
         SELL,
+        ENTRY_B,
+        CLOSE_B,
+        SELL_B,
         FOREIGN,
         "TRADE-ID-1",
         KEY,
@@ -151,6 +232,7 @@ def test_redaction_keeps_refid_to_entry_placeholder_and_strips_secrets() -> None
     assert fixture["findings"]["C-001_released_close_inherits_userref"] is True
     assert fixture["findings"]["C-001_released_close_cl_ord_id_present"] is True
     assert fixture["findings"]["C-002_negative_userref_echoed_in_open_orders"] is True
+    assert fixture["findings"]["userref_and_cl_ord_id_mutually_exclusive"] is True
     assert fixture["provenance"]["recorded_by"] == "owner"
     assert fixture["provenance"]["complete"] is True
 
@@ -234,19 +316,174 @@ def test_finally_cancels_unseen_released_close_by_refid() -> None:
     assert FOREIGN not in cancels  # foreign orders are never touched
 
 
-def test_entry_add_order_sends_non_empty_cl_ord_id_and_fixture_keeps_it() -> None:
-    plan = rp.plan_order(PAIR_INFO, rp.Decimal("100000.0"))
-    method, params = rp.request_plan("XBTUSD", plan)[0]
-    assert method == "AddOrder"
-    assert params.get("cl_ord_id")
-
+def test_cycle_b_entry_sends_non_empty_cl_ord_id_and_fixture_keeps_it() -> None:
     fake = FakeKraken()
-    run, _ = _live(fake)
-    sent = next(p for m, p in fake.private_calls if m == "AddOrder")
+    fixture = _fixture(fake)
+    sent = _adds(fake)[3]  # probe, A entry, A flatten, B entry, B flatten
     assert sent.get("cl_ord_id")
-    fixture = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
-    entry_step = next(s for s in fixture["steps"] if s["step"] == "entry_add_order")
+    entry_step = _steps(fixture, "b_", "AddOrder")[0]
     assert entry_step["request"].get("cl_ord_id") == sent["cl_ord_id"]
+
+
+def test_request_plan_is_probe_then_two_cycles_in_order() -> None:
+    plan = rp.plan_order(PAIR_INFO, rp.Decimal("100000.0"))
+    reqs = rp.request_plan("XBTUSD", plan)
+    assert [m for m, _ in reqs] == ["AddOrder", *CYCLE_METHODS, *CYCLE_METHODS]
+    probe, a_entry, b_entry = reqs[0][1], reqs[1][1], reqs[7][1]
+    assert probe["validate"] == "true"
+    assert probe["userref"] == "-17"
+    assert probe["cl_ord_id"]
+    assert a_entry["userref"] == "-17"
+    assert "cl_ord_id" not in a_entry
+    assert "validate" not in a_entry
+    assert b_entry["cl_ord_id"]
+    assert "userref" not in b_entry
+    assert "validate" not in b_entry
+
+
+def test_dry_run_lists_all_requests_and_probe_shows_validate_true(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken()
+    assert rp.main(["--pair", "XBTUSD"], transport=fake, env={}) == 0
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if "POST /0/private/" in ln]
+    assert len(lines) == 13
+    assert "AddOrder" in lines[0]
+    assert '"validate": "true"' in lines[0]
+    assert "-17" in lines[0] and "cl_ord_id" in lines[0]
+    assert "-17" in lines[1] and "cl_ord_id" not in lines[1]
+    assert "cl_ord_id" in lines[7] and "userref" not in lines[7]
+    assert all("validate" not in ln for ln in lines[1:])
+    assert fake.private_calls == []
+
+
+def test_probe_is_first_private_call_and_is_validate_only() -> None:
+    fake = FakeKraken()
+    _fixture(fake)
+    method, params = fake.private_calls[0]
+    assert method == "AddOrder"
+    assert params["validate"] == "true"
+    assert params["userref"] == "-17"
+    assert params["cl_ord_id"]
+
+
+def test_no_non_probe_add_order_carries_both_userref_and_cl_ord_id() -> None:
+    fake = FakeKraken()
+    _fixture(fake)
+    adds = _adds(fake)
+    assert len(adds) == 5  # probe, A entry, A flatten, B entry, B flatten
+    for params in adds[1:]:
+        assert not ("userref" in params and "cl_ord_id" in params)
+        assert "validate" not in params
+    assert adds[1]["userref"] == "-17" and "cl_ord_id" not in adds[1]
+    assert adds[3]["cl_ord_id"] and "userref" not in adds[3]
+
+
+def test_rejected_probe_is_recorded_with_error_and_does_not_abort() -> None:
+    fake = FakeKraken()
+    fixture = _fixture(fake)
+    (probe,) = _steps(fixture, "probe_")
+    assert probe["endpoint"] == "AddOrder"
+    assert probe["request"]["validate"] == "true"
+    errors = probe["response"]["error"]
+    assert any("cannot contain both userref and cl_ord_id" in e for e in errors)
+    assert fixture["findings"]["userref_and_cl_ord_id_mutually_exclusive"] is True
+    assert fixture["provenance"]["complete"] is True
+    assert len(_steps(fixture, "a_")) == 6
+    assert len(_steps(fixture, "b_")) == 6
+
+
+def test_accepted_probe_makes_finding_false_without_aborting() -> None:
+    fixture = _fixture(FakeKraken(probe_ok=True))
+    (probe,) = _steps(fixture, "probe_")
+    assert probe["response"]["error"] == []
+    assert fixture["findings"]["userref_and_cl_ord_id_mutually_exclusive"] is False
+    assert fixture["provenance"]["complete"] is True
+
+
+def test_step_names_are_unique_and_prefixed_per_cycle() -> None:
+    fixture = _fixture(FakeKraken())
+    names = [s["step"] for s in fixture["steps"]]
+    assert len(names) == len(set(names)) == 13
+    assert names[0].startswith("probe_")
+    assert all(n.startswith("a_") for n in names[1:7])
+    assert all(n.startswith("b_") for n in names[7:])
+    assert [s["endpoint"] for s in fixture["steps"][1:7]] == CYCLE_METHODS
+    assert [s["endpoint"] for s in fixture["steps"][7:]] == CYCLE_METHODS
+
+
+def test_placeholders_are_consistent_across_both_cycles() -> None:
+    fixture = _fixture(FakeKraken())
+    a_add = _steps(fixture, "a_", "AddOrder")
+    b_add = _steps(fixture, "b_", "AddOrder")
+    a_entry, a_flat = (s["response"]["result"]["txid"][0] for s in a_add)
+    b_entry, b_flat = (s["response"]["result"]["txid"][0] for s in b_add)
+    assert a_entry == "TXID-1"
+    assert len({a_entry, a_flat, b_entry, b_flat}) == 4
+    assert _steps(fixture, "b_", "QueryOrders")[0]["request"]["txid"] == b_entry
+    assert _steps(fixture, "b_", "QueryOrders")[1]["request"]["txid"] == b_flat
+    assert list(_steps(fixture, "b_", "QueryOrders")[1]["response"]["result"]) == [b_flat]
+    assert _steps(fixture, "a_", "QueryOrders")[1]["request"]["txid"] == a_flat
+    a_close = _steps(fixture, "a_", "CancelOrder")[0]["request"]["txid"]
+    b_close = _steps(fixture, "b_", "CancelOrder")[0]["request"]["txid"]
+    assert a_close in _steps(fixture, "a_", "OpenOrders")[0]["response"]["result"]["open"]
+    assert b_close in _steps(fixture, "b_", "OpenOrders")[0]["response"]["result"]["open"]
+    assert a_close != b_close
+
+
+def test_cycle_a_findings_userref_cycle() -> None:
+    findings = _fixture(FakeKraken())["findings"]
+    assert findings["entry_userref_echoed_in_query_orders"] is True
+    assert findings["C-001_released_close_refid_equals_entry_txid"] is True
+    assert findings["C-001_released_close_inherits_userref"] is True
+    assert findings["C-002_negative_userref_echoed_in_open_orders"] is True
+    assert findings["a_flatten_confirmed"] is True
+
+
+def test_cycle_b_findings_cl_ord_id_cycle() -> None:
+    findings = _fixture(FakeKraken())["findings"]
+    assert findings["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] is True
+    assert findings["C-001_released_close_cl_ord_id_present"] is True
+    assert findings["C-001_released_close_cl_ord_id_equals_entry"] is True
+    assert findings["b_flatten_confirmed"] is True
+
+
+def test_cycle_b_close_without_cl_ord_id_is_not_present_and_not_equal() -> None:
+    findings = _fixture(FakeKraken(close_inherits_cl_ord_id=False))["findings"]
+    assert findings["C-001_released_close_cl_ord_id_present"] is False
+    assert findings["C-001_released_close_cl_ord_id_equals_entry"] is False
+    assert findings["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] is True
+
+
+def test_unconfirmed_flatten_is_reported_false() -> None:
+    findings = _fixture(FakeKraken(flatten_vol_exec="0.00005"))["findings"]
+    assert findings["a_flatten_confirmed"] is False
+    assert findings["b_flatten_confirmed"] is False
+
+
+def test_failure_in_cycle_b_cleans_up_only_unsettled_orders_and_names_both_cycles(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(fail_on="QueryOrders", fail_at=3)  # entry B query, after cycle A completed
+    plan = rp.build_plan(fake, "XBTUSD")
+    with pytest.raises(rp.ApiError):
+        rp.run_live(fake, "XBTUSD", plan, rp.Redactor(), sleep=_no_sleep)
+    cancels = [p["txid"] for m, p in fake.private_calls if m == "CancelOrder"]
+    assert cancels == [CLOSE, ENTRY_B]  # A's close once (normal flow), then B's open entry
+    assert FOREIGN not in cancels
+    err = capsys.readouterr().err
+    assert "flatten" in err
+    assert "-17" in err
+    assert "cl_ord_id" in err
+
+
+def test_failed_cancel_in_cycle_b_is_retried_by_cleanup_without_touching_cycle_a() -> None:
+    fake = FakeKraken(fail_on="CancelOrder", fail_at=2)
+    plan = rp.build_plan(fake, "XBTUSD")
+    with pytest.raises(rp.ApiError):
+        rp.run_live(fake, "XBTUSD", plan, rp.Redactor(), sleep=_no_sleep)
+    cancels = [p["txid"] for m, p in fake.private_calls if m == "CancelOrder"]
+    assert cancels == [CLOSE, CLOSE_B, CLOSE_B]
 
 
 def test_empty_fee_schedule_is_flagged_with_worst_case_fee() -> None:

@@ -35,6 +35,7 @@ import re
 import sys
 import time
 import urllib.request
+import uuid
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from pathlib import Path
@@ -56,6 +57,7 @@ ALLOWED_PRIVATE = frozenset({"AddOrder", "QueryOrders", "OpenOrders", "CancelOrd
 LIVE_PHRASE = "RECORD LIVE"
 TEST_USERREF = -17
 CLOSE_MARKUP = Decimal("1.5")
+WORST_CASE_TAKER_FEE_PCT = Decimal("0.40")
 ENTRY_TIMEOUT_S = 30.0
 CLOSE_TIMEOUT_S = 60.0
 POLL_INTERVAL_S = 2.0
@@ -227,10 +229,13 @@ def plan_order(pair_info: Json, last: Decimal) -> Json:
     volume = max(ordermin, costmin / last).quantize(quantum, rounding=ROUND_UP)
     tick = Decimal(1).scaleb(-pair_decimals)
     close_price = (last * CLOSE_MARKUP).quantize(tick, rounding=ROUND_DOWN)
-    fee_pct = decimals(pair_info["fees"][0][1]) if pair_info.get("fees") else Decimal(0)
+    fee_known = bool(pair_info.get("fees"))
+    fee_pct = decimals(pair_info["fees"][0][1]) if fee_known else WORST_CASE_TAKER_FEE_PCT
     cost = volume * last
     fee_each = cost * fee_pct / 100
     return {
+        "cl_ord_id": str(uuid.uuid4()),
+        "fee_known": fee_known,
         "volume": volume,
         "last": last,
         "close_price": close_price,
@@ -256,6 +261,7 @@ def request_plan(pair: str, plan: Json) -> list[tuple[str, Params]]:
                 "ordertype": "market",
                 "volume": volume,
                 "userref": str(TEST_USERREF),
+                "cl_ord_id": plan["cl_ord_id"],
                 "close[ordertype]": "limit",
                 "close[price]": fmt(plan["close_price"]),
             },
@@ -269,6 +275,11 @@ def request_plan(pair: str, plan: Json) -> list[tuple[str, Params]]:
 
 def print_plan(pair: str, plan: Json) -> None:
     print(f"pair={pair} last={fmt(plan['last'])} volume={fmt(plan['volume'])}")
+    if not plan["fee_known"]:
+        print(
+            "fee schedule unavailable (AssetPairs fees empty): using the worst-case taker fee "
+            f"{fmt(plan['fee_pct'])}%"
+        )
     print(
         f"estimated entry cost={fmt(plan['cost'])} fee each leg at {fmt(plan['fee_pct'])}% "
         f"={fmt(plan['fee_each'])}; round trip fees ~ {fmt(plan['fee_each'] * 2)} "
@@ -435,8 +446,8 @@ def build_fixture(run: Run, args_pair: str, today: str, tool_sha: str) -> Json:
         elif s["endpoint"] == "QueryOrders":
             body, _ = redact_orders_map(result, red, only_known=True)
         elif s["endpoint"] == "OpenOrders":
-            kept, dropped = redact_orders_map(result.get("open", {}), red, only_known=True)
-            body = {"open": kept, "other_open_orders_dropped": dropped}
+            kept, _dropped = redact_orders_map(result.get("open", {}), red, only_known=True)
+            body = {"open": kept}
         else:  # CancelOrder
             body = {"count": result.get("count")}
         steps.append(

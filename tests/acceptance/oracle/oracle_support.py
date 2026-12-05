@@ -65,6 +65,24 @@ def fixture(name: str, sha256: str) -> dict[str, Any]:
     return parsed
 
 
+def private_fixture(name: str, sha256: str) -> dict[str, Any]:
+    """Owner-recorded private fixture (fixtures/private/<name>.json) as parsed JSON.
+
+    Pinned by ``sha256`` (also covered by MANIFEST.sha256). Only a complete recording by
+    tools/record_private.py is accepted.
+    """
+    path = ORACLE_DIR / "fixtures" / "private" / f"{name}.json"
+    assert _sha256(path) == sha256, f"private fixture {name} hash mismatch"
+    parsed: dict[str, Any] = json.loads(path.read_bytes())
+    assert parsed["provenance"]["complete"] is True
+    return parsed
+
+
+def fixture_step(parsed: dict[str, Any], step: str) -> dict[str, Any]:
+    """The recorded step named ``step`` of a private fixture."""
+    return next(s for s in parsed["steps"] if s["step"] == step)  # type: ignore[no-any-return]
+
+
 def spec_block(start_regex: str, end_regex: str) -> str:
     """The stored OpenAPI text from ``start_regex`` to the next ``end_regex`` match."""
     text = source_text(SPEC_SOURCE_ID)

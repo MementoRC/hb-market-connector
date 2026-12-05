@@ -8,6 +8,7 @@ parsed output must equal the raw fixture values.
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib
 from decimal import Decimal
 from typing import Any
@@ -16,7 +17,14 @@ import pytest
 from data_type_primitives.common import PriceType
 
 from market_connector.hb_compat.event_bus import EventBus
-from tests.acceptance.oracle.oracle_support import fixture, make_gateway, quote, replay
+from tests.acceptance.oracle.oracle_support import (
+    fixture,
+    fixture_step,
+    make_gateway,
+    private_fixture,
+    quote,
+    replay,
+)
 
 pytestmark = pytest.mark.oracle
 
@@ -134,3 +142,145 @@ def test_d3_ticker_fixture_to_prices() -> None:
     assert core.get_price_by_type(hb_pair, PriceType.BestAsk) == ask
     assert core.get_price_by_type(hb_pair, PriceType.LastTrade) == last
     assert core.get_price_by_type(hb_pair, PriceType.MidPrice) == (bid + ask) / 2
+
+
+# Owner-recorded live private fixture (tools/record_private.py TOOL_VERSION 3, 2026-12-05).
+# txids are TXID-n placeholders (relations kept). The file is hashed in MANIFEST.sha256 too.
+C001_C002 = (
+    "kraken_c001_c002_2026-12-05",
+    "e5c5bd2037cc15d0e44de8666793f75d8a01f01443dfebbd074ddfe30b5843d6",
+)
+C001_C002_PATH = "fixtures/private/kraken_c001_c002_2026-12-05.json"
+
+
+def test_d4_released_close_refid_is_entry_txid() -> None:
+    """D4 | derived | fixture kraken_c001_c002_2026-12-05 sha256 e5c5bd20...5843d6 | OD-006.
+
+    Source paths in fixtures/private/kraken_c001_c002_2026-12-05.json:
+    ``steps[a_entry_add_order].response.result.txid[0]`` ("TXID-1", the entry),
+    ``steps[a_poll_open_orders].response.result.open["TXID-2"].refid`` (the released close,
+    "TXID-1") and ``findings.C-001_released_close_refid_equals_entry_txid``.
+    The released close is tracked by its ``refid`` = the entry txid (OD-006). Fixture level:
+    the close's refid equals the entry txid and the close has no ``descr.close``. Connector
+    level: the recorded open-orders reply (userref re-encoded to a link userref of group 5
+    leg 0) is listed as ONE leg 1 of that group whose venue order id is the close txid; the
+    same reply with ``refid`` removed (no entry listed, no other closer) stays leg 0.
+    """
+    from market_connector.exchanges.kraken.linked_order_codec import KrakenUserrefLinkCodec
+
+    raw = private_fixture(*C001_C002)
+    assert raw["findings"]["C-001_released_close_refid_equals_entry_txid"] is True
+    (entry_txid,) = fixture_step(raw, "a_entry_add_order")["response"]["result"]["txid"]
+    reply = fixture_step(raw, "a_poll_open_orders")["response"]
+    ((close_txid, close),) = reply["result"]["open"].items()
+    assert close["refid"] == entry_txid
+    assert close_txid != entry_txid
+    assert close["descr"]["close"] == ""
+
+    codec = KrakenUserrefLinkCodec()
+    group = 5
+
+    def _legs(refid: str | None) -> list[Any]:
+        data = copy.deepcopy(reply)
+        order = data["result"]["open"][close_txid]
+        order["userref"] = codec.encode(group, 0)
+        if refid is None:
+            del order["refid"]
+        gateway = make_gateway(replay({"open_orders": data}))
+        return list(asyncio.run(gateway.list_open_legs("XBTUSD")))
+
+    (leg,) = _legs(entry_txid)
+    assert leg.venue_order_id == close_txid
+    assert codec.decode(int(leg.link_tag)) == (group, 1)
+    (control,) = _legs(None)
+    assert codec.decode(int(control.link_tag)) == (group, 0)
+
+
+def test_d5_negative_userref_echoed_as_int_and_inherited() -> None:
+    """D5 | derived | fixture kraken_c001_c002_2026-12-05 sha256 e5c5bd20...5843d6 | OD-007.
+
+    Source paths: ``provenance.userref`` (-17), ``steps[a_entry_add_order].request.userref``
+    ("-17"), ``steps[a_entry_query_orders].response.result["TXID-1"].userref`` (-17, int),
+    ``steps[a_poll_open_orders].response.result.open["TXID-2"].userref`` (-17, int) and
+    ``findings.C-002_negative_userref_echoed_in_open_orders`` /
+    ``findings.C-001_released_close_inherits_userref``. A negative userref is accepted and
+    echoed as the int -17 on the entry and on the released close (it inherits the userref).
+    The connector's order parser keeps it as the int -17 (not abs, not str) for both orders.
+    Caveat (OD-007): negative userrefs are undocumented by Kraken, observed live 2026-12-05.
+    """
+    from market_connector.exchanges.kraken.schemas.rest import OrderInfo
+
+    raw = private_fixture(*C001_C002)
+    assert raw["findings"]["C-002_negative_userref_echoed_in_open_orders"] is True
+    assert raw["findings"]["C-001_released_close_inherits_userref"] is True
+    assert raw["findings"]["entry_userref_echoed_in_query_orders"] is True
+    assert raw["provenance"]["userref"] == -17
+    assert fixture_step(raw, "a_entry_add_order")["request"]["userref"] == "-17"
+    entry = fixture_step(raw, "a_entry_query_orders")["response"]["result"]["TXID-1"]
+    close = fixture_step(raw, "a_poll_open_orders")["response"]["result"]["open"]["TXID-2"]
+    for name, order in (("entry", entry), ("close", close)):
+        assert type(order["userref"]) is int, name
+        assert order["userref"] == -17, name
+        parsed = OrderInfo.model_validate(order)
+        assert type(parsed.userref) is int, name
+        assert parsed.userref == -17, name
+
+
+def test_d6_userref_and_cl_ord_id_mutually_exclusive_live() -> None:
+    """D6 | derived | fixture kraken_c001_c002_2026-12-05 sha256 e5c5bd20...5843d6 | OD-007.
+
+    Source paths: ``steps[probe_add_order].request`` (carries both ``userref`` and
+    ``cl_ord_id``, ``validate`` true), ``steps[probe_add_order].response.error[0]``
+    ("EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"),
+    ``findings.userref_and_cl_ord_id_mutually_exclusive``. Kraken rejects an AddOrder with
+    both; the connector rejects the same combination locally with ValueError and sends nothing.
+    """
+    raw = private_fixture(*C001_C002)
+    probe = fixture_step(raw, "probe_add_order")
+    assert raw["findings"]["userref_and_cl_ord_id_mutually_exclusive"] is True
+    assert {"userref", "cl_ord_id"} <= set(probe["request"])
+    assert probe["response"]["error"] == [
+        "EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"
+    ]
+    assert probe["response"]["result"]["txid"] == []
+
+    rest = replay({"add_order": {"error": [], "result": {"descr": {"order": "x"}, "txid": ["T"]}}})
+    gateway = make_gateway(rest)
+    with pytest.raises(ValueError):
+        asyncio.run(
+            gateway.place_order(
+                "XBTUSD", "limit", "buy", Decimal("1"), Decimal("1"), userref=-17, cl_ord_id="abc"
+            )
+        )
+    assert rest.bodies("add_order") == []
+
+
+def test_d7_cl_ord_id_rejected_with_conditional_close() -> None:
+    """D7 | derived | fixture kraken_c001_c002_2026-12-05 sha256 e5c5bd20...5843d6 | OD-006.
+
+    Source paths: ``steps[b_entry_add_order].request`` (``cl_ord_id`` plus
+    ``close[ordertype]`` / ``close[price]``), ``steps[b_entry_add_order].response.error[0]``
+    ("EOrder:cl_ord_id is not supported on conditional close"),
+    ``findings.cl_ord_id_rejected_on_conditional_close``; cycle B findings are null (no
+    released close was recorded under cl_ord_id). So a conditional close can be identified
+    only by ``refid`` / ``userref`` (D4, D5), never by ``cl_ord_id``. The connector's AddOrder
+    body for a ``cl_ord_id`` order carries no ``close[...]`` field, so it cannot produce the
+    rejected combination.
+    """
+    raw = private_fixture(*C001_C002)
+    step = fixture_step(raw, "b_entry_add_order")
+    assert raw["findings"]["cl_ord_id_rejected_on_conditional_close"] is True
+    assert "cl_ord_id" in step["request"]
+    assert any(key.startswith("close[") for key in step["request"])
+    assert step["response"]["error"] == ["EOrder:cl_ord_id is not supported on conditional close"]
+    assert step["response"]["result"]["txid"] == []
+    assert raw["findings"]["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] is None
+
+    rest = replay({"add_order": {"error": [], "result": {"descr": {"order": "x"}, "txid": ["T"]}}})
+    gateway = make_gateway(rest)
+    asyncio.run(
+        gateway.place_order("XBTUSD", "limit", "buy", Decimal("1"), Decimal("1"), cl_ord_id="abc-1")
+    )
+    (body,) = rest.bodies("add_order")
+    assert body["cl_ord_id"] == "abc-1"
+    assert not any(str(key).startswith("close") for key in body)

@@ -169,14 +169,15 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     the close's refid equals the entry txid and the close has no ``descr.close``. Connector
     level: the recorded open-orders reply (userref replaced by a valid link userref) is
     listed as ONE leg of group "5" (the group of the input, as is the control's) whose venue
-    order id is the close txid and whose link tag is exactly the leg-1 tag of that group
-    (the entry is leg 0, its released close the next leg, OD-006); the same reply with
-    ``refid`` removed (no entry listed, no other closer) keeps the order's own userref as
-    its tag. No codec decode is used; the codec only builds the input and the leg-1 tag.
+    order id is the close txid and whose link tag is "-82". The relation is decided by
+    OD-006 (owner, 2026-12-06): a refid-linked released close is leg 1 of its entry's group,
+    the entry being leg 0. The numeric tags use the codec's DOCUMENTED layout (class
+    docstring, linked_order_codec.py:107: userref = -(1 + ((group << 4) | leg))) computed
+    with plain arithmetic in the test: entry (5, 0) = -81, close (5, 1) = -82. The codec is
+    not called (neither encode nor decode). The same reply with ``refid`` removed (no entry
+    listed, no other closer) keeps the order's own userref (-81) as its tag.
     The poll evidence is searched over all ``a_poll_open_orders`` steps (``_2``, ``_3``...).
     """
-    from market_connector.exchanges.kraken.linked_order_codec import KrakenUserrefLinkCodec
-
     raw = private_fixture(*C001_C002)
     assert raw["findings"]["C-001_released_close_refid_equals_entry_txid"] is True
     (entry_txid,) = fixture_step(raw, "a_entry_add_order")["response"]["result"]["txid"]
@@ -195,9 +196,14 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     assert close_txid != entry_txid
     assert close["descr"]["close"] == ""
 
-    # The codec is used ONLY to build a valid input userref (entry slot of group 5); no
-    # expected value is read from it. The expectations below are plain comparisons.
-    entry_userref = KrakenUserrefLinkCodec().encode(5, 0)
+    # Plain arithmetic, no codec call. Documented userref layout (class docstring of
+    # KrakenUserrefLinkCodec, linked_order_codec.py:107): userref = -(1 + ((group << 4) | leg)).
+    # Decided relation (OD-006, owner 2026-12-06): a refid-linked released close is leg 1 of
+    # its entry's group; the entry is leg 0. Group 5: entry (leg 0) = -(1 + 80) = -81,
+    # released close (leg 1) = -(1 + 81) = -82.
+    entry_userref = -(1 + ((5 << 4) | 0))
+    close_userref = -(1 + ((5 << 4) | 1))
+    assert (entry_userref, close_userref) == (-81, -82)
 
     def _legs(refid: str | None) -> list[Any]:
         data = copy.deepcopy(reply)
@@ -212,13 +218,12 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     assert control.link_tag == str(entry_userref)
     (leg,) = _legs(entry_txid)  # OD-006: refid = the entry txid marks it a released close
     assert leg.venue_order_id == close_txid
-    # Concrete expectations. The entry userref was built as encode(5, 0): group 5, leg 0
-    # (the entry). OD-006 tracks a released close by refid as the entry's close, i.e. the
-    # next leg (leg 1) of the SAME group, so its tag is exactly encode(5, 1). Both group ids
-    # must be present (not None) and be group 5, the group of the input.
+    # Concrete expectations from the decided relation and the documented layout: the input
+    # is group 5 leg 0 (-81); the refid-linked close is leg 1 of group 5, tag "-82". Both
+    # group ids must be present (not None) and be group 5.
     assert control.group_id == "5"
     assert leg.group_id == "5"
-    assert leg.link_tag == str(KrakenUserrefLinkCodec().encode(5, 1))
+    assert leg.link_tag == str(close_userref) == "-82"
     assert leg.link_tag != control.link_tag
 
 
@@ -246,14 +251,24 @@ def test_d5_negative_userref_echoed_as_int_and_inherited() -> None:
     assert raw["findings"]["entry_userref_echoed_in_query_orders"] is True
     assert raw["provenance"]["userref"] == -17
     assert fixture_step(raw, "a_entry_add_order")["request"]["userref"] == "-17"
-    entry = fixture_step(raw, "a_entry_query_orders")["response"]["result"]["TXID-1"]
-    closes = [
-        step["response"]["result"]["open"]["TXID-2"]
-        for step in fixture_steps(raw, "a_poll_open_orders")
-        if "TXID-2" in step["response"]["result"]["open"]
+    # Txids come from the fixture itself: the entry from AddOrder, the released close as the
+    # polled order whose refid is the entry txid. ALL query and poll steps are searched.
+    (entry_txid,) = fixture_step(raw, "a_entry_add_order")["response"]["result"]["txid"]
+    entries = [
+        step["response"]["result"][entry_txid]
+        for step in fixture_steps(raw, "a_entry_query_orders")
+        if entry_txid in step["response"]["result"]
     ]
-    assert closes, "released close TXID-2 not found in any poll step"
-    close = closes[0]
+    assert entries, "entry not found in any QueryOrders step"
+    closes = [
+        order
+        for step in fixture_steps(raw, "a_poll_open_orders")
+        for order in step["response"]["result"]["open"].values()
+        if order.get("refid") == entry_txid
+    ]
+    assert closes, "released close not found in any poll step"
+    entry, close = entries[0], closes[0]
+    assert all(o["userref"] == -17 for o in (*entries, *closes)), "userref differs between steps"
     for name, order in (("entry", entry), ("close", close)):
         assert type(order["userref"]) is int, name
         assert order["userref"] == -17, name

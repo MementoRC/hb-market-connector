@@ -891,6 +891,34 @@ def test_public_recorder_still_rewrites_the_index_with_a_private_entry_present(
     assert after[before["name"]]["sha256"] == before["sha256"]
 
 
+def test_public_index_rewrite_preserves_every_private_entry_field_and_public_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env={}) == 0
+    (before,) = _private_entries(index)
+    for extra in ("source", "tool", "tool_version", "tool_sha256"):
+        assert extra in before  # precondition: the recorder wrote them
+    public_before = [e for e in _entries(index) if e["name"] in PUBLIC_NAMES]
+    pub_spec = importlib.util.spec_from_file_location("record_public_under_test", RECORD_PUBLIC)
+    assert pub_spec is not None and pub_spec.loader is not None
+    pub = importlib.util.module_from_spec(pub_spec)
+    pub_spec.loader.exec_module(pub)
+    new_public = {
+        "name": "kraken-ticker-ETHUSD",
+        "url": "https://api.kraken.com/0/public/Ticker?pair=ETHUSD",
+        "recorded_utc": "2026-12-06T00:00:00Z",
+        "sha256": "0" * 64,
+        "file": "fixtures/kraken-ticker-ETHUSD.json",
+    }
+    pub.update_index(new_public, index)
+    after = {e["name"]: e for e in _entries(index)}
+    assert after[before["name"]] == before  # every field, including the extras, unchanged
+    assert [after[e["name"]] for e in public_before] == public_before
+    assert after["kraken-ticker-ETHUSD"] == new_public
+
+
 def test_private_methods_are_allowlisted() -> None:
     transport = rp.Transport(KEY, SECRET)
     for method in ("CancelAll", "Balance", "AddOrderBatch"):

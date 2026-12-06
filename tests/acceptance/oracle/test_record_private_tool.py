@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
+import re
+import sys
 import tomllib
+import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -27,6 +31,8 @@ SELL = "OCCCCC-33333-CCCCCC"
 FOREIGN = "OZZZZZ-99999-ZZZZZZ"
 
 PAIR_INFO = {
+    "base": "XXBT",
+    "quote": "ZUSD",
     "lot_decimals": 8,
     "pair_decimals": 1,
     "ordermin": "0.0001",
@@ -40,7 +46,13 @@ CLOSE_B = "OEEEEE-55555-EEEEEE"
 SELL_B = "OFFFFF-66666-FFFFFF"
 EXCLUSIVE_ERROR = "EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"
 CL_ORD_ID_CLOSE_ERROR = "EOrder:cl_ord_id is not supported on conditional close"
+CLOSE_X = "OHHHHH-88888-HHHHHH"  # a second released close of cycle A's entry (N2)
+PROBE_TXID = "OPPPPP-00000-PPPPPP"
+# The planned (dry-run) request list: unchanged by round 2.
 CYCLE_METHODS = ["AddOrder", "QueryOrders", "OpenOrders", "CancelOrder", "AddOrder", "QueryOrders"]
+# What a recorded cycle must contain, in this order, as a SUBSEQUENCE of its steps: round 2 reads
+# the close back (a_close_query_orders) after EVERY cancel, so extra recorded steps are allowed.
+RECORDED_CYCLE = [*CYCLE_METHODS[:4], "QueryOrders", "AddOrder", "QueryOrders"]
 CLOSES = {ENTRY: CLOSE, ENTRY_B: CLOSE_B}
 FLATTENS = (SELL, SELL_B)
 
@@ -67,6 +79,19 @@ FAKE_DEFAULTS: dict[str, Any] = {
     "entry_open_polls": 0,  # QueryOrders answers "open" this many times per entry
     "close_visible_after": 0,  # OpenOrders calls that do not yet show the released close
     "close_refid": None,  # refid the released close carries (None: its entry txid)
+    "quote": "ZUSD",  # quote currency AssetPairs reports (None: the key is omitted)
+    "on_private": None,  # callable(method) run at the start of every private call
+    "extra_entry_vol_exec": "0",  # vol_exec of the second entry txid (extra_entry_txid)
+    "extra_close_fill": None,  # a SECOND released close (CLOSE_X) of entry A that filled this much
+    "extra_close_delay": 0,  # OpenOrders calls CLOSE_X stays hidden beyond close_visible_after
+    "entry_omit_vol_exec": False,  # QueryOrders of an entry has no vol_exec key
+    "close_omit_vol_exec": False,  # QueryOrders of a released close has no vol_exec key
+    "entry_fee": None,  # fee string on the entry QueryOrders (None: the default quote fee)
+    "entry_oflags": None,  # oflags string on the entry QueryOrders ("fcib": fee in base)
+    "cancel_pending_polls": 0,  # with cancel_pending: reads that still show a cancelled order open
+    "cancel_exc": None,  # {txid: exception} raised ONCE by the first CancelOrder of that txid
+    "close_error_txids": None,  # txids the tolerated cl_ord_id rejection ALSO carries
+    "probe_txids": None,  # txids a validate=true success reply carries
 }
 
 
@@ -79,7 +104,10 @@ class FakeKraken:
 
     `fail_on` makes the `fail_at`-th call to that private method raise. Live AddOrders get the
     txids ENTRY, SELL (cycle A) then ENTRY_B, SELL_B (cycle B); `validate=true` places nothing.
-    Further knobs are listed in FAKE_DEFAULTS.
+    Further knobs are listed in FAKE_DEFAULTS. Round 2 (N14): a cancelled order stays queryable
+    (status "canceled" and its vol_exec, after `cancel_pending_polls` reads when the cancel is
+    pending), open flatten orders are listed in OpenOrders, and ClosedOrders / QueryOrders answer
+    for a flatten by its cl_ord_id.
     """
 
     def __init__(
@@ -111,11 +139,17 @@ class FakeKraken:
         self.queried: set[str] = set()
         self.cancelled: set[str] = set()
         self.entry_polls: dict[str, int] = {}
+        self.pending_reads: dict[str, int] = {}
+        self.open_log: list[set[str]] = []  # the txids every OpenOrders reply listed
+        self.cancel_exc_used: set[str] = set()
 
     def public(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         self.public_calls.append(method)
         if method == "AssetPairs":
-            return {"XXBTZUSD": PAIR_INFO}
+            info = {**PAIR_INFO, "quote": self.o["quote"]}
+            if self.o["quote"] is None:
+                info.pop("quote")
+            return {"XXBTZUSD": info}
         prices = self.o["last_prices"]
         price = prices[min(self.public_calls.count("Ticker") - 1, len(prices) - 1)]
         return {"XXBTZUSD": {"c": [price, "0.1"]}}
@@ -140,14 +174,25 @@ class FakeKraken:
     def private(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         self.private_calls.append((method, dict(params)))
         self.counts[method] = self.counts.get(method, 0) + 1
+        if self.o["on_private"] is not None:
+            self.o["on_private"](method)
         self._maybe_fail(method, params)
         if method == "AddOrder":
             return self._add_order(params)
         if method == "QueryOrders":
             return self._query_orders(params["txid"])
         if method == "OpenOrders":
-            return {"open": self._open_orders()}
+            listing = self._open_orders()
+            self.open_log.append(set(listing))
+            return {"open": listing}
+        if method == "ClosedOrders":
+            closed = self._closed_orders()
+            return {"closed": closed, "count": len(closed)}
         if method == "CancelOrder":
+            exc = (self.o["cancel_exc"] or {}).get(params["txid"])
+            if exc is not None and params["txid"] not in self.cancel_exc_used:
+                self.cancel_exc_used.add(params["txid"])
+                raise exc
             self.cancelled.add(params["txid"])
             out: dict[str, Any] = {"count": self.o["cancel_count"]}
             if self.o["cancel_pending"]:
@@ -164,9 +209,17 @@ class FakeKraken:
             raise _api("AddOrder", [EXCLUSIVE_ERROR])
         has_close = any(k.startswith("close[") for k in params)
         if "cl_ord_id" in params and has_close and self.reject_cl_ord_id_close:
-            raise _api("AddOrder", self.o["close_errors"] or [self.cl_ord_id_close_error])
+            err = _api("AddOrder", self.o["close_errors"] or [self.cl_ord_id_close_error])
+            if self.o["close_error_txids"]:
+                err.txids = list(self.o["close_error_txids"])
+            raise err
         if validate:
-            return {"descr": self._descr({"order": "buy 0.00010000 XBTUSD @ market"})}
+            probe_reply: dict[str, Any] = {
+                "descr": self._descr({"order": "buy 0.00010000 XBTUSD @ market"})
+            }
+            if self.o["probe_txids"]:
+                probe_reply["txid"] = list(self.o["probe_txids"])
+            return probe_reply
         txid = self.live_txids.pop(0)
         self.sent[txid] = dict(params)
         reply: dict[str, Any] = {"descr": self._descr({"order": f"order {txid}"}), "txid": [txid]}
@@ -186,33 +239,82 @@ class FakeKraken:
             out["cl_ord_id"] = sent["cl_ord_id"]
         return out
 
+    def _final(self, txid: str) -> bool:
+        """True once a cancelled order is terminal; each earlier read still shows it open."""
+        if txid not in self.cancelled:
+            return False
+        polls = self.o["cancel_pending_polls"] if self.o["cancel_pending"] else 0
+        seen = self.pending_reads.get(txid, 0)
+        if seen >= polls:
+            return True
+        self.pending_reads[txid] = seen + 1
+        return False
+
+    def _flatten_info(self, txid: str) -> dict[str, Any]:
+        sent = self.sent[txid]
+        status = self.o["flatten_status"]
+        if status == "open" and self._final(txid):
+            status = "canceled"
+        info: dict[str, Any] = {
+            "status": status,
+            "vol": sent["volume"],
+            "vol_exec": self.flatten_vol_exec or sent["volume"],
+            "descr": self._descr({"pair": "XBTUSD", "type": "sell", "ordertype": "market"}),
+        }
+        if "cl_ord_id" in sent:
+            info["cl_ord_id"] = sent["cl_ord_id"]
+        return info
+
+    def _close_info(self, txid: str) -> dict[str, Any]:
+        fill = self.o["extra_close_fill"] if txid == CLOSE_X else self.o["close_fill"]
+        filled = Decimal(fill) >= Decimal("0.0001")
+        status = "closed" if filled else ("canceled" if self._final(txid) else "open")
+        info: dict[str, Any] = {
+            "status": status,
+            "vol": "0.0001",
+            "vol_exec": fill,
+            "descr": self._descr({"pair": "XBTUSD", "type": "sell", "ordertype": "limit"}),
+        }
+        if self.o["close_omit_vol_exec"]:
+            info.pop("vol_exec")
+        return info
+
+    def _closed_orders(self) -> dict[str, Any]:
+        """Terminal flatten orders of this run (with their cl_ord_id), as ClosedOrders lists."""
+        out: dict[str, Any] = {}
+        for txid in FLATTENS:
+            if txid in self.sent:
+                info = self._flatten_info(txid)
+                if info["status"] in ("closed", "canceled"):
+                    out[txid] = info
+        return out
+
     def _query_orders(self, txid: str) -> dict[str, Any]:
+        txid = next((t for t, s in self.sent.items() if s.get("cl_ord_id") == txid), txid)
         descr = self._descr({"pair": "XBTUSD", "type": "buy", "ordertype": "market"})
+        extra = self.o["extra_entry_txid"]
+        known = {ENTRY, ENTRY_B, *FLATTENS, *CLOSE_OF, CLOSE_X, extra}
+        if txid not in known or (txid in FLATTENS and txid not in self.sent):
+            raise _api("QueryOrders", ["EOrder:Unknown order"])
         if txid in FLATTENS:
-            volume = self.sent[txid]["volume"]
-            return {
-                txid: {
-                    "status": self.o["flatten_status"],
-                    "vol": volume,
-                    "vol_exec": self.flatten_vol_exec or volume,
-                    "descr": descr,
-                }
-            }
-        if txid in CLOSE_OF:
-            fill = self.o["close_fill"]
-            filled = Decimal(fill) >= Decimal("0.0001")
-            status = "closed" if filled else ("canceled" if txid in self.cancelled else "open")
-            return {txid: {"status": status, "vol": "0.0001", "vol_exec": fill, "descr": descr}}
+            return {txid: self._flatten_info(txid)}
+        if txid in CLOSE_OF or txid == CLOSE_X:
+            return {txid: self._close_info(txid)}
         self.entry_polls[txid] = self.entry_polls.get(txid, 0) + 1
+        vol_exec = self.o["extra_entry_vol_exec"] if txid == extra else self.o["entry_vol_exec"]
         info: dict[str, Any] = {
             "status": "open" if self.entry_polls[txid] <= self.o["entry_open_polls"] else "closed",
             "vol": "0.0001",
-            "vol_exec": self.o["entry_vol_exec"],
+            "vol_exec": vol_exec,
             "opentm": 1.7e9,
-            "fee": "0.04",
+            "fee": self.o["entry_fee"] or "0.04",
             "trades": ["TRADE-ID-1"],
             "descr": descr,
         }
+        if self.o["entry_oflags"]:
+            info["oflags"] = self.o["entry_oflags"]
+        if self.o["entry_omit_vol_exec"]:
+            info.pop("vol_exec")
         if info["status"] == "closed":
             self.queried.add(txid)
         if txid in CLOSES:
@@ -231,9 +333,15 @@ class FakeKraken:
             }
         }
         polls = self.counts.get("OpenOrders", 0)
-        for entry, close in CLOSES.items():
+        pairs = list(CLOSES.items())
+        if self.o["extra_close_fill"] is not None:
+            pairs.append((ENTRY, CLOSE_X))
+        for entry, close in pairs:
             placed = entry in (self.sent if self.o["closes_visible"] else self.queried)
-            if not placed or close in self.cancelled or polls <= self.o["close_visible_after"]:
+            delay = self.o["close_visible_after"] + (
+                self.o["extra_close_delay"] if close == CLOSE_X else 0
+            )
+            if not placed or polls <= delay or self._final(close):
                 continue
             identity = self._identity(entry)
             if not self.close_inherits_cl_ord_id:
@@ -249,6 +357,11 @@ class FakeKraken:
                     {"pair": "XBTUSD", "type": "sell", "ordertype": "limit", "price": "150000.0"}
                 ),
             }
+        for txid in FLATTENS:
+            if txid in self.sent and self.o["flatten_status"] == "open":
+                info = self._flatten_info(txid)
+                if info["status"] == "open":
+                    open_orders[txid] = {**info, "refid": None, "opentm": 1.7e9}
         return open_orders
 
 
@@ -293,6 +406,20 @@ def _steps(fixture: Any, prefix: str, endpoint: str | None = None) -> list[Any]:
 
 def _adds(fake: FakeKraken) -> list[dict[str, str]]:
     return [p for m, p in fake.private_calls if m == "AddOrder"]
+
+
+def _endpoints(fixture: Any, prefix: str) -> list[str]:  # noqa: ANN401
+    return [s["endpoint"] for s in _steps(fixture, prefix)]
+
+
+def _contains_in_order(have: list[str], want: list[str]) -> bool:
+    it = iter(have)
+    return all(item in it for item in want)
+
+
+def _step(fixture: Any, name: str) -> Any:  # noqa: ANN401
+    (found,) = [s for s in fixture["steps"] if s["step"] == name]
+    return found
 
 
 def test_plan_volume_is_max_of_ordermin_and_costmin_rounded_up() -> None:
@@ -504,8 +631,8 @@ def test_rejected_probe_is_recorded_with_error_and_does_not_abort() -> None:
     assert any("cannot contain both userref and cl_ord_id" in e for e in errors)
     assert fixture["findings"]["userref_and_cl_ord_id_mutually_exclusive"] is True
     assert fixture["provenance"]["complete"] is True
-    assert len(_steps(fixture, "a_")) == 6
-    assert len(_steps(fixture, "b_")) == 6
+    assert _contains_in_order(_endpoints(fixture, "a_"), RECORDED_CYCLE)
+    assert _contains_in_order(_endpoints(fixture, "b_"), RECORDED_CYCLE)
 
 
 def test_accepted_probe_makes_finding_false_without_aborting() -> None:
@@ -519,12 +646,14 @@ def test_accepted_probe_makes_finding_false_without_aborting() -> None:
 def test_step_names_are_unique_and_prefixed_per_cycle() -> None:
     fixture = _fixture(_accepting())
     names = [s["step"] for s in fixture["steps"]]
-    assert len(names) == len(set(names)) == 13
+    assert len(names) == len(set(names))
     assert names[0].startswith("probe_")
-    assert all(n.startswith("a_") for n in names[1:7])
-    assert all(n.startswith("b_") for n in names[7:])
-    assert [s["endpoint"] for s in fixture["steps"][1:7]] == CYCLE_METHODS
-    assert [s["endpoint"] for s in fixture["steps"][7:]] == CYCLE_METHODS
+    prefixes = [n[:2] for n in names[1:]]
+    assert prefixes == sorted(prefixes)  # all a_ steps, then all b_ steps
+    assert {"a_", "b_"} == set(prefixes)
+    assert _contains_in_order(_endpoints(fixture, "a_"), RECORDED_CYCLE)
+    assert _contains_in_order(_endpoints(fixture, "b_"), RECORDED_CYCLE)
+    assert "a_close_query_orders" in names and "b_close_query_orders" in names
 
 
 def test_placeholders_are_consistent_across_both_cycles() -> None:
@@ -535,10 +664,11 @@ def test_placeholders_are_consistent_across_both_cycles() -> None:
     b_entry, b_flat = (s["response"]["result"]["txid"][0] for s in b_add)
     assert a_entry == "TXID-1"
     assert len({a_entry, a_flat, b_entry, b_flat}) == 4
-    assert _steps(fixture, "b_", "QueryOrders")[0]["request"]["txid"] == b_entry
-    assert _steps(fixture, "b_", "QueryOrders")[1]["request"]["txid"] == b_flat
-    assert list(_steps(fixture, "b_", "QueryOrders")[1]["response"]["result"]) == [b_flat]
-    assert _steps(fixture, "a_", "QueryOrders")[1]["request"]["txid"] == a_flat
+    assert _step(fixture, "b_entry_query_orders")["request"]["txid"] == b_entry
+    b_flat_query = _step(fixture, "b_flatten_query_orders")
+    assert b_flat_query["request"]["txid"] == b_flat
+    assert list(b_flat_query["response"]["result"]) == [b_flat]
+    assert _step(fixture, "a_flatten_query_orders")["request"]["txid"] == a_flat
     a_close = _steps(fixture, "a_", "CancelOrder")[0]["request"]["txid"]
     b_close = _steps(fixture, "b_", "CancelOrder")[0]["request"]["txid"]
     assert a_close in _steps(fixture, "a_", "OpenOrders")[0]["response"]["result"]["open"]
@@ -574,7 +704,7 @@ def test_cycle_b_close_without_cl_ord_id_is_not_present_and_not_equal() -> None:
 def test_failure_in_cycle_b_cleans_up_only_unsettled_orders_and_names_both_cycles(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fake = _accepting(fail_on="QueryOrders", fail_at=3)  # entry B query, after cycle A completed
+    fake = _accepting(fail_query_txid=ENTRY_B)  # entry B query, after cycle A completed
     plan = rp.build_plan(fake, "XBTUSD")
     with pytest.raises(rp.ApiError):
         rp.run_live(fake, "XBTUSD", plan, rp.Redactor(), sleep=_no_sleep)
@@ -621,11 +751,11 @@ def test_rejected_cycle_b_entry_stops_b_steps_and_places_nothing_more() -> None:
     fake = FakeKraken()
     fixture = _fixture(fake)
     assert [s["step"] for s in fixture["steps"]][-1] == "b_entry_add_order"
-    assert len(fixture["steps"]) == 8  # probe + 6 cycle A steps + the rejected B entry
-    methods = [m for m, _ in fake.private_calls]
-    assert methods.count("QueryOrders") == 2  # cycle A only
-    assert methods.count("OpenOrders") == 1  # cycle A only
+    assert [s["step"] for s in fixture["steps"]].count("b_entry_add_order") == 1
+    assert len(_steps(fixture, "b_")) == 1  # the rejected entry is the only B step
+    assert _contains_in_order(_endpoints(fixture, "a_"), RECORDED_CYCLE)  # cycle A in full
     assert len(_adds(fake)) == 4  # probe, A entry, A flatten, rejected B entry (no B flatten)
+    assert ENTRY_B not in {p.get("txid") for m, p in fake.private_calls if m == "QueryOrders"}
 
 
 def test_rejected_cycle_b_entry_attempts_no_cancel_and_prints_no_manual_instructions(
@@ -690,7 +820,7 @@ def test_ambiguous_cycle_b_entry_error_is_fatal_runs_cleanup_and_is_partial(
 
 def test_accepted_cycle_b_entry_runs_full_cycle_and_flag_is_false() -> None:
     fixture = _fixture(_accepting())
-    assert len(_steps(fixture, "b_")) == 6
+    assert _contains_in_order(_endpoints(fixture, "b_"), RECORDED_CYCLE)
     assert fixture["findings"]["cl_ord_id_rejected_on_conditional_close"] is False
     assert fixture["findings"]["b_flatten_confirmed"] is True
 
@@ -823,7 +953,7 @@ def _recorded_complete_fixture() -> Path:
 
 
 def _recorded_partial_fixture() -> Path:
-    fake = _accepting(fail_on="QueryOrders", fail_at=3)
+    fake = _accepting(fail_query_txid=ENTRY_B)
     red = rp.Redactor()
     plan = rp.build_plan(fake, "XBTUSD")
     with pytest.raises(rp.ApiError) as excinfo:
@@ -869,7 +999,7 @@ def test_live_run_keeps_public_entries_byte_for_byte_and_in_order(
 
 def test_partial_run_is_never_indexed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     index = _sandbox(tmp_path, monkeypatch)
-    assert _live_main(_accepting(fail_on="QueryOrders", fail_at=3)) == 1
+    assert _live_main(_accepting(fail_query_txid=ENTRY_B)) == 1
     assert _written(rp.PRIVATE_DIR, partial=True).name.endswith("_partial.json")
     assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
 
@@ -1046,6 +1176,17 @@ def _live_main_args() -> list[str]:
     return ["--pair", "XBTUSD", "--live"]
 
 
+def _sell_advice(err: str) -> list[Decimal]:
+    """Amounts the abort instructions tell the operator to sell, as `sell <amount> XBTUSD`."""
+    return [Decimal(m) for m in re.findall(r"sell ([0-9]+\.[0-9]+) XBTUSD", err, re.IGNORECASE)]
+
+
+def _run(fake: FakeKraken, **kwargs: Any) -> tuple[Any, Any]:  # noqa: ANN401
+    plan = rp.build_plan(fake, "XBTUSD")
+    run = rp.run_live(fake, "XBTUSD", plan, rp.Redactor(), sleep=_no_sleep, **kwargs)
+    return run, plan
+
+
 # H1: every order is tracked BEFORE it is sent; a lost reply is found again by userref/cl_ord_id
 
 
@@ -1083,12 +1224,12 @@ def test_h2_cleanup_cancels_known_then_rescans_then_cancels_released_then_rescan
     _abort(fake, rp.ApiError)
     first_query = next(i for i, (m, _) in enumerate(fake.private_calls) if m == "QueryOrders")
     tail = [(m, p.get("txid")) for m, p in fake.private_calls[first_query + 1 :]]
-    assert tail == [
-        ("CancelOrder", ENTRY),
-        ("OpenOrders", None),
-        ("CancelOrder", CLOSE),
-        ("OpenOrders", None),
-    ]
+    # Round 2 (R2): the scan loop no longer stops after one rescan; it ends only after two
+    # consecutive clean scans, so the exact tail is replaced by its ordering invariants.
+    assert tail[0] == ("CancelOrder", ENTRY)  # known orders first
+    close_cancel = tail.index(("CancelOrder", CLOSE))
+    assert ("OpenOrders", None) in tail[1:close_cancel]  # found by a scan, not by name
+    assert [m for m, _ in tail[close_cancel + 1 :]].count("OpenOrders") >= 2  # confirm: 2 clean
 
 
 # H3 + H4: honour CancelOrder count/pending; flatten only the residual from QueryOrders vol_exec
@@ -1186,8 +1327,10 @@ def test_h6_price_drift_after_the_confirmation_aborts_before_any_private_call(
 def test_h6_drift_within_the_limit_proceeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Round 2 (R6/N7): was +1% (101000.0), which makes the refreshed notional 10.1 > 10; a
+    # drop of 1% keeps the refreshed notional under the cap and still proceeds.
     _sandbox(tmp_path, monkeypatch)
-    fake = FakeKraken(last_prices=["100000.0", "101000.0"])  # +1%
+    fake = FakeKraken(last_prices=["100000.0", "99000.0"])  # -1%
     assert _live_main(fake) == 0
     assert fake.public_calls.count("Ticker") == 2
 
@@ -1204,7 +1347,10 @@ def test_h7_instructions_name_this_runs_orders_and_the_exact_residual(
     assert "DID NOT COMPLETE" in err
     assert ENTRY_B in err or SELL_B in err
     assert plan["cl_ord_id"] in err
-    assert "0.00008" in err
+    # Round 2 (N14): the flatten was sent but its confirmation failed, so what it executed is
+    # unknown. The advice must name the flatten (its own cl_ord_id) and never say "sell 0.00008".
+    assert fake.sent[SELL_B]["cl_ord_id"] in err
+    assert _sell_advice(err) == []
     assert "0.0001" not in err  # never the planned volume when the residual is known
     assert ENTRY not in err and SELL not in err  # cycle A is flat: do not tell the user to sell
     assert "userref -17" not in err
@@ -1457,3 +1603,516 @@ def test_private_methods_are_allowlisted() -> None:
             transport.private(method, {})
     with pytest.raises(ValueError, match="refusing"):
         transport.public("Depth", {})
+
+
+# ------------------------------------------------ round 2 (Codex re-review of #388)
+# test_r<n>_ = a PARTIAL finding of round 1 (R9/R10 aside), test_n<n>_ = a NEW finding.
+# SEAMS the implementation must provide (see the hand-off): run_lock(), Redactor(secrets=...),
+# ApiError.txids, a "ClosedOrders" private method, a module attribute `fcntl` (None when absent).
+
+SHORT_KEY = "K-SHRT1"
+SHORT_SECRET = "c2hvcnQ="  # short: far below the 20-char token scrubber
+SHORT_ENV = {"KRAKEN_API_KEY": SHORT_KEY, "KRAKEN_API_SECRET": SHORT_SECRET}
+
+
+def _abort_run(
+    fake: FakeKraken,
+    exc_type: type[BaseException] = Exception,
+    clock: Any = None,  # noqa: ANN401
+) -> tuple[Any, Any]:  # noqa: ANN401
+    """Like _abort, but returns (plan, the partial Run carried by the exception)."""
+    plan = rp.build_plan(fake, "XBTUSD")
+    kwargs: dict[str, Any] = {"sleep": _no_sleep}
+    if clock is not None:
+        kwargs["clock"] = clock
+    with pytest.raises(exc_type) as excinfo:
+        rp.run_live(fake, "XBTUSD", plan, rp.Redactor(), **kwargs)
+    return plan, getattr(excinfo.value, "run", None)
+
+
+def _to_cancel_by_hand(err: str, txid: str) -> bool:
+    """True when the abort instructions list `txid` after the phrase "cancel if still open:"."""
+    return re.search(r"cancel if still open:[^\n]*" + re.escape(txid), err) is not None
+
+
+def _queried(fake: FakeKraken) -> list[str]:
+    return [p["txid"] for m, p in fake.private_calls if m == "QueryOrders"]
+
+
+# R1: every flatten has its own client identity, so a lost reply is recoverable
+
+
+def test_r1_every_flatten_carries_its_own_uuid_cl_ord_id_and_no_userref() -> None:
+    fake = _accepting()
+    plan = rp.build_plan(fake, "XBTUSD")
+    rp.run_live(fake, "XBTUSD", plan, rp.Redactor(), sleep=_no_sleep)
+    flattens = [p for p in _adds(fake) if p.get("type") == "sell"]
+    assert len(flattens) == 2
+    for params in flattens:
+        assert str(uuid.UUID(params["cl_ord_id"])) == params["cl_ord_id"]
+        assert "userref" not in params
+        assert not any(k.startswith("close[") for k in params)
+    ids = {p["cl_ord_id"] for p in flattens}
+    assert len(ids) == 2
+    assert plan["cl_ord_id"] not in ids
+
+
+def test_r1_lost_flatten_reply_is_found_by_cl_ord_id_and_never_sold_twice(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(lose_reply=(3, TimeoutError("timed out")))  # the A flatten is placed
+    _abort(fake, TimeoutError)
+    err = capsys.readouterr().err
+    assert len(_sells(fake)) == 1  # cleanup never sells again
+    ident = fake.sent[SELL]["cl_ord_id"]
+    lookups = [
+        m
+        for m, p in fake.private_calls
+        if m == "ClosedOrders" or (m == "QueryOrders" and p.get("txid") == ident)
+    ]
+    assert lookups  # terminal fills are searched by the flatten identity
+    assert _sell_advice(err) == []  # the flatten filled: nothing left to sell
+
+
+def test_r1_lost_open_flatten_reply_is_found_in_open_orders_and_cancelled(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(
+        flatten_status="open", flatten_vol_exec="0.00005", lose_reply=(3, TimeoutError("lost"))
+    )
+    _abort(fake, TimeoutError)
+    assert SELL in _cancels(fake)
+    assert FOREIGN not in _cancels(fake)
+    assert _sell_advice(capsys.readouterr().err) == [Decimal("0.00005")]  # R7: after the partial
+
+
+# R2: cleanup scans until two consecutive clean scans and reports every order it found
+
+
+def test_r2_cleanup_keeps_scanning_past_an_empty_first_scan() -> None:
+    fake = FakeKraken(closes_visible=True, close_visible_after=1, fail_on="QueryOrders")
+    _abort(fake, rp.ApiError)  # scan 1 is empty, scan 2 shows the released close
+    assert CLOSE in _cancels(fake)
+
+
+def test_r2_every_order_found_across_all_scans_is_cancelled_and_reported(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(
+        closes_visible=True, extra_close_fill="0", extra_close_delay=2, fail_on="QueryOrders"
+    )
+    _abort(fake, rp.ApiError)  # CLOSE at scan 1, a clean scan 2, then CLOSE_X at scan 3
+    assert {CLOSE, CLOSE_X} <= set(_cancels(fake))
+    err = capsys.readouterr().err
+    assert CLOSE in err and CLOSE_X in err
+    assert len(fake.open_log) >= 5  # two clean scans after the last find
+    assert all(not ({CLOSE, CLOSE_X} & s) for s in fake.open_log[-2:])
+
+
+# R3 + N3: a pending cancel is never settled until terminal; it stays in later scans
+
+
+def test_n3_pending_cancel_stays_in_later_scans_until_it_is_terminal() -> None:
+    fake = FakeKraken(
+        closes_visible=True, fail_on="QueryOrders", cancel_pending=True, cancel_pending_polls=3
+    )
+    _abort(fake, rp.ApiError)
+    assert fake.pending_reads[CLOSE] == 3  # read until Kraken showed it terminal
+    assert len(fake.open_log) >= 2
+    assert all(CLOSE not in s for s in fake.open_log[-2:])
+
+
+def test_r3_pending_cancel_that_never_terminates_stays_unsettled_and_is_reported(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(
+        closes_visible=True,
+        fail_on="QueryOrders",
+        cancel_pending=True,
+        cancel_pending_polls=10**6,
+    )
+    _abort(fake, rp.ApiError, clock=_ticking_clock(10.0))  # the deadline ends the polling
+    assert _to_cancel_by_hand(capsys.readouterr().err, CLOSE)  # still unsettled: check by hand
+
+
+# R4 + N1: a close that partly filled before a SUCCESSFUL cancel is read back, never assumed 0
+
+
+def test_r4_cancelled_close_that_partly_filled_is_queried_and_subtracted() -> None:
+    fake = FakeKraken(close_fill="0.00004")  # count 1, not pending
+    _fixture(fake)
+    assert _sells(fake) == [Decimal("0.00006")]
+    calls = [(m, p.get("txid")) for m, p in fake.private_calls]
+    cancel_at = calls.index(("CancelOrder", CLOSE))
+    assert ("QueryOrders", CLOSE) in calls[cancel_at + 1 :]
+
+
+def test_n1_residual_is_entry_vol_exec_minus_close_vol_exec_after_a_clean_cancel() -> None:
+    fake = FakeKraken(entry_vol_exec="0.00008", close_fill="0.00003")
+    fixture = _fixture(fake)
+    assert _sells(fake) == [Decimal("0.00005")]
+    assert sum(_sells(fake)) <= Decimal("0.00008") - Decimal("0.00003")
+    assert fixture["provenance"]["complete"] is True
+
+
+def test_n1_unreadable_close_fill_never_oversells_and_is_not_indexed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(fail_query_txid=CLOSE)  # the cancel succeeds; what it filled is unknown
+    assert _live_main(fake) != 0
+    assert _sells(fake) == []  # never sells the full entry volume on an uncertain fill
+    assert _written(rp.PRIVATE_DIR, partial=True)
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+# R5: after a failed poll or an interrupt a pending cancel is not marked settled
+
+
+def test_r5_failed_poll_after_a_pending_cancel_leaves_it_unsettled(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(cancel_pending=True, cancel_pending_polls=10**6, fail_query_txid=CLOSE)
+    _abort(fake, rp.ApiError, clock=_ticking_clock(10.0))
+    assert _to_cancel_by_hand(capsys.readouterr().err, CLOSE)
+
+
+def test_r5_interrupt_while_polling_a_pending_cancel_leaves_it_unsettled(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(
+        cancel_pending=True,
+        cancel_pending_polls=10**6,
+        fail_query_txid=CLOSE,
+        fail_exc=KeyboardInterrupt(),
+    )
+    _abort(fake, KeyboardInterrupt, clock=_ticking_clock(10.0))
+    assert _to_cancel_by_hand(capsys.readouterr().err, CLOSE)
+
+
+# R6 + N7: the cap applies to the REFRESHED price; market orders need a USD quote
+
+
+def test_r6_refreshed_notional_over_the_cap_refuses_before_any_private_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(last_prices=["100000.0", "100001.0"])  # drift 0.001%, notional 10.0001
+    assert _live_main(fake) != 0
+    assert fake.private_calls == []
+
+
+def test_n7_a_one_percent_move_cannot_push_a_ten_dollar_plan_over_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(last_prices=["100000.0", "101000.0"])  # +1%: 0.0001 * 101000 = 10.1
+    assert _live_main(fake) != 0
+    assert fake.private_calls == []
+
+
+def test_r6_refreshed_notional_exactly_at_the_cap_proceeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    assert _live_main(FakeKraken(last_prices=["100000.0", "100000.0"])) == 0
+
+
+@pytest.mark.parametrize("quote", ["ZEUR", "XXBT", "USDT", "ZJPY", None])
+def test_n7_non_usd_or_unknown_quote_is_refused_before_any_private_call(
+    quote: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(quote=quote)
+    assert _live_main(fake) != 0
+    assert fake.private_calls == []
+
+
+@pytest.mark.parametrize("quote", ["ZUSD", "USD"])
+def test_n7_usd_quote_proceeds(quote: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    assert _live_main(FakeKraken(quote=quote)) == 0
+
+
+# R7: abort advice uses the residual AFTER whatever the flatten executed
+
+
+def test_r7_abort_advice_uses_the_residual_left_after_a_partial_flatten(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(flatten_status="open", flatten_vol_exec="0.00005")
+    _abort(fake, RuntimeError, clock=_ticking_clock(10.0))  # the flatten never completes
+    assert SELL in _cancels(fake)
+    assert _sell_advice(capsys.readouterr().err) == [Decimal("0.00005")]  # not the pre-sell 0.0001
+
+
+# R8: redaction catches short secrets and nested values in allowed fields
+
+
+def test_r8_scrub_text_removes_short_credentials() -> None:
+    red = rp.Redactor(secrets=[SHORT_KEY, SHORT_SECRET])
+    out = rp.scrub_text(f"EGeneral:bad {SHORT_KEY} / {SHORT_SECRET} ok", red)
+    assert SHORT_KEY not in out and SHORT_SECRET not in out
+    assert "EGeneral:bad" in out
+
+
+def test_r8_nested_values_in_allowed_descr_fields_are_scrubbed_recursively() -> None:
+    red = rp.Redactor(secrets=[SHORT_KEY, SHORT_SECRET])
+    descr = {
+        "order": {"x": [FOREIGN, SHORT_KEY], "y": {"z": f"id {SHORT_SECRET}"}},
+        "close": [{"deep": [SHORT_SECRET]}],
+        "price": 5,
+    }
+    text = json.dumps(rp.redact_descr(descr, red))
+    for leaked in (FOREIGN, SHORT_KEY, SHORT_SECRET):
+        assert leaked not in text
+
+
+def test_r8_allowed_order_fields_are_scrubbed_too() -> None:
+    red = rp.Redactor(secrets=[SHORT_KEY])
+    info = {"status": "canceled", "reason": {"detail": [FOREIGN, f"x {SHORT_KEY}"]}}
+    assert FOREIGN not in json.dumps(rp.redact_order(info, red))
+    assert SHORT_KEY not in json.dumps(rp.redact_order(info, red))
+    plain = {"status": "canceled", "reason": f"User requested {SHORT_KEY} {FOREIGN}"}
+    text = json.dumps(rp.redact_order(plain, red))
+    assert SHORT_KEY not in text and FOREIGN not in text
+
+
+def test_r8_failure_output_and_partial_fixture_hold_no_short_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(fail_on="QueryOrders", fail_leak=f"{SHORT_KEY} {SHORT_SECRET} {FOREIGN}")
+    code = _cli(_live_main_args(), transport=fake, input_fn=lambda _: "RECORD LIVE", env=SHORT_ENV)
+    assert code != 0
+    captured = capsys.readouterr()
+    for token in (SHORT_KEY, SHORT_SECRET, FOREIGN):
+        assert token not in captured.out + captured.err
+    assert "LIVE RUN FAILED" in captured.err
+    assert SHORT_KEY not in _written(rp.PRIVATE_DIR, partial=True).read_text(encoding="utf-8")
+
+
+# N2: every entry txid and every released close is reconciled
+
+
+def test_n2_every_entry_txid_is_queried_and_its_fill_counted() -> None:
+    fake = FakeKraken(extra_entry_txid=EXTRA, extra_entry_vol_exec="0.00003")
+    _fixture(fake)
+    assert {ENTRY, EXTRA} <= set(_queried(fake))
+    assert _sells(fake) == [Decimal("0.00013")]  # 0.0001 + 0.00003, nothing left held
+
+
+def test_n2_every_released_close_is_cancelled_queried_and_subtracted() -> None:
+    fake = FakeKraken(extra_close_fill="0.00002")  # CLOSE (fill 0) and CLOSE_X (fill 0.00002)
+    _fixture(fake)
+    assert {CLOSE, CLOSE_X} <= set(_cancels(fake))
+    calls = [(m, p.get("txid")) for m, p in fake.private_calls]
+    for close in (CLOSE, CLOSE_X):
+        assert ("QueryOrders", close) in calls[calls.index(("CancelOrder", close)) + 1 :]
+    assert _sells(fake) == [Decimal("0.00008")]
+
+
+# N4: the flatten identity is covered by test_r1_*.
+# N5: a missing vol_exec is UNKNOWN, never zero
+
+
+@pytest.mark.parametrize("knob", ["entry_omit_vol_exec", "close_omit_vol_exec"])
+def test_n5_missing_vol_exec_aborts_never_sells_and_is_never_complete(
+    knob: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = FakeKraken(**{knob: True})
+    _, run = _abort_run(fake, RuntimeError)
+    assert run.sell_done is False
+    assert _sells(fake) == []  # no guess: zero fill is not assumed
+    assert "DID NOT COMPLETE" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("knob", ["entry_omit_vol_exec", "close_omit_vol_exec"])
+def test_n5_missing_vol_exec_is_a_partial_unindexed_fixture(
+    knob: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    assert _live_main(FakeKraken(**{knob: True})) != 0
+    assert (
+        json.loads(_written(rp.PRIVATE_DIR, partial=True).read_bytes())["provenance"]["complete"]
+        is False
+    )
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+# N6: an exclusive process lock before any private call
+
+
+def test_n6_a_second_live_process_refuses_before_sending_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken()
+    with rp.run_lock():  # another live process holds the lock
+        assert _live_main(fake) != 0
+    assert fake.private_calls == []
+
+
+def test_n6_the_lock_is_held_during_every_private_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    held: list[bool] = []
+
+    def probe(_method: str) -> None:
+        try:
+            with rp.run_lock():
+                held.append(False)
+        except RuntimeError:
+            held.append(True)
+
+    assert _live_main(FakeKraken(on_private=probe)) == 0
+    assert held
+    assert all(held)
+
+
+def test_n6_the_lock_is_released_after_a_failed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    assert _live_main(FakeKraken(fail_query_txid=ENTRY)) != 0
+    with rp.run_lock():  # released after a failed run
+        pass
+
+
+def test_n6_the_lock_is_released_after_a_successful_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    assert _live_main(FakeKraken()) == 0
+    with rp.run_lock():
+        pass
+
+
+# N8: fees in the base currency come off what the flatten may sell
+
+
+@pytest.mark.parametrize(
+    ("fee", "oflags", "close_fill", "expected"),
+    [
+        ("0.000002", "fcib", "0", "0.000098"),
+        ("0.000002", "fciq", "0", "0.0001"),  # a quote-currency fee does not reduce the base
+        ("0.000002", "fcib", "0.00004", "0.000058"),
+    ],
+    ids=["base-fee", "quote-fee", "base-fee-and-partial-close"],
+)
+def test_n8_flatten_never_sells_more_than_the_net_base_after_base_fees(
+    fee: str, oflags: str, close_fill: str, expected: str
+) -> None:
+    fake = FakeKraken(entry_fee=fee, entry_oflags=oflags, close_fill=close_fill)
+    _fixture(fake)
+    assert _sells(fake) == [Decimal(expected)]
+    base_fee = Decimal(fee) if oflags == "fcib" else Decimal(0)
+    assert sum(_sells(fake)) <= Decimal("0.0001") - base_fee - Decimal(close_fill)
+
+
+# N9: Ctrl-C during cleanup
+
+
+def test_n9_ctrl_c_during_cleanup_still_cancels_the_rest_and_prints_instructions(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeKraken(
+        extra_entry_txid=EXTRA, fail_on="QueryOrders", cancel_exc={ENTRY: KeyboardInterrupt()}
+    )
+    _abort(fake, BaseException)
+    assert EXTRA in _cancels(fake)  # the remaining cancellation still runs
+    assert "DID NOT COMPLETE" in capsys.readouterr().err
+
+
+def test_n9_cli_writes_the_partial_fixture_even_when_keyboard_interrupt_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(closes_visible=True, lose_reply=(2, KeyboardInterrupt()))
+    with contextlib.suppress(KeyboardInterrupt):
+        _live_main(fake)
+    assert (
+        json.loads(_written(rp.PRIVATE_DIR, partial=True).read_bytes())["provenance"]["complete"]
+        is False
+    )
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+# N10: strict error parsing
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        EXCLUSIVE_ERROR,
+        {EXCLUSIVE_ERROR: 1},
+        [1, 2],
+        [[EXCLUSIVE_ERROR]],
+        None,
+        [EXCLUSIVE_ERROR, 7],
+    ],
+    ids=["string", "dict", "ints", "nested-list", "null", "mixed"],
+)
+def test_n10_malformed_error_object_is_fatal_and_never_a_tolerable_singleton(
+    error: Any,  # noqa: ANN401
+) -> None:
+    raw = json.dumps({"error": error, "result": {}}).encode()
+    with pytest.raises(RuntimeError) as excinfo:
+        rp._checked(raw, "AddOrder")
+    errors = getattr(excinfo.value, "errors", [])
+    assert not rp.exclusive_rejected(errors)
+    assert not rp.cl_ord_id_close_rejected(errors)
+
+
+def test_n10_error_response_that_also_carries_txids_exposes_them() -> None:
+    raw = json.dumps({"error": [CL_ORD_ID_CLOSE_ERROR], "result": {"txid": [ENTRY_B]}}).encode()
+    with pytest.raises(rp.ApiError) as excinfo:
+        rp._checked(raw, "AddOrder")
+    assert excinfo.value.txids == [ENTRY_B]
+
+
+def test_n10_tolerated_rejection_with_txids_is_fatal_and_its_order_is_cancelled() -> None:
+    fake = FakeKraken(close_error_txids=[ENTRY_B])
+    _, run = _abort_run(fake, RuntimeError)
+    assert ENTRY_B in _cancels(fake)
+    assert run.sell_done is False
+
+
+def test_n10_validate_probe_success_with_txids_is_fatal() -> None:
+    fake = _accepting(probe_ok=True, probe_txids=[PROBE_TXID])
+    _abort(fake, RuntimeError)
+    assert [p for p in _adds(fake) if p.get("validate") != "true"] == []
+
+
+# N13: no unconditional fcntl import; a Windows-like host still imports and locks
+
+
+def _load_rp_without_fcntl(monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: ANN401
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # `import fcntl` raises ImportError
+    spec_ = importlib.util.spec_from_file_location("record_private_no_fcntl", TOOL)
+    assert spec_ is not None and spec_.loader is not None
+    module = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(module)
+    return module
+
+
+def test_n13_the_recorder_imports_without_fcntl(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_rp_without_fcntl(monkeypatch)
+    assert module.fcntl is None
+
+
+def test_n13_no_module_level_fcntl_import() -> None:
+    text = TOOL.read_text(encoding="utf-8")
+    assert not re.search(r"^import fcntl", text, re.MULTILINE)
+
+
+def test_n13_fallback_lock_excludes_a_second_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_rp_without_fcntl(monkeypatch)
+    monkeypatch.setattr(module, "PRIVATE_DIR", tmp_path)
+    with module.run_lock(), pytest.raises(RuntimeError), module.run_lock():
+        pass
+    with module.run_lock():  # released: acquirable again
+        pass

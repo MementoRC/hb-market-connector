@@ -1,21 +1,31 @@
 """Offline tests for the INDEX.toml writers (tools/record_public.py and tools/record_private.py).
 
 No network, no keys. Every test works on a tmp_path copy of an index. Items P1-P3 and M10 of the
-Codex + Sourcery review of #388. The tests call ``update_index(entry, path)`` of each module and
-expect the writer to call ``os.replace`` and ``fcntl.flock`` through the module objects (that is,
-``import os``/``import fcntl`` then ``os.replace(...)``/``fcntl.flock(...)``).
+Codex + Sourcery review of #388, plus round 2 (R9, N11, N12, N13). The tests call
+``update_index(entry, path)`` of each module and expect the writer to call ``os.replace``,
+``os.fsync`` and ``fcntl.flock`` through the module objects (that is, ``import os`` then
+``os.replace(...)``). ``fcntl`` is imported conditionally (it is absent on Windows).
 """
 
 from __future__ import annotations
 
-import fcntl
+import contextlib
 import importlib.util
 import os
+import re
+import stat
+import sys
 import tomllib
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+try:
+    import fcntl
+except ImportError:  # Windows: the recorders fall back to another lock
+    fcntl = None  # type: ignore[assignment]
 
 TOOLS = Path(__file__).resolve().parent / "tools"
 
@@ -66,15 +76,26 @@ OLD_PRIVATE_BLOCK = (
     'tool_version = "4"\n'
     'tool_sha256 = "abc"\n'
 )
+PUBLIC_BLOCK = (
+    "[[fixture]]\n"
+    'name = "kraken-ticker-XBTUSD"\n'
+    'url = "https://example.invalid/old"\n'
+    'recorded_utc = "2026-12-01T00:00:00Z"\n'
+    f'sha256 = "{"1" * 64}"\n'
+    'file = "fixtures/kraken-ticker-XBTUSD.json"\n'
+    'note = "hand-added metadata"\n'
+)
 
 
-def test_p1_name_collision_merges_incoming_fields_over_existing_and_keeps_extras(
+def test_n12_public_writer_refuses_a_name_that_belongs_to_a_private_entry(
     tmp_path: Path,
 ) -> None:
+    # Round 2 (N12): this test used to EXPECT the merge `{**old, **incoming}`, which let a public
+    # recording replace a private row's file and hash while keeping its private provenance.
     pub = _load("record_public")
     index = tmp_path / "INDEX.toml"
     index.write_text(OLD_PRIVATE_BLOCK, encoding="utf-8")
-    old = _read(index)["kraken-private-x"]
+    before = index.read_bytes()
     incoming = {
         "name": "kraken-private-x",
         "url": "private:new",
@@ -82,8 +103,23 @@ def test_p1_name_collision_merges_incoming_fields_over_existing_and_keeps_extras
         "sha256": "2" * 64,
         "file": "fixtures/private/y.json",
     }
+    with pytest.raises(ValueError):
+        pub.update_index(incoming, index)
+    assert index.read_bytes() == before
+    assert _leftovers(tmp_path) == []
+
+
+def test_p1_same_name_public_update_merges_incoming_fields_and_keeps_extras(
+    tmp_path: Path,
+) -> None:
+    pub = _load("record_public")
+    index = tmp_path / "INDEX.toml"
+    index.write_text(PUBLIC_BLOCK, encoding="utf-8")
+    old = _read(index)["kraken-ticker-XBTUSD"]
+    incoming = _entry("kraken-ticker-XBTUSD", sha256="2" * 64)
     pub.update_index(incoming, index)
-    assert _read(index)["kraken-private-x"] == {**old, **incoming}
+    assert _read(index)["kraken-ticker-XBTUSD"] == {**old, **incoming}
+    assert _read(index)["kraken-ticker-XBTUSD"]["note"] == "hand-added metadata"
 
 
 def test_p1_other_entries_keep_their_extra_fields_on_a_public_rewrite(tmp_path: Path) -> None:
@@ -121,6 +157,32 @@ def test_p2_serialization_quotes_escapes_and_round_trips_tricky_values(
     assert _read(index)[entry["name"]] == entry
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        date(2026, 12, 5),
+        datetime(2026, 12, 5, 1, 2, 3, tzinfo=UTC),
+        time(1, 2, 3),
+        {"nested": "table"},
+        ["fine", date(2026, 12, 5)],
+    ],
+    ids=["date", "datetime", "time", "table", "list-with-date"],
+)
+def test_r9_dates_times_and_tables_are_rejected_with_value_error(
+    writer: Any,  # noqa: ANN401
+    tmp_path: Path,
+    value: Any,  # noqa: ANN401
+) -> None:
+    # Chosen policy: reject (not round-trip). The index is left untouched and no temp file stays.
+    index = tmp_path / "INDEX.toml"
+    writer.update_index(_entry("first"), index)
+    before = index.read_bytes()
+    with pytest.raises(ValueError):
+        writer.update_index(_entry("second", extra=value), index)
+    assert index.read_bytes() == before
+    assert _leftovers(tmp_path) == []
+
+
 def test_m10_p3_index_is_written_to_a_temp_file_next_to_it_then_replaced(
     writer: Any,  # noqa: ANN401
     tmp_path: Path,
@@ -146,6 +208,31 @@ def test_m10_p3_index_is_written_to_a_temp_file_next_to_it_then_replaced(
     assert _leftovers(tmp_path) == []
 
 
+def test_n11_temp_file_is_fsynced_before_replace_and_the_directory_after(
+    writer: Any,  # noqa: ANN401
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = tmp_path / "INDEX.toml"
+    writer.update_index(_entry("first"), index)
+    real_fsync, real_replace = os.fsync, os.replace
+    events: list[str] = []
+
+    def fsync_spy(fd: int) -> None:
+        events.append("fsync-dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync-file")
+        real_fsync(fd)
+
+    def replace_spy(src: Any, dst: Any) -> None:  # noqa: ANN401
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", fsync_spy)
+    monkeypatch.setattr(os, "replace", replace_spy)
+    writer.update_index(_entry("second"), index)
+    assert "fsync-file" in events and "replace" in events and "fsync-dir" in events
+    assert events.index("fsync-file") < events.index("replace") < events.index("fsync-dir")
+
+
 def test_m10_p3_a_failed_replace_leaves_the_old_index_and_no_temp_file(
     writer: Any,  # noqa: ANN401
     tmp_path: Path,
@@ -165,11 +252,13 @@ def test_m10_p3_a_failed_replace_leaves_the_old_index_and_no_temp_file(
     assert _leftovers(tmp_path) == []
 
 
+@pytest.mark.skipif(fcntl is None, reason="fcntl is unavailable on this platform")
 def test_m10_writer_locks_exclusively_and_merges_a_concurrent_writer(
     writer: Any,  # noqa: ANN401
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert fcntl is not None
     index = tmp_path / "INDEX.toml"
     writer.update_index(_entry("base"), index)
     concurrent = (
@@ -190,3 +279,84 @@ def test_m10_writer_locks_exclusively_and_merges_a_concurrent_writer(
     writer.update_index(_entry("mine"), index)
     assert any(op & fcntl.LOCK_EX for op in ops)
     assert set(_read(index)) == {"base", "concurrent", "mine"}
+
+
+# ------------------------------------------------ N12: the fixture write shares the index lock
+
+
+def _record_env(pub: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:  # noqa: ANN401
+    """Sandbox record_public.record(): tmp fixtures dir and index, no network."""
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    index = fixtures / "INDEX.toml"
+    monkeypatch.setattr(pub, "FIXTURES_DIR", fixtures)
+    monkeypatch.setattr(pub, "INDEX_PATH", index)
+    monkeypatch.setattr(pub.update_index, "__defaults__", (index,))  # a default bound at def time
+    monkeypatch.setattr(pub, "fetch", lambda _url: b'{"error": [], "result": {}}')
+    monkeypatch.setattr(pub, "check_response", lambda _raw, _url: None)
+    return fixtures, index
+
+
+def test_n12_fixture_file_is_written_under_the_index_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pub = _load("record_public")
+    fixtures, index = _record_env(pub, tmp_path, monkeypatch)
+    target = fixtures / "kraken-x.json"
+    events: list[tuple[Any, ...]] = []
+    real_lock = pub.index_lock
+
+    @contextlib.contextmanager
+    def spy(path: Path) -> Any:  # noqa: ANN401
+        events.append(("enter", target.exists()))
+        with real_lock(path):
+            yield
+        events.append(("exit", target.exists(), "kraken-x" in _read(index)))
+
+    monkeypatch.setattr(pub, "index_lock", spy)
+    pub.record("kraken-x", "https://example.invalid/x")
+    assert events[0] == ("enter", False)  # nothing was written before the lock was taken
+    assert events[-1] == ("exit", True, True)  # file and index entry both landed inside it
+
+
+def test_n12_record_refuses_a_name_that_belongs_to_a_private_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pub = _load("record_public")
+    fixtures, index = _record_env(pub, tmp_path, monkeypatch)
+    index.write_text(OLD_PRIVATE_BLOCK, encoding="utf-8")
+    before = index.read_bytes()
+    with pytest.raises(ValueError):
+        pub.record("kraken-private-x", "https://example.invalid/x")
+    assert not (fixtures / "kraken-private-x.json").exists()  # no file replaced or created
+    assert index.read_bytes() == before
+
+
+# ------------------------------------------------ N13: fcntl is optional
+
+
+@pytest.mark.parametrize("name", ["record_public", "record_private"])
+def test_n13_the_recorder_imports_without_fcntl(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # `import fcntl` raises ImportError
+    assert _load(name).fcntl is None
+
+
+@pytest.mark.parametrize("name", ["record_public", "record_private"])
+def test_n13_update_index_works_with_the_fallback_lock(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    module = _load(name)
+    index = tmp_path / "INDEX.toml"
+    module.update_index(_entry("a"), index)
+    module.update_index(_entry("b"), index)
+    assert set(_read(index)) == {"a", "b"}
+    assert _leftovers(tmp_path) == []  # no stale lock or temp file blocks the next writer
+
+
+@pytest.mark.parametrize("source", ["record_public.py", "record_private.py", None])
+def test_n13_no_unconditional_fcntl_import_at_module_top(source: str | None) -> None:
+    path = Path(__file__) if source is None else TOOLS / source
+    text = path.read_text(encoding="utf-8")
+    assert not re.search(r"^import fcntl", text, re.MULTILINE)
+    assert not re.search(r"^from fcntl import", text, re.MULTILINE)

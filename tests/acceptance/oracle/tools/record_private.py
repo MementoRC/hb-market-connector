@@ -1,4 +1,4 @@
-"""Record two undocumented Kraken behaviours with ONE tiny live round trip (stdlib only).
+"""Record undocumented Kraken behaviours with ONE tiny live round trip (stdlib only).
 
 Records, as an oracle fixture under fixtures/private/:
   C-001 (#292): when an entry order with a conditional close FILLS, Kraken releases the
@@ -16,23 +16,28 @@ Keys come only from the environment: KRAKEN_API_KEY, KRAKEN_API_SECRET. They, th
 and the signature are never printed, logged or written.
 
 DRY RUN IS THE DEFAULT: it prints the plan (redacted) and exits. Live mode needs BOTH
---live and typing the exact phrase "RECORD LIVE" at the prompt.
+--live and typing the exact phrase "RECORD LIVE" at the prompt. Live mode refuses a plan
+above MAX_NOTIONAL_USD and aborts when the price drifts more than MAX_PRICE_DRIFT_PCT between
+the plan and the confirmation.
 
 Usage:
     python -I tests/acceptance/oracle/tools/record_private.py --pair XBTUSD
     python -I tests/acceptance/oracle/tools/record_private.py --pair XBTUSD --live
+    python -I tests/acceptance/oracle/tools/record_private.py --index-existing PATH
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.request
@@ -49,7 +54,7 @@ if TYPE_CHECKING:
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
 PRIVATE_DIR = FIXTURES_DIR / "private"
-TOOL_VERSION = "4"
+TOOL_VERSION = "5"
 INDEX_PATH = FIXTURES_DIR / "INDEX.toml"
 INDEX_HEADER = (
     "# Recorded public fixtures (raw response bytes). Managed by tools/record_public.py.\n"
@@ -58,6 +63,14 @@ INDEX_HEADER = (
 INDEX_CORE_KEYS = ("name", "url", "recorded_utc", "sha256", "file")
 INDEX_SOURCE = "kraken private REST: AddOrder, QueryOrders, OpenOrders, CancelOrder"
 TXID_RE = re.compile(r"O[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{6}")
+TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
+PLACEHOLDER_RE = re.compile(r"TXID-\d+")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+FILE_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
+VERSION_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+EXCLUSIVE_ERROR = "EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"
 CL_ORD_ID_CLOSE_ERROR = "EOrder:cl_ord_id is not supported on conditional close"
 HOST = "https://api.kraken.com"
 PUBLIC_PREFIX = "/0/public/"
@@ -68,9 +81,12 @@ LIVE_PHRASE = "RECORD LIVE"
 TEST_USERREF = -17
 CLOSE_MARKUP = Decimal("1.5")
 WORST_CASE_TAKER_FEE_PCT = Decimal("0.40")
+MAX_NOTIONAL_USD = Decimal(10)
+MAX_PRICE_DRIFT_PCT = Decimal(2)
 ENTRY_TIMEOUT_S = 30.0
 CLOSE_TIMEOUT_S = 60.0
 POLL_INTERVAL_S = 2.0
+FINAL_STATUSES = ("closed", "canceled", "expired")
 PAIR_RE = re.compile(r"^[A-Z0-9]+$")
 REDACTION_NOTE = (
     "txid/ordertxid replaced by TXID-n placeholders (relations kept); account data, "
@@ -190,24 +206,39 @@ class Redactor:
         return [real for real in self._map if real in serialized]
 
 
+def scrub_text(text: str, red: Redactor) -> str:
+    """Known txids become placeholders; any other txid-like or long credential-like token goes."""
+    return TOKEN_RE.sub("<redacted>", TXID_RE.sub("<redacted>", red.scrub(text)))
+
+
 ORDER_KEEP = ("status", "reason", "userref", "cl_ord_id", "vol", "vol_exec", "oflags")
+DESCR_KEEP = ("order", "close", "type", "ordertype", "pair", "price", "price2", "leverage")
+
+
+def redact_descr(descr: Any, red: Redactor) -> Json:  # noqa: ANN401
+    """Whitelist of descr fields, with every string scrubbed."""
+    if not isinstance(descr, dict):
+        return {}
+    return {
+        k: scrub_text(v, red) if isinstance(v, str) else v
+        for k, v in descr.items()
+        if k in DESCR_KEEP
+    }
 
 
 def redact_order(info: Json, red: Redactor) -> Json:
-    """Whitelist of order fields; refid mapped to the entry placeholder; descr scrubbed."""
+    """Whitelist of order fields; refid mapped to the entry placeholder; descr whitelisted."""
     out: Json = {k: info[k] for k in ORDER_KEEP if k in info}
     refid = info.get("refid")
     out["refid"] = red.txid(refid) if isinstance(refid, str) and refid else refid
-    descr = info.get("descr")
-    if isinstance(descr, dict):
-        out["descr"] = {k: red.scrub(v) if isinstance(v, str) else v for k, v in descr.items()}
+    if isinstance(info.get("descr"), dict):
+        out["descr"] = redact_descr(info["descr"], red)
     return out
 
 
 def redact_add_order(result: Json, red: Redactor) -> Json:
-    descr = result.get("descr") if isinstance(result.get("descr"), dict) else {}
     return {
-        "descr": {k: red.scrub(v) if isinstance(v, str) else v for k, v in descr.items()},
+        "descr": redact_descr(result.get("descr"), red),
         "txid": [red.txid(t) for t in result.get("txid", [])],
     }
 
@@ -250,6 +281,7 @@ def plan_order(pair_info: Json, last: Decimal) -> Json:
     return {
         "cl_ord_id": str(uuid.uuid4()),
         "fee_known": fee_known,
+        "lot_decimals": lot_decimals,
         "volume": volume,
         "last": last,
         "close_price": close_price,
@@ -297,8 +329,9 @@ def entry_params(pair: str, plan: Json, userref: bool = False, cl_ord_id: bool =
     return params
 
 
-def flatten_params(pair: str, plan: Json) -> Params:
-    return {"pair": pair, "type": "sell", "ordertype": "market", "volume": fmt(plan["volume"])}
+def flatten_params(pair: str, plan: Json, volume: Decimal | None = None) -> Params:
+    vol = plan["volume"] if volume is None else volume
+    return {"pair": pair, "type": "sell", "ordertype": "market", "volume": fmt(vol)}
 
 
 def print_plan(pair: str, plan: Json) -> None:
@@ -325,13 +358,35 @@ def _never(_errors: list[str]) -> bool:
     return False
 
 
-def _always(_errors: list[str]) -> bool:
-    return True
+def exclusive_rejected(errors: list[str]) -> bool:
+    """The probe is tolerated only when Kraken's sole error is the mutual-exclusion rule."""
+    return errors == [EXCLUSIVE_ERROR]
 
 
 def cl_ord_id_close_rejected(errors: list[str]) -> bool:
-    """True only for Kraken's exact conditional-close rejection (anything else is ambiguous)."""
-    return any(CL_ORD_ID_CLOSE_ERROR in e for e in errors)
+    """True only for Kraken's exact conditional-close rejection as the SOLE error."""
+    return errors == [CL_ORD_ID_CLOSE_ERROR]
+
+
+class Cycle:
+    """Tracked state of one cycle; created BEFORE its entry order is sent."""
+
+    def __init__(self, prefix: str, key: str, value: Any) -> None:  # noqa: ANN401
+        self.prefix = prefix
+        self.label = prefix.rstrip("_").upper()
+        self.key = key
+        self.value = value
+        self.txids: list[str] = []
+        self.entry_exec: Decimal | None = None
+        self.close_fill: Decimal | None = None
+        self.residual: Decimal | None = None
+        self.flat = False
+
+    def matches(self, order: Json) -> bool:
+        return bool(order.get(self.key) == self.value)
+
+    def describe(self) -> str:
+        return f"{self.key} {self.value}"
 
 
 class Run:
@@ -345,7 +400,23 @@ class Run:
         self.steps: list[Json] = []
         self.created: list[str] = []
         self.settled: set[str] = set()
+        self.cycles: dict[str, Cycle] = {}
         self.sell_done = False
+        self._attempts: dict[str, int] = {}
+
+    def name(self, base: str) -> str:
+        """A unique step name: the first attempt keeps the base, later ones get a suffix."""
+        n = self._attempts.get(base, 0) + 1
+        self._attempts[base] = n
+        return base if n == 1 else f"{base}_{n}"
+
+    def start_cycle(self, prefix: str, entry_request: Params) -> Cycle:
+        if "userref" in entry_request:
+            cycle = Cycle(prefix, "userref", int(entry_request["userref"]))
+        else:
+            cycle = Cycle(prefix, "cl_ord_id", entry_request["cl_ord_id"])
+        self.cycles[prefix] = cycle
+        return cycle
 
     def call(
         self,
@@ -375,63 +446,120 @@ class Run:
         )
         return result
 
+    def track(self, txid: str, cycle: Cycle | None = None) -> None:
+        self.red.txid(txid)
+        if txid not in self.created:
+            self.created.append(txid)
+        if cycle is not None and txid not in cycle.txids:
+            cycle.txids.append(txid)
+
     def add_tolerant(
-        self, step: str, params: Params, tolerate: Callable[[list[str]], bool]
+        self,
+        step: str,
+        params: Params,
+        tolerate: Callable[[list[str]], bool],
+        cycle: Cycle | None = None,
     ) -> str | None:
-        """AddOrder; returns None when `tolerate` accepted the rejection (nothing was placed)."""
+        """AddOrder; None when `tolerate` accepted the rejection. Every reply txid is tracked."""
         result = self.call(step, "AddOrder", params, tolerate)
         if not result:
             return None
-        txid = result["txid"][0]
-        self.red.txid(txid)
-        self.created.append(txid)
-        return str(txid)
+        txids = [str(t) for t in result["txid"]]
+        for txid in txids:
+            self.track(txid, cycle)
+        return txids[0]
 
-    def add(self, step: str, params: Params) -> str:
-        txid = self.add_tolerant(step, params, _never)
+    def add(self, step: str, params: Params, cycle: Cycle | None = None) -> str:
+        txid = self.add_tolerant(step, params, _never, cycle)
         if txid is None:
             raise RuntimeError(f"AddOrder {step} returned no order")
         return txid
 
 
-def wait_closed(
+def wait_final(
     run: Run,
-    step: str,
+    base: str,
     txid: str,
     sleep: Callable[[float], None],
     clock: Callable[[], float],
-) -> None:
-    """Poll QueryOrders until the order is closed; settled orders are never cancelled later."""
+) -> Json:
+    """Poll QueryOrders (one distinct step per attempt) until the order reaches a final status."""
     deadline = clock() + ENTRY_TIMEOUT_S
     while True:
-        info = run.call(step, "QueryOrders", {"txid": txid})[txid]
-        status = info.get("status")
-        if status == "closed":
-            run.settled.add(txid)
-            return
-        if status in ("canceled", "expired"):
-            run.settled.add(txid)
-            raise RuntimeError(f"order ended as {status!r} before filling")
+        info: Json = run.call(run.name(base), "QueryOrders", {"txid": txid})[txid]
+        if info.get("status") in FINAL_STATUSES:
+            return info
         if clock() > deadline:
-            raise RuntimeError("timeout waiting for an order to close")
+            raise RuntimeError("timeout waiting for an order to reach a final status")
         sleep(POLL_INTERVAL_S)
 
 
+def is_released_close(order: Json, entry: str, cycle: Cycle) -> bool:
+    """By refid, or by this cycle's identity on a sell (the refid may differ)."""
+    side = (order.get("descr") or {}).get("type")
+    return bool(order.get("refid") == entry or (cycle.matches(order) and side == "sell"))
+
+
 def wait_released_close(
-    run: Run, prefix: str, entry: str, sleep: Callable[[float], None], clock: Callable[[], float]
+    run: Run,
+    cycle: Cycle,
+    entry: str,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
 ) -> str:
-    """Poll OpenOrders until the close released by the entry (refid == entry txid) appears."""
+    """Poll OpenOrders until the close released by the entry appears."""
     deadline = clock() + CLOSE_TIMEOUT_S
     while True:
-        open_orders = run.call(f"{prefix}poll_open_orders", "OpenOrders", {}).get("open", {})
+        name = run.name(f"{cycle.prefix}poll_open_orders")
+        open_orders = run.call(name, "OpenOrders", {}).get("open", {})
         for txid, order in open_orders.items():
-            if order.get("refid") == entry:
-                run.red.txid(txid)
-                run.created.append(txid)
+            if txid not in run.settled and is_released_close(order, entry, cycle):
+                run.track(txid, cycle)
                 return str(txid)
         if clock() > deadline:
             raise RuntimeError("timeout waiting for the released close order in OpenOrders")
         sleep(POLL_INTERVAL_S)
+
+
+def cancel_released_close(
+    run: Run,
+    cycle: Cycle,
+    close: str,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None:
+    """Cancel the close; unless the cancel is clean, read how much it filled from QueryOrders."""
+    result = run.call(f"{cycle.prefix}cancel_released_close", "CancelOrder", {"txid": close})
+    if int(result.get("count") or 0) >= 1 and not result.get("pending"):
+        run.settled.add(close)
+        cycle.close_fill = Decimal(0)
+        return
+    info = wait_final(run, f"{cycle.prefix}close_query_orders", close, sleep, clock)
+    run.settled.add(close)
+    cycle.close_fill = decimals(info.get("vol_exec", "0"))
+
+
+def flatten_residual(
+    run: Run,
+    cycle: Cycle,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None:
+    """Sell exactly what is still held (entry fill minus close fill, never short) and confirm."""
+    held = max(Decimal(0), (cycle.entry_exec or Decimal(0)) - (cycle.close_fill or Decimal(0)))
+    quantum = Decimal(1).scaleb(-int(run.plan["lot_decimals"]))
+    cycle.residual = held.quantize(quantum, rounding=ROUND_DOWN)
+    if cycle.residual > 0:
+        params = flatten_params(run.pair, run.plan, cycle.residual)
+        sell = run.add(f"{cycle.prefix}flatten_market_sell", params, cycle)
+        info = wait_final(run, f"{cycle.prefix}flatten_query_orders", sell, sleep, clock)
+        filled = "vol" in info and "vol_exec" in info
+        if info.get("status") != "closed" or not filled:
+            raise RuntimeError("flatten order ended without filling")
+        if decimals(info["vol_exec"]) != decimals(info["vol"]):
+            raise RuntimeError("flatten order closed under-filled")
+        run.settled.add(sell)
+    cycle.flat = True
 
 
 def run_cycle(
@@ -442,20 +570,24 @@ def run_cycle(
     clock: Callable[[], float],
     tolerate_entry: Callable[[list[str]], bool] = _never,
 ) -> None:
-    """Entry (with close) -> fill -> released close -> cancel it -> flatten -> confirm flatten.
+    """Entry (with close) -> fill -> released close -> cancel it -> flatten the residual.
 
-    A rejection of the entry accepted by `tolerate_entry` is recorded and ends the cycle.
+    The cycle is tracked before the entry is sent. A rejection of the entry accepted by
+    `tolerate_entry` is recorded and ends the cycle (nothing was placed).
     """
-    entry = run.add_tolerant(f"{prefix}entry_add_order", entry_request, tolerate_entry)
+    cycle = run.start_cycle(prefix, entry_request)
+    entry = run.add_tolerant(f"{prefix}entry_add_order", entry_request, tolerate_entry, cycle)
     if entry is None:
+        cycle.flat = True
         return
-    wait_closed(run, f"{prefix}entry_query_orders", entry, sleep, clock)
-    close_txid = wait_released_close(run, prefix, entry, sleep, clock)
-    run.call(f"{prefix}cancel_released_close", "CancelOrder", {"txid": close_txid})
-    run.settled.add(close_txid)
-    sell = run.add(f"{prefix}flatten_market_sell", flatten_params(run.pair, run.plan))
-    run.settled.add(sell)
-    wait_closed(run, f"{prefix}flatten_query_orders", sell, sleep, clock)
+    info = wait_final(run, f"{prefix}entry_query_orders", entry, sleep, clock)
+    run.settled.add(entry)
+    cycle.entry_exec = decimals(info.get("vol_exec", "0"))
+    if info.get("status") != "closed":
+        raise RuntimeError(f"entry order ended as {info.get('status')!r} before filling")
+    close = wait_released_close(run, cycle, entry, sleep, clock)
+    cancel_released_close(run, cycle, close, sleep, clock)
+    flatten_residual(run, cycle, sleep, clock)
 
 
 def run_live(
@@ -472,7 +604,7 @@ def run_live(
     try:
         probe = entry_params(pair, plan, userref=True, cl_ord_id=True)
         probe["validate"] = "true"
-        run.call("probe_add_order", "AddOrder", probe, tolerate=_always)
+        run.call("probe_add_order", "AddOrder", probe, tolerate=exclusive_rejected)
         run_cycle(run, "a_", entry_params(pair, plan, userref=True), sleep, clock)
         run_cycle(
             run,
@@ -484,7 +616,7 @@ def run_live(
         )
         run.sell_done = True
         ok = True
-    except Exception as exc:
+    except BaseException as exc:
         exc.run = run  # type: ignore[attr-defined]  # evidence of a partial run is still stored
         raise
     finally:
@@ -494,51 +626,80 @@ def run_live(
     return run
 
 
-def cleanup(run: Run, scan: bool = True) -> None:
-    """Best effort: cancel each still-open order THIS run created, by txid (never CancelAll)."""
-    targets = [t for t in run.created if t not in run.settled]
-    try:  # a released close may exist that we never saw; find it by refid
-        open_orders = run.t.private("OpenOrders", {}).get("open", {}) if scan else {}
-        for txid, order in open_orders.items():
-            if (
-                order.get("refid") in run.created
-                and txid not in targets
-                and txid not in run.settled
-            ):
-                run.red.txid(txid)
-                run.created.append(txid)
-                targets.append(txid)
+def _cancel(run: Run, txid: str) -> None:
+    """Cancel one order; it is settled only when Kraken confirms (count >= 1 or pending)."""
+    label = run.red.txid(txid)
+    try:
+        result = run.t.private("CancelOrder", {"txid": txid})
     except Exception as exc:  # noqa: BLE001
-        print(
-            f"cleanup: cannot list open orders ({type(exc).__name__}); cancelling known txids only"
+        print(f"cleanup: FAILED to cancel {label} ({type(exc).__name__}); cancel it manually")
+        return
+    if int(result.get("count") or 0) >= 1 or result.get("pending"):
+        run.settled.add(txid)
+        print(f"cleanup: cancelled {label}")
+    else:
+        print(f"cleanup: cancel of {label} returned count 0; verify it manually")
+
+
+def _scan(run: Run) -> list[str]:
+    """Open orders of THIS run not yet settled: known refid, or a cycle's userref/cl_ord_id."""
+    found: list[str] = []
+    for txid, order in run.t.private("OpenOrders", {}).get("open", {}).items():
+        if txid in run.settled:
+            continue
+        owner = next((c for c in run.cycles.values() if c.matches(order)), None)
+        if owner is not None or order.get("refid") in run.created:
+            run.track(txid, owner)
+            found.append(txid)
+    return found
+
+
+def cleanup(run: Run, scan: bool = True) -> None:
+    """Best effort, never CancelAll: cancel known orders, rescan, cancel what was found, rescan."""
+    for txid in [t for t in run.created if t not in run.settled]:
+        _cancel(run, txid)
+    if not scan or not (run.cycles or run.created):
+        return
+    try:
+        found = _scan(run)
+        if not found:
+            return
+        for txid in found:
+            _cancel(run, txid)
+        if _scan(run):
+            print("cleanup: orders of this run are still open after cancelling; see below")
+    except Exception as exc:  # noqa: BLE001
+        print(f"cleanup: cannot scan open orders ({type(exc).__name__}); cancel manually")
+
+
+def _flatten_advice(run: Run, cycle: Cycle) -> str:
+    if cycle.residual is not None:
+        if cycle.residual > 0:
+            return f"sell {fmt(cycle.residual)} {run.pair} at market to flatten."
+        return "nothing to flatten (the close filled the whole entry)."
+    if cycle.entry_exec is not None:
+        return (
+            f"the entry filled {fmt(cycle.entry_exec)}; check whether the released close filled, "
+            "then sell the remainder at market to flatten."
         )
-    for txid in targets:
-        try:
-            run.t.private("CancelOrder", {"txid": txid})
-            run.settled.add(txid)
-            print(f"cleanup: cancelled {run.red.txid(txid)}")
-        except Exception as exc:  # noqa: BLE001
-            print(
-                f"cleanup: FAILED to cancel {run.red.txid(txid)} ({type(exc).__name__}); "
-                "cancel it manually"
-            )
+    return "if the entry filled you may be LONG: sell the filled volume at market to flatten."
 
 
 def print_manual_instructions(run: Run) -> None:
+    """Built from this run's tracked state only: unresolved cycles, their orders, the residual."""
     print("RUN DID NOT COMPLETE. Check your Kraken account manually:", file=sys.stderr)
-    print(
-        f"  1. Open Orders: cancel any order on {run.pair} with userref {TEST_USERREF} "
-        f"or cl_ord_id {run.plan['cl_ord_id']}.",
-        file=sys.stderr,
-    )
-    if not run.sell_done:
-        print(
-            f"  2. For each entry buy of {fmt(run.plan['volume'])} {run.pair} that filled "
-            "(userref cycle and cl_ord_id cycle), you may be LONG: "
-            "sell that volume at market to flatten.",
-            file=sys.stderr,
-        )
-    print("  3. Re-run the recorder only after the account is flat.", file=sys.stderr)
+    open_cycles = [c for c in run.cycles.values() if not c.flat]
+    if not open_cycles:
+        print("  No order of this run is outstanding.", file=sys.stderr)
+    for c in open_cycles:
+        known = ", ".join(c.txids) or "none acknowledged (a lost reply may still hide one)"
+        print(f"  Cycle {c.label} ({c.describe()}): orders {known}.", file=sys.stderr)
+        pending = [t for t in c.txids if t not in run.settled]
+        if pending:
+            print(f"    cancel if still open: {', '.join(pending)}.", file=sys.stderr)
+        print(f"    {_flatten_advice(run, c)}", file=sys.stderr)
+    if open_cycles:
+        print("  Re-run the recorder only after the account is flat.", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- fixture
@@ -559,12 +720,17 @@ def build_fixture(run: Run, args_pair: str, today: str, tool_sha: str) -> Json:
             body = {"open": kept}
         else:  # CancelOrder
             body = {"count": result.get("count")}
+            if "pending" in result:
+                body["pending"] = result["pending"]
         steps.append(
             {
                 "step": s["step"],
                 "endpoint": s["endpoint"],
                 "request": req,
-                "response": {"error": [red.scrub(e) for e in s.get("_error", [])], "result": body},
+                "response": {
+                    "error": [scrub_text(e, red) for e in s.get("_error", [])],
+                    "result": body,
+                },
             }
         )
     return {
@@ -586,76 +752,93 @@ def build_fixture(run: Run, args_pair: str, today: str, tool_sha: str) -> Json:
     }
 
 
-def _cycle_facts(steps: list[Json], prefix: str) -> tuple[Json, Json | None, Json, bool]:
-    """(entry request, released close order, entry query info, flatten confirmed) of one cycle."""
+def _same_identity(order: Json, entry_req: Json) -> bool:
+    if "userref" in entry_req:
+        return bool(order.get("userref") == int(entry_req["userref"]))
+    return "cl_ord_id" in entry_req and order.get("cl_ord_id") == entry_req["cl_ord_id"]
+
+
+def _cycle_facts(steps: list[Json], prefix: str) -> Json:
+    """Entry request/info, released close order and flatten confirmation of one cycle."""
     entry_add = next((s for s in steps if s["step"] == f"{prefix}entry_add_order"), None)
-    entry_txids = entry_add["response"]["result"]["txid"] if entry_add else []
-    entry_id = entry_txids[0] if entry_txids else None
-    entry_req: Json = entry_add["request"] if entry_add else {}
-    entry_info: Json = {}
-    released: Json | None = None
-    flatten_ok = False
+    txids = entry_add["response"]["result"]["txid"] if entry_add else []
+    facts: Json = {
+        "started": entry_add is not None,
+        "entry_id": txids[0] if txids else None,
+        "entry_req": entry_add["request"] if entry_add else {},
+        "entry_info": {},
+        "close": None,
+        "flatten": None,
+    }
     for s in steps:
-        result = s["response"]["result"]
-        if s["step"] == f"{prefix}entry_query_orders" and entry_id:
-            entry_info = result.get(entry_id, {})
-        elif s["step"] == f"{prefix}poll_open_orders":
+        name, result = s["step"], s["response"]["result"]
+        if name.startswith(f"{prefix}entry_query_orders") and facts["entry_id"]:
+            facts["entry_info"] = result.get(facts["entry_id"], facts["entry_info"])
+        elif name.startswith(f"{prefix}poll_open_orders"):
             for order in result["open"].values():
-                if order.get("refid") == entry_id:
-                    released = order
-        elif s["step"] == f"{prefix}flatten_query_orders":
+                sell = (order.get("descr") or {}).get("type") == "sell"
+                if order.get("refid") == facts["entry_id"] or (
+                    sell and _same_identity(order, facts["entry_req"])
+                ):
+                    facts["close"] = order
+        elif name.startswith(f"{prefix}flatten_query_orders"):
             info = next(iter(result.values()), {})
-            flatten_ok = (
+            facts["flatten"] = bool(
                 info.get("status") == "closed"
                 and "vol" in info
                 and "vol_exec" in info
-                and decimals(info["vol_exec"]) >= decimals(info["vol"])
+                and decimals(info["vol_exec"]) == decimals(info["vol"])
             )
-    return entry_req, released, entry_info, flatten_ok
+    return facts
+
+
+def _userref_is(order: Json, expected: Any) -> bool | None:  # noqa: ANN401
+    """None when the order carries no userref at all (unknown), else whether it equals."""
+    return None if "userref" not in order else bool(order["userref"] == expected)
 
 
 def findings(steps: list[Json]) -> Json:
-    """Derived facts, computed from the redacted steps only."""
+    """Derived facts, computed from the redacted steps only. None means 'not observed'."""
     out: Json = {}
     probe = next((s for s in steps if s["step"] == "probe_add_order"), None)
     if probe is not None:
-        errors = probe["response"]["error"]
-        out["userref_and_cl_ord_id_mutually_exclusive"] = any(
-            "userref" in e and "cl_ord_id" in e for e in errors
+        out["userref_and_cl_ord_id_mutually_exclusive"] = exclusive_rejected(
+            probe["response"]["error"]
         )
-    _, a_close, a_entry, a_flat = _cycle_facts(steps, "a_")
-    out["entry_userref_echoed_in_query_orders"] = a_entry.get("userref") == TEST_USERREF
-    out["C-001_released_close_refid_equals_entry_txid"] = a_close is not None
-    out["C-001_released_close_inherits_userref"] = a_close is not None and a_close.get(
-        "userref"
-    ) == a_entry.get("userref")
-    out["C-002_negative_userref_echoed_in_open_orders"] = (
-        a_close is not None and a_close.get("userref") == TEST_USERREF
+    a = _cycle_facts(steps, "a_")
+    a_close, a_entry = a["close"], a["entry_info"]
+    out["entry_userref_echoed_in_query_orders"] = _userref_is(a_entry, TEST_USERREF)
+    out["C-001_released_close_refid_equals_entry_txid"] = (
+        a_close is not None and a_close.get("refid") == a["entry_id"]
     )
-    out["a_flatten_confirmed"] = a_flat
-    b_req, b_close, _, b_flat = _cycle_facts(steps, "b_")
-    sent_cl_ord_id = b_req.get("cl_ord_id")
+    entry_userref = a_entry.get("userref")
+    out["C-001_released_close_inherits_userref"] = (
+        None if a_close is None or entry_userref is None else _userref_is(a_close, entry_userref)
+    )
+    out["C-002_negative_userref_echoed_in_open_orders"] = (
+        None if a_close is None else _userref_is(a_close, TEST_USERREF)
+    )
+    out["a_flatten_confirmed"] = a["flatten"]
+    b = _cycle_facts(steps, "b_")
     b_entry = next((s for s in steps if s["step"] == "b_entry_add_order"), None)
     rejected = b_entry is not None and cl_ord_id_close_rejected(b_entry["response"]["error"])
     out["cl_ord_id_rejected_on_conditional_close"] = rejected
-    if rejected:  # nothing was placed, so there is no cycle B outcome to report
-        out["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] = None
-        out["C-001_released_close_cl_ord_id_present"] = None
-        out["C-001_released_close_cl_ord_id_equals_entry"] = None
-        out["b_flatten_confirmed"] = None
-        return out
-    out["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] = b_close is not None
-    out["C-001_released_close_cl_ord_id_present"] = b_close is not None and "cl_ord_id" in b_close
-    out["C-001_released_close_cl_ord_id_equals_entry"] = (
-        b_close is not None
-        and sent_cl_ord_id is not None
-        and b_close.get("cl_ord_id") == sent_cl_ord_id
+    b_close, sent = b["close"], b["entry_req"].get("cl_ord_id")
+    unobserved = rejected or not b["started"]
+    refid_ok = b_close is not None and b_close.get("refid") == b["entry_id"]
+    present = b_close is not None and "cl_ord_id" in b_close
+    equal = b_close is not None and sent is not None and b_close.get("cl_ord_id") == sent
+    out["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] = (
+        None if unobserved else refid_ok
     )
-    out["b_flatten_confirmed"] = b_flat
+    out["C-001_released_close_cl_ord_id_present"] = None if unobserved else present
+    out["C-001_released_close_cl_ord_id_equals_entry"] = None if unobserved else equal
+    out["b_flatten_confirmed"] = None if unobserved else b["flatten"]
     return out
 
 
 def write_fixture(fixture: Json, red: Redactor, key: str, secret: str, today: str) -> Path:
+    """Write the fixture once. Never overwrite a different file; identical bytes are a no-op."""
     text = json.dumps(fixture, indent=2, sort_keys=True) + "\n"
     if red.leaks(text):
         raise RuntimeError("redaction leak: a real txid is still present; nothing stored")
@@ -665,58 +848,158 @@ def write_fixture(fixture: Json, red: Redactor, key: str, secret: str, today: st
     PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
     suffix = "" if fixture["provenance"]["complete"] else "_partial"
     path = PRIVATE_DIR / f"kraken_c001_c002_{today}{suffix}.json"
-    path.write_text(text, encoding="utf-8")
+    data = text.encode("utf-8")
+    fd, tmp = tempfile.mkstemp(dir=PRIVATE_DIR, prefix=".fixture.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        try:
+            os.link(tmp, path)  # atomic, and it never replaces an existing file
+        except FileExistsError:
+            if path.read_bytes() != data:
+                raise FileExistsError(
+                    f"refusing to overwrite a different fixture: {path.name}"
+                ) from None
+    finally:
+        os.unlink(tmp)
     return path
 
 
 # --------------------------------------------------------------------------- index
 
 
-def _index_block(entry: dict[str, str]) -> str:
-    """One INDEX.toml block, in record_public's style: core keys first, unknown keys kept."""
+def _toml_str(value: str) -> str:
+    escapes = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r", "\b": "\\b"}
+    escapes["\f"] = "\\f"
+    out = []
+    for ch in value:
+        if ch in escapes:
+            out.append(escapes[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def _toml_value(value: Any) -> str:  # noqa: ANN401
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    raise TypeError(f"cannot write {type(value).__name__} to INDEX.toml")
+
+
+def _toml_key(key: str) -> str:
+    return key if BARE_KEY_RE.fullmatch(key) else _toml_str(key)
+
+
+def _index_block(entry: dict[str, Any]) -> str:
+    """One INDEX.toml block: core keys first, then every other key of the entry."""
     keys = [*INDEX_CORE_KEYS, *(k for k in entry if k not in INDEX_CORE_KEYS)]
-
-    def esc(value: str) -> str:
-        return value.replace("\\", "\\\\").replace('"', '\\"')
-
-    return "\n[[fixture]]\n" + "".join(f'{k} = "{esc(entry[k])}"\n' for k in keys)
+    return "\n[[fixture]]\n" + "".join(f"{_toml_key(k)} = {_toml_value(entry[k])}\n" for k in keys)
 
 
-def update_index(entry: dict[str, str], path: Path) -> None:
-    entries: dict[str, dict[str, str]] = {}
-    if path.is_file():
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        entries = {e["name"]: e for e in data.get("fixture", [])}
-    entries[entry["name"]] = entry
-    text = INDEX_HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
-    path.write_text(text, encoding="utf-8")
+def _replace_atomically(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def update_index(entry: dict[str, Any], path: Path) -> None:
+    """Merge `entry` into the index: exclusive lock, re-read under it, temp file + os.replace.
+
+    On a name collision the incoming fields win and the existing extra fields are kept.
+    """
+    lock_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        entries: dict[str, dict[str, Any]] = {}
+        if path.is_file():
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            entries = {e["name"]: e for e in data.get("fixture", [])}
+        entries[entry["name"]] = {**entries.get(entry["name"], {}), **entry}
+        text = INDEX_HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
+        _replace_atomically(path, text)
+    finally:
+        os.close(lock_fd)  # closing the descriptor releases the lock
+
+
+def _fixture_txids(data: Json) -> list[str]:
+    """Every txid-like value of a recorded fixture (requests, results, refids)."""
+    ids: list[str] = []
+    for s in data["steps"]:
+        request, result = s["request"], s["response"]["result"]
+        ids += [request["txid"]] if "txid" in request else []
+        orders: list[Any] = []
+        if s["endpoint"] == "AddOrder":
+            ids += list(result["txid"])
+        elif s["endpoint"] == "QueryOrders":
+            ids += list(result)
+            orders = list(result.values())
+        elif s["endpoint"] == "OpenOrders":
+            ids += list(result["open"])
+            orders = list(result["open"].values())
+        ids += [o["refid"] for o in orders if o.get("refid") is not None]
+    return ids
 
 
 def index_entry(path: Path, key: str, secret: str) -> dict[str, str]:
     """Validate a recorded fixture and build its INDEX entry. Raises ValueError on refusal."""
     resolved = path.resolve()
     if resolved.parent != PRIVATE_DIR.resolve():
-        raise ValueError(f"refusing {path}: not directly inside {PRIVATE_DIR}")
+        raise ValueError(f"refusing {path.name!r}: not directly inside {PRIVATE_DIR}")
+    if not FILE_NAME_RE.fullmatch(resolved.name):
+        raise ValueError("refusing a file name with unexpected characters")
     raw = resolved.read_bytes()
     text = raw.decode("utf-8")
-    provenance = json.loads(text).get("provenance", {})
+    data = json.loads(text)
+    provenance = data["provenance"]
     if provenance.get("complete") is not True:
         raise ValueError(f"refusing {path.name}: provenance.complete is not true")
+    if not (isinstance(provenance.get("redaction"), str) and provenance["redaction"]):
+        raise ValueError(f"refusing {path.name}: no redaction marker")
     if TXID_RE.search(text):
         raise ValueError(f"refusing {path.name}: a real-looking txid is present")
-    if any(secret_value and secret_value in text for secret_value in (key, secret)):
+    if any(v and v in text for v in (key, secret)):
         raise ValueError(f"refusing {path.name}: a credential is present")
-    date = provenance["recorded_date"]
+    if not all(PLACEHOLDER_RE.fullmatch(t) for t in _fixture_txids(data)):
+        raise ValueError(f"refusing {path.name}: a txid is not a TXID-n placeholder")
+    date, version, sha = (
+        provenance["recorded_date"],
+        provenance["tool_version"],
+        provenance["tool_sha256"],
+    )
+    for value, pattern, what in (
+        (date, DATE_RE, "recorded_date"),
+        (version, VERSION_RE, "tool_version"),
+        (sha, SHA256_RE, "tool_sha256"),
+    ):
+        if not (isinstance(value, str) and pattern.fullmatch(value)):
+            raise ValueError(f"refusing {path.name}: bad {what}")
     return {
         "name": f"kraken-private-c001-c002-{date}",
         "url": f"private:kraken-rest-private-c001-c002-{date}",
-        "recorded_utc": f"{date}T00:00:00Z",
+        "recorded_utc": date,
         "sha256": hashlib.sha256(raw).hexdigest(),
         "file": resolved.relative_to(ORACLE_DIR.resolve()).as_posix(),
         "source": INDEX_SOURCE,
         "tool": "tools/record_private.py",
-        "tool_version": str(provenance["tool_version"]),
-        "tool_sha256": str(provenance["tool_sha256"]),
+        "tool_version": version,
+        "tool_sha256": sha,
     }
 
 
@@ -724,8 +1007,8 @@ def index_existing(path: Path, key: str, secret: str) -> int:
     """Register one fixture in INDEX.toml; the index is untouched unless every check passes."""
     try:
         entry = index_entry(path, key, secret)
-    except (ValueError, OSError, KeyError) as exc:
-        print(f"NOT INDEXED: {exc}", file=sys.stderr)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+        print(f"NOT INDEXED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     update_index(entry, INDEX_PATH)
     print(f"indexed {entry['name']} in {INDEX_PATH.name}")
@@ -745,11 +1028,65 @@ def live_confirmed(live: bool, input_fn: Callable[[str], str] = input) -> bool:
     )
 
 
+def fetch_last(transport: Any, pair: str) -> Decimal:  # noqa: ANN401
+    ticker = next(iter(transport.public("Ticker", {"pair": pair}).values()))
+    return Decimal(ticker["c"][0])
+
+
 def build_plan(transport: Any, pair: str) -> Json:  # noqa: ANN401
     pairs = transport.public("AssetPairs", {"pair": pair})
     info = next(iter(pairs.values()))
-    ticker = next(iter(transport.public("Ticker", {"pair": pair}).values()))
-    return plan_order(info, Decimal(ticker["c"][0]))
+    return plan_order(info, fetch_last(transport, pair))
+
+
+def _price_drift_pct(first: Decimal, second: Decimal) -> Decimal:
+    return abs(second - first) / first * 100
+
+
+def _fixture_paths(today: str) -> list[Path]:
+    return [PRIVATE_DIR / f"kraken_c001_c002_{today}{suffix}.json" for suffix in ("", "_partial")]
+
+
+def _live_refusal(
+    t: Any,  # noqa: ANN401
+    pair: str,
+    plan: Json,
+    today: str,
+    input_fn: Callable[[str], str],
+) -> str | None:
+    """Everything that must hold before the first private call; the reason, or None to go."""
+    if plan["cost"] > MAX_NOTIONAL_USD:
+        return (
+            f"planned notional {fmt(plan['cost'])} USD exceeds MAX_NOTIONAL_USD {MAX_NOTIONAL_USD}"
+        )
+    if any(p.exists() for p in _fixture_paths(today)):
+        return f"a fixture for {today} already exists in {PRIVATE_DIR}; nothing was sent"
+    if not live_confirmed(True, input_fn):
+        return "Phrase not confirmed: aborting, nothing was sent."
+    drift = _price_drift_pct(plan["last"], fetch_last(t, pair))
+    if drift > MAX_PRICE_DRIFT_PCT:
+        return (
+            f"price moved {drift:.2f}% since the plan (limit {MAX_PRICE_DRIFT_PCT}%); nothing sent"
+        )
+    return None
+
+
+def _finish(run: Run, pair: str, today: str, key: str, secret: str, red: Redactor) -> int:
+    """Write the fixture of a (possibly partial) run and index it when complete."""
+    tool_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    fixture = build_fixture(run, pair, today, tool_sha)
+    try:
+        path = write_fixture(fixture, red, key, secret, today)
+    except (RuntimeError, OSError) as exc:
+        print(f"FIXTURE NOT WRITTEN: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    print(f"recorded {path.relative_to(ORACLE_DIR.parent.parent.parent)}")
+    if run.sell_done:  # only a COMPLETE fixture is ever indexed
+        code = index_existing(path, key, secret)
+        if code:
+            return code
+    print("now run: pixi run oracle-manifest, then commit the fixture and manifest.")
+    return 0
 
 
 def main(
@@ -788,30 +1125,27 @@ def main(
     if not (key and secret):
         print("KRAKEN_API_KEY and KRAKEN_API_SECRET must be set for --live.", file=sys.stderr)
         return 2
-    if not live_confirmed(args.live, input_fn):
-        print("Phrase not confirmed: aborting, nothing was sent.", file=sys.stderr)
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    refusal = _live_refusal(t, args.pair, plan, today, input_fn)
+    if refusal:
+        print(f"REFUSED: {refusal}", file=sys.stderr)
         return 2
 
     red = Redactor()
-    today = datetime.now(UTC).strftime("%Y-%m-%d")
     failed = False
     try:
         run = run_live(t, args.pair, plan, red)
     except Exception as exc:  # noqa: BLE001
-        print(f"LIVE RUN FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
-        run, failed = getattr(exc, "run", None), True
-    if run is not None and run.steps:
-        tool_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-        path = write_fixture(
-            build_fixture(run, args.pair, today, tool_sha), red, key, secret, today
+        detail = (
+            "; ".join(scrub_text(e, red) for e in exc.errors) if isinstance(exc, ApiError) else ""
         )
-        print(f"recorded {path.relative_to(ORACLE_DIR.parent.parent.parent)}")
-        if run.sell_done:  # only a COMPLETE fixture is ever indexed
-            code = index_existing(path, key, secret)
-            if code:
-                return code
-        print("now run: pixi run oracle-manifest, then commit the fixture and manifest.")
-    return 1 if failed else 0
+        print(
+            f"LIVE RUN FAILED: {type(exc).__name__}{': ' + detail if detail else ''}",
+            file=sys.stderr,
+        )
+        run, failed = getattr(exc, "run", None), True
+    code = _finish(run, args.pair, today, key, secret, red) if run is not None and run.steps else 0
+    return 1 if failed else code
 
 
 if __name__ == "__main__":

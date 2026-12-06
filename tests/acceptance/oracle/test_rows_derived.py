@@ -147,7 +147,7 @@ def test_d3_ticker_fixture_to_prices() -> None:
 # Owner-recorded live private fixture (tools/record_private.py TOOL_VERSION 3, 2026-12-05).
 # txids are TXID-n placeholders (relations kept). The file is hashed in MANIFEST.sha256 too.
 C001_C002 = (
-    "kraken_c001_c002_2026-12-05",
+    "kraken-private-c001-c002-2026-12-05",
     "e5c5bd2037cc15d0e44de8666793f75d8a01f01443dfebbd074ddfe30b5843d6",
 )
 C001_C002_PATH = "fixtures/private/kraken_c001_c002_2026-12-05.json"

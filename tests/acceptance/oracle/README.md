@@ -89,7 +89,11 @@ fixture loaders that assert the pinned hashes, plus a replaying REST double).
   `fixtures/private/kraken_c001_c002_2026-12-05.json`, produced by `tools/record_private.py`
   (`pixi run oracle-record-private`; dry run by default, `--live` places real orders, owner
   keys only). It keeps only orders created by the run, with TXID-n placeholders and no
-  secrets or timestamps; its sha256 is pinned in the rows and in `MANIFEST.sha256`.
+  secrets or timestamps. It is indexed in `fixtures/INDEX.toml` (name
+  `kraken-private-c001-c002-2026-12-05`) by `record_private.py` itself: automatically after a
+  complete live run, or for an existing file with `--index-existing <fixture>`. The rows load
+  it by index name via `private_fixture()`; its sha256 is pinned in the rows and in
+  `MANIFEST.sha256`.
 
 P2 and P3 use hand-written QueryOrders / QueryTrades answers (they do not use the private fixture).
 Fields used and their quotes: order `vol` Q-KRK-ORDER-VOL-001, `vol_exec` Q-KRK-ORDER-VOLEXEC-001,

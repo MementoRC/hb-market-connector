@@ -66,13 +66,15 @@ def fixture(name: str, sha256: str) -> dict[str, Any]:
 
 
 def private_fixture(name: str, sha256: str) -> dict[str, Any]:
-    """Owner-recorded private fixture (fixtures/private/<name>.json) as parsed JSON.
+    """Owner-recorded private fixture, resolved by ``name`` through fixtures/INDEX.toml.
 
-    Pinned by ``sha256`` (also covered by MANIFEST.sha256). Only a complete recording by
-    tools/record_private.py is accepted.
+    The file must match the INDEX sha256 and the pinned ``sha256`` (also covered by
+    MANIFEST.sha256). Only a complete recording by tools/record_private.py is accepted.
     """
-    path = ORACLE_DIR / "fixtures" / "private" / f"{name}.json"
-    assert _sha256(path) == sha256, f"private fixture {name} hash mismatch"
+    index = tomllib.loads((ORACLE_DIR / "fixtures" / "INDEX.toml").read_text(encoding="utf-8"))
+    entry = next(e for e in index["fixture"] if e["name"] == name)
+    path = ORACLE_DIR / entry["file"]
+    assert _sha256(path) == sha256 == entry["sha256"], f"private fixture {name} hash mismatch"
     parsed: dict[str, Any] = json.loads(path.read_bytes())
     assert parsed["provenance"]["complete"] is True
     return parsed

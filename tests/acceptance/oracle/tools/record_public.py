@@ -18,14 +18,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 import tomllib
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlencode, urlparse
 
 ORACLE_DIR = Path(__file__).resolve().parents[1]
@@ -94,25 +98,78 @@ def check_response(raw: bytes, url: str) -> None:
         raise RuntimeError(f"response from {url} has no 'result'; nothing stored")
 
 
-def _esc(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
 CORE_KEYS = ("name", "url", "recorded_utc", "sha256", "file")
+BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def update_index(entry: dict[str, str], path: Path = INDEX_PATH) -> None:
-    entries: dict[str, dict[str, str]] = {}
-    if path.is_file():
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        entries = {e["name"]: e for e in data.get("fixture", [])}
-    entries[entry["name"]] = entry
-    parts = [HEADER]
-    for name in sorted(entries):
-        e = entries[name]
-        keys = [*CORE_KEYS, *(k for k in e if k not in CORE_KEYS)]  # unknown fields are kept
-        parts.append("\n[[fixture]]\n" + "".join(f'{k} = "{_esc(e[k])}"\n' for k in keys))
-    path.write_text("".join(parts), encoding="utf-8")
+def _toml_str(value: str) -> str:
+    escapes = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r", "\b": "\\b"}
+    escapes["\f"] = "\\f"
+    out = []
+    for ch in value:
+        if ch in escapes:
+            out.append(escapes[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def _toml_value(value: Any) -> str:  # noqa: ANN401
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    raise TypeError(f"cannot write {type(value).__name__} to INDEX.toml")
+
+
+def _toml_key(key: str) -> str:
+    return key if BARE_KEY_RE.fullmatch(key) else _toml_str(key)
+
+
+def _index_block(entry: dict[str, Any]) -> str:
+    """One INDEX.toml block: core keys first, then every other key of the entry."""
+    keys = [*CORE_KEYS, *(k for k in entry if k not in CORE_KEYS)]
+    return "\n[[fixture]]\n" + "".join(f"{_toml_key(k)} = {_toml_value(entry[k])}\n" for k in keys)
+
+
+def _replace_atomically(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def update_index(entry: dict[str, Any], path: Path = INDEX_PATH) -> None:
+    """Merge `entry` into the index: exclusive lock, re-read under it, temp file + os.replace.
+
+    On a name collision the incoming fields win and the existing extra fields are kept.
+    """
+    lock_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        entries: dict[str, dict[str, Any]] = {}
+        if path.is_file():
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            entries = {e["name"]: e for e in data.get("fixture", [])}
+        entries[entry["name"]] = {**entries.get(entry["name"], {}), **entry}
+        text = HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
+        _replace_atomically(path, text)
+    finally:
+        os.close(lock_fd)  # closing the descriptor releases the lock
 
 
 def record(name: str, url: str) -> dict[str, str]:

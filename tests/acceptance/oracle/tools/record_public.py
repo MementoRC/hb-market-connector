@@ -98,6 +98,9 @@ def _esc(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+CORE_KEYS = ("name", "url", "recorded_utc", "sha256", "file")
+
+
 def update_index(entry: dict[str, str], path: Path = INDEX_PATH) -> None:
     entries: dict[str, dict[str, str]] = {}
     if path.is_file():
@@ -107,14 +110,8 @@ def update_index(entry: dict[str, str], path: Path = INDEX_PATH) -> None:
     parts = [HEADER]
     for name in sorted(entries):
         e = entries[name]
-        parts.append(
-            "\n[[fixture]]\n"
-            f'name = "{_esc(e["name"])}"\n'
-            f'url = "{_esc(e["url"])}"\n'
-            f'recorded_utc = "{_esc(e["recorded_utc"])}"\n'
-            f'sha256 = "{_esc(e["sha256"])}"\n'
-            f'file = "{_esc(e["file"])}"\n'
-        )
+        keys = [*CORE_KEYS, *(k for k in e if k not in CORE_KEYS)]  # unknown fields are kept
+        parts.append("\n[[fixture]]\n" + "".join(f'{k} = "{_esc(e[k])}"\n' for k in keys))
     path.write_text("".join(parts), encoding="utf-8")
 
 

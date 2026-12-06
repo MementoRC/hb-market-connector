@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import time
+import tomllib
 import urllib.request
 import uuid
 from datetime import UTC, datetime
@@ -48,7 +49,15 @@ if TYPE_CHECKING:
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
 PRIVATE_DIR = FIXTURES_DIR / "private"
-TOOL_VERSION = "3"
+TOOL_VERSION = "4"
+INDEX_PATH = FIXTURES_DIR / "INDEX.toml"
+INDEX_HEADER = (
+    "# Recorded public fixtures (raw response bytes). Managed by tools/record_public.py.\n"
+    "# Fields: name, url, recorded_utc, sha256, file.\n"
+)
+INDEX_CORE_KEYS = ("name", "url", "recorded_utc", "sha256", "file")
+INDEX_SOURCE = "kraken private REST: AddOrder, QueryOrders, OpenOrders, CancelOrder"
+TXID_RE = re.compile(r"O[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{6}")
 CL_ORD_ID_CLOSE_ERROR = "EOrder:cl_ord_id is not supported on conditional close"
 HOST = "https://api.kraken.com"
 PUBLIC_PREFIX = "/0/public/"
@@ -660,6 +669,69 @@ def write_fixture(fixture: Json, red: Redactor, key: str, secret: str, today: st
     return path
 
 
+# --------------------------------------------------------------------------- index
+
+
+def _index_block(entry: dict[str, str]) -> str:
+    """One INDEX.toml block, in record_public's style: core keys first, unknown keys kept."""
+    keys = [*INDEX_CORE_KEYS, *(k for k in entry if k not in INDEX_CORE_KEYS)]
+
+    def esc(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+
+    return "\n[[fixture]]\n" + "".join(f'{k} = "{esc(entry[k])}"\n' for k in keys)
+
+
+def update_index(entry: dict[str, str], path: Path) -> None:
+    entries: dict[str, dict[str, str]] = {}
+    if path.is_file():
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        entries = {e["name"]: e for e in data.get("fixture", [])}
+    entries[entry["name"]] = entry
+    text = INDEX_HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
+    path.write_text(text, encoding="utf-8")
+
+
+def index_entry(path: Path, key: str, secret: str) -> dict[str, str]:
+    """Validate a recorded fixture and build its INDEX entry. Raises ValueError on refusal."""
+    resolved = path.resolve()
+    if resolved.parent != PRIVATE_DIR.resolve():
+        raise ValueError(f"refusing {path}: not directly inside {PRIVATE_DIR}")
+    raw = resolved.read_bytes()
+    text = raw.decode("utf-8")
+    provenance = json.loads(text).get("provenance", {})
+    if provenance.get("complete") is not True:
+        raise ValueError(f"refusing {path.name}: provenance.complete is not true")
+    if TXID_RE.search(text):
+        raise ValueError(f"refusing {path.name}: a real-looking txid is present")
+    if any(secret_value and secret_value in text for secret_value in (key, secret)):
+        raise ValueError(f"refusing {path.name}: a credential is present")
+    date = provenance["recorded_date"]
+    return {
+        "name": f"kraken-private-c001-c002-{date}",
+        "url": f"private:kraken-rest-private-c001-c002-{date}",
+        "recorded_utc": f"{date}T00:00:00Z",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "file": resolved.relative_to(ORACLE_DIR.resolve()).as_posix(),
+        "source": INDEX_SOURCE,
+        "tool": "tools/record_private.py",
+        "tool_version": str(provenance["tool_version"]),
+        "tool_sha256": str(provenance["tool_sha256"]),
+    }
+
+
+def index_existing(path: Path, key: str, secret: str) -> int:
+    """Register one fixture in INDEX.toml; the index is untouched unless every check passes."""
+    try:
+        entry = index_entry(path, key, secret)
+    except (ValueError, OSError, KeyError) as exc:
+        print(f"NOT INDEXED: {exc}", file=sys.stderr)
+        return 2
+    update_index(entry, INDEX_PATH)
+    print(f"indexed {entry['name']} in {INDEX_PATH.name}")
+    return 0
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -689,15 +761,22 @@ def main(
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--pair", required=True, help="REST altname, e.g. XBTUSD")
+    parser.add_argument("--pair", help="REST altname, e.g. XBTUSD (required unless indexing)")
     parser.add_argument(
         "--live", action="store_true", help="place REAL orders (also needs the typed phrase)"
     )
+    parser.add_argument(
+        "--index-existing",
+        metavar="PATH",
+        help="register an already recorded COMPLETE fixture in INDEX.toml (no network)",
+    )
     args = parser.parse_args(argv)
-    if not PAIR_RE.match(args.pair):
-        parser.error("--pair must be a REST altname like XBTUSD")
     env = os.environ if env is None else env
     key, secret = env.get("KRAKEN_API_KEY", ""), env.get("KRAKEN_API_SECRET", "")
+    if args.index_existing:
+        return index_existing(Path(args.index_existing), key, secret)
+    if not args.pair or not PAIR_RE.match(args.pair):
+        parser.error("--pair must be a REST altname like XBTUSD")
 
     t = transport or Transport(key or None, secret or None)
     plan = build_plan(t, args.pair)
@@ -727,6 +806,10 @@ def main(
             build_fixture(run, args.pair, today, tool_sha), red, key, secret, today
         )
         print(f"recorded {path.relative_to(ORACLE_DIR.parent.parent.parent)}")
+        if run.sell_done:  # only a COMPLETE fixture is ever indexed
+            code = index_existing(path, key, secret)
+            if code:
+                return code
         print("now run: pixi run oracle-manifest, then commit the fixture and manifest.")
     return 1 if failed else 0
 

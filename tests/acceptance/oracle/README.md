@@ -99,7 +99,9 @@ fixture loaders that assert the pinned hashes, plus a replaying REST double).
   emitting tool by `tool_version` and `tool_sha256` (plus the commit), so the emitter can be
   recovered from git history. This fixture was emitted by `record_private.py` v3 at commit
   `6b7529dd` (tool_sha256 `6453c3785722...`); the repo's recorder is now a later version.
-  Check with `git show 6b7529dd:tests/acceptance/oracle/tools/record_private.py | sha256sum`.
+  VERIFIED from git history on 2026-12-06: `git show
+  6b7529dd:tests/acceptance/oracle/tools/record_private.py | sha256sum` gives the full
+  `6453c3785722bba28fc2cbcd1d3b6e801758632ceb64bc9dd2fe1550b48fe3bb`.
 - D7 scope (acknowledged): the connector has no conditional-close support in `place_order`, so
   D7's connector half only pins that a `cl_ord_id` body carries no `close[...]` key; the live
   fixture half carries the claim (OD-006).

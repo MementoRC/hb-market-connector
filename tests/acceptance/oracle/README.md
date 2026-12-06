@@ -85,7 +85,13 @@ fixture loaders that assert the pinned hashes, plus a replaying REST double).
 - property (`test_rows_property.py`): P1 WS v1 book follows the documented update rule, P2 fill
   volumes and quote amounts match the fills, P3 status transitions follow the documented order model.
 
-P2 and P3 use hand-written QueryOrders / QueryTrades answers (there is no private fixture).
+- D4-D7 (OD-006, OD-007) use the owner-recorded private fixture
+  `fixtures/private/kraken_c001_c002_2026-12-05.json`, produced by `tools/record_private.py`
+  (`pixi run oracle-record-private`; dry run by default, `--live` places real orders, owner
+  keys only). It keeps only orders created by the run, with TXID-n placeholders and no
+  secrets or timestamps; its sha256 is pinned in the rows and in `MANIFEST.sha256`.
+
+P2 and P3 use hand-written QueryOrders / QueryTrades answers (they do not use the private fixture).
 Fields used and their quotes: order `vol` Q-KRK-ORDER-VOL-001, `vol_exec` Q-KRK-ORDER-VOLEXEC-001,
 `trades` Q-KRK-ORDER-TRADES-001, `status` Q-KRK-ORDER-STATUS-001..005; trade `ordertxid`
 Q-KRK-TRADE-ORDERTXID-001, `price` Q-KRK-TRADE-PRICE-001, `cost` Q-KRK-TRADE-COST-001, `vol`

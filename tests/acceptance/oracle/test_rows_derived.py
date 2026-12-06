@@ -162,9 +162,10 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     "TXID-1") and ``findings.C-001_released_close_refid_equals_entry_txid``.
     The released close is tracked by its ``refid`` = the entry txid (OD-006). Fixture level:
     the close's refid equals the entry txid and the close has no ``descr.close``. Connector
-    level: the recorded open-orders reply (userref re-encoded to a link userref of group 5
-    leg 0) is listed as ONE leg 1 of that group whose venue order id is the close txid; the
-    same reply with ``refid`` removed (no entry listed, no other closer) stays leg 0.
+    level: the recorded open-orders reply (userref replaced by a valid link userref) is
+    listed as ONE leg, of the same group as the control but with a different link tag, whose
+    venue order id is the close txid; the same reply with ``refid`` removed (no entry listed,
+    no other closer) keeps the order's own userref as its tag. No codec decode is used.
     """
     from market_connector.exchanges.kraken.linked_order_codec import KrakenUserrefLinkCodec
 
@@ -177,23 +178,25 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     assert close_txid != entry_txid
     assert close["descr"]["close"] == ""
 
-    codec = KrakenUserrefLinkCodec()
-    group = 5
+    # The codec is used ONLY to build a valid input userref (entry slot of group 5); no
+    # expected value is read from it. The expectations below are plain comparisons.
+    entry_userref = KrakenUserrefLinkCodec().encode(5, 0)
 
     def _legs(refid: str | None) -> list[Any]:
         data = copy.deepcopy(reply)
         order = data["result"]["open"][close_txid]
-        order["userref"] = codec.encode(group, 0)
+        order["userref"] = entry_userref
         if refid is None:
             del order["refid"]
         gateway = make_gateway(replay({"open_orders": data}))
         return list(asyncio.run(gateway.list_open_legs("XBTUSD")))
 
-    (leg,) = _legs(entry_txid)
+    (control,) = _legs(None)  # no refid: an untouched order keeps its own userref as tag
+    assert control.link_tag == str(entry_userref)
+    (leg,) = _legs(entry_txid)  # OD-006: refid = the entry txid marks it a released close
     assert leg.venue_order_id == close_txid
-    assert codec.decode(int(leg.link_tag)) == (group, 1)
-    (control,) = _legs(None)
-    assert codec.decode(int(control.link_tag)) == (group, 0)
+    assert leg.link_tag != control.link_tag, "released close must get its own (leg) tag"
+    assert leg.group_id == control.group_id, "released close stays in the entry's group"
 
 
 def test_d5_negative_userref_echoed_as_int_and_inherited() -> None:

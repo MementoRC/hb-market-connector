@@ -6,6 +6,8 @@ import hashlib
 import importlib.util
 import json
 import tomllib
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +45,41 @@ CLOSES = {ENTRY: CLOSE, ENTRY_B: CLOSE_B}
 FLATTENS = (SELL, SELL_B)
 
 
+CLOSE_OF = {close: entry for entry, close in CLOSES.items()}
+FAKE_DEFAULTS: dict[str, Any] = {
+    "last_prices": ["100000.0"],  # one price per Ticker call (the last one repeats)
+    "probe_errors": None,  # error list for a validate probe (None: the live mutual-exclusion rule)
+    "close_errors": None,  # error list for the rejected cl_ord_id + close entry
+    "lose_reply": None,  # (n, exception): the n-th AddOrder is PLACED, then the reply is lost
+    "closes_visible": False,  # released closes show in OpenOrders without an entry query
+    "extra_entry_txid": None,  # the first live AddOrder reply carries a second txid
+    "cancel_count": 1,
+    "cancel_pending": False,
+    "close_fill": "0",  # volume the released close executed before it was cancelled
+    "entry_vol_exec": "0.0001",
+    "flatten_status": "closed",
+    "fail_query_txid": None,  # every QueryOrders of this txid raises
+    "fail_exc": None,  # raised instead of the injected ApiError
+    "fail_leak": "",  # text appended to the injected error (response data)
+    "extra_descr": None,  # extra keys added to every descr the exchange returns
+    "echo_userref_on_entry": True,
+    "close_has_userref": True,
+    "entry_open_polls": 0,  # QueryOrders answers "open" this many times per entry
+    "close_visible_after": 0,  # OpenOrders calls that do not yet show the released close
+    "close_refid": None,  # refid the released close carries (None: its entry txid)
+}
+
+
+def _api(method: str, errors: list[str]) -> Any:  # noqa: ANN401
+    return rp.ApiError(f"{method} returned error {errors!r}", list(errors))
+
+
 class FakeKraken:
     """Scripted transport mirroring the live rules: userref and cl_ord_id are mutually exclusive.
 
     `fail_on` makes the `fail_at`-th call to that private method raise. Live AddOrders get the
     txids ENTRY, SELL (cycle A) then ENTRY_B, SELL_B (cycle B); `validate=true` places nothing.
+    Further knobs are listed in FAKE_DEFAULTS.
     """
 
     def __init__(
@@ -56,10 +88,14 @@ class FakeKraken:
         fail_at: int = 1,
         probe_ok: bool = False,
         close_inherits_cl_ord_id: bool = True,
-        flatten_vol_exec: str = "0.0001",
+        flatten_vol_exec: str | None = None,
         reject_cl_ord_id_close: bool = True,
         cl_ord_id_close_error: str = CL_ORD_ID_CLOSE_ERROR,
+        **opts: Any,  # noqa: ANN401
     ) -> None:
+        unknown = set(opts) - set(FAKE_DEFAULTS)
+        assert not unknown, unknown
+        self.o: dict[str, Any] = {**FAKE_DEFAULTS, **opts}
         self.reject_cl_ord_id_close = reject_cl_ord_id_close
         self.cl_ord_id_close_error = cl_ord_id_close_error
         self.private_calls: list[tuple[str, dict[str, str]]] = []
@@ -74,18 +110,37 @@ class FakeKraken:
         self.sent: dict[str, dict[str, str]] = {}
         self.queried: set[str] = set()
         self.cancelled: set[str] = set()
+        self.entry_polls: dict[str, int] = {}
 
     def public(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         self.public_calls.append(method)
         if method == "AssetPairs":
             return {"XXBTZUSD": PAIR_INFO}
-        return {"XXBTZUSD": {"c": ["100000.0", "0.1"]}}
+        prices = self.o["last_prices"]
+        price = prices[min(self.public_calls.count("Ticker") - 1, len(prices) - 1)]
+        return {"XXBTZUSD": {"c": [price, "0.1"]}}
+
+    def _descr(self, base: dict[str, Any]) -> dict[str, Any]:
+        return {**base, **(self.o["extra_descr"] or {})}
+
+    def _maybe_fail(self, method: str, params: dict[str, str]) -> None:
+        by_call = self.fail_on == method and self.counts[method] == self.fail_at
+        by_txid = (
+            method == "QueryOrders"
+            and self.o["fail_query_txid"] is not None
+            and params.get("txid") == self.o["fail_query_txid"]
+        )
+        if not (by_call or by_txid):
+            return
+        if self.o["fail_exc"] is not None:
+            raise self.o["fail_exc"]
+        text = f"EGeneral:Injected {self.o['fail_leak']}".strip()
+        raise _api(method, [text])
 
     def private(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         self.private_calls.append((method, dict(params)))
         self.counts[method] = self.counts.get(method, 0) + 1
-        if self.fail_on == method and self.counts[method] == self.fail_at:
-            raise rp.ApiError(f"{method} returned error ['EGeneral:Injected']")
+        self._maybe_fail(method, params)
         if method == "AddOrder":
             return self._add_order(params)
         if method == "QueryOrders":
@@ -94,22 +149,33 @@ class FakeKraken:
             return {"open": self._open_orders()}
         if method == "CancelOrder":
             self.cancelled.add(params["txid"])
-            return {"count": 1}
+            out: dict[str, Any] = {"count": self.o["cancel_count"]}
+            if self.o["cancel_pending"]:
+                out["pending"] = True
+            return out
         raise AssertionError(method)
 
     def _add_order(self, params: dict[str, str]) -> dict[str, Any]:
         both = "userref" in params and "cl_ord_id" in params
         validate = params.get("validate") == "true"
+        if validate and self.o["probe_errors"] is not None:
+            raise _api("AddOrder", self.o["probe_errors"])
         if both and not (validate and self.probe_ok):
-            raise rp.ApiError(f"AddOrder returned error ['{EXCLUSIVE_ERROR}']")
+            raise _api("AddOrder", [EXCLUSIVE_ERROR])
         has_close = any(k.startswith("close[") for k in params)
         if "cl_ord_id" in params and has_close and self.reject_cl_ord_id_close:
-            raise rp.ApiError(f"AddOrder returned error ['{self.cl_ord_id_close_error}']")
+            raise _api("AddOrder", self.o["close_errors"] or [self.cl_ord_id_close_error])
         if validate:
-            return {"descr": {"order": "buy 0.00010000 XBTUSD @ market"}}
+            return {"descr": self._descr({"order": "buy 0.00010000 XBTUSD @ market"})}
         txid = self.live_txids.pop(0)
         self.sent[txid] = dict(params)
-        return {"descr": {"order": f"order {txid}"}, "txid": [txid]}
+        reply: dict[str, Any] = {"descr": self._descr({"order": f"order {txid}"}), "txid": [txid]}
+        if self.o["extra_entry_txid"] and txid == ENTRY:
+            reply["txid"].append(self.o["extra_entry_txid"])
+        lose = self.o["lose_reply"]
+        if lose is not None and self.counts["AddOrder"] == lose[0]:
+            raise lose[1]
+        return reply
 
     def _identity(self, entry: str) -> dict[str, Any]:
         sent = self.sent[entry]
@@ -121,18 +187,38 @@ class FakeKraken:
         return out
 
     def _query_orders(self, txid: str) -> dict[str, Any]:
-        self.queried.add(txid)
+        descr = self._descr({"pair": "XBTUSD", "type": "buy", "ordertype": "market"})
+        if txid in FLATTENS:
+            volume = self.sent[txid]["volume"]
+            return {
+                txid: {
+                    "status": self.o["flatten_status"],
+                    "vol": volume,
+                    "vol_exec": self.flatten_vol_exec or volume,
+                    "descr": descr,
+                }
+            }
+        if txid in CLOSE_OF:
+            fill = self.o["close_fill"]
+            filled = Decimal(fill) >= Decimal("0.0001")
+            status = "closed" if filled else ("canceled" if txid in self.cancelled else "open")
+            return {txid: {"status": status, "vol": "0.0001", "vol_exec": fill, "descr": descr}}
+        self.entry_polls[txid] = self.entry_polls.get(txid, 0) + 1
         info: dict[str, Any] = {
-            "status": "closed",
+            "status": "open" if self.entry_polls[txid] <= self.o["entry_open_polls"] else "closed",
             "vol": "0.0001",
-            "vol_exec": self.flatten_vol_exec if txid in FLATTENS else "0.0001",
+            "vol_exec": self.o["entry_vol_exec"],
             "opentm": 1.7e9,
             "fee": "0.04",
             "trades": ["TRADE-ID-1"],
-            "descr": {"pair": "XBTUSD", "type": "buy", "ordertype": "market"},
+            "descr": descr,
         }
+        if info["status"] == "closed":
+            self.queried.add(txid)
         if txid in CLOSES:
             info.update(self._identity(txid))
+            if not self.o["echo_userref_on_entry"]:
+                info.pop("userref", None)
         return {txid: info}
 
     def _open_orders(self) -> dict[str, Any]:
@@ -141,28 +227,40 @@ class FakeKraken:
                 "status": "open",
                 "refid": None,
                 "userref": 5,
-                "descr": {"pair": "ETHUSD"},
+                "descr": self._descr({"pair": "ETHUSD"}),
             }
         }
+        polls = self.counts.get("OpenOrders", 0)
         for entry, close in CLOSES.items():
-            if entry not in self.queried or close in self.cancelled:
+            placed = entry in (self.sent if self.o["closes_visible"] else self.queried)
+            if not placed or close in self.cancelled or polls <= self.o["close_visible_after"]:
                 continue
             identity = self._identity(entry)
             if not self.close_inherits_cl_ord_id:
                 identity.pop("cl_ord_id", None)
+            if not self.o["close_has_userref"]:
+                identity.pop("userref", None)
             open_orders[close] = {
                 "status": "open",
-                "refid": entry,
+                "refid": self.o["close_refid"] or entry,
                 "opentm": 1.7e9,
                 **identity,
-                "descr": {
-                    "pair": "XBTUSD",
-                    "type": "sell",
-                    "ordertype": "limit",
-                    "price": "150000.0",
-                },
+                "descr": self._descr(
+                    {"pair": "XBTUSD", "type": "sell", "ordertype": "limit", "price": "150000.0"}
+                ),
             }
         return open_orders
+
+
+def _ticking_clock(step: float) -> Any:  # noqa: ANN401
+    """A clock that advances `step` seconds per call, so poll timeouts expire without sleeping."""
+    state = {"now": 0.0}
+
+    def clock() -> float:
+        state["now"] += step
+        return state["now"]
+
+    return clock
 
 
 def _no_sleep(_: float) -> None:
@@ -473,12 +571,6 @@ def test_cycle_b_close_without_cl_ord_id_is_not_present_and_not_equal() -> None:
     assert findings["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] is True
 
 
-def test_unconfirmed_flatten_is_reported_false() -> None:
-    findings = _fixture(_accepting(flatten_vol_exec="0.00005"))["findings"]
-    assert findings["a_flatten_confirmed"] is False
-    assert findings["b_flatten_confirmed"] is False
-
-
 def test_failure_in_cycle_b_cleans_up_only_unsettled_orders_and_names_both_cycles(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -491,8 +583,8 @@ def test_failure_in_cycle_b_cleans_up_only_unsettled_orders_and_names_both_cycle
     assert FOREIGN not in cancels
     err = capsys.readouterr().err
     assert "flatten" in err
-    assert "-17" in err
-    assert "cl_ord_id" in err
+    assert ENTRY_B in err  # tracked state of THIS run (H7 replaces the generic userref text)
+    assert plan["cl_ord_id"] in err
 
 
 def test_failed_cancel_in_cycle_b_is_retried_by_cleanup_without_touching_cycle_a() -> None:
@@ -584,11 +676,11 @@ def test_ambiguous_cycle_b_entry_error_is_fatal_runs_cleanup_and_is_partial(
     with pytest.raises(rp.ApiError, match="EService:Unavailable") as excinfo:
         rp.run_live(fake, "XBTUSD", plan, red, sleep=_no_sleep)
     methods = [m for m, _ in fake.private_calls]
-    assert methods.count("OpenOrders") == 2  # cycle A poll + the cleanup scan
+    assert methods.count("OpenOrders") >= 2  # cycle A poll + the cleanup scan(s)
     assert all(m != "CancelAll" for m in methods)
     err = capsys.readouterr().err
     assert "DID NOT COMPLETE" in err
-    assert "-17" in err and "cl_ord_id" in err
+    assert plan["cl_ord_id"] in err  # the order may exist: name this run's cl_ord_id
     run = excinfo.value.run  # type: ignore[attr-defined]
     fixture = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
     assert fixture["provenance"]["complete"] is False
@@ -754,9 +846,9 @@ def test_live_run_registers_the_complete_fixture_in_the_index(
     assert (rp.ORACLE_DIR / entry["file"]).read_bytes() == path.read_bytes()
     assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     # record_public.update_index requires url and recorded_utc on EVERY entry, so both stay:
-    # url is a non-http marker; recorded_utc is derived (no invented time) from recorded_date.
+    # url is a non-http marker; recorded_utc is the date only (M9: no fabricated time).
     assert entry["url"].startswith("private:")
-    assert entry["recorded_utc"] == f"{provenance['recorded_date']}T00:00:00Z"
+    assert entry["recorded_utc"] == provenance["recorded_date"]
     assert entry["source"] == PRIVATE_SOURCE
     assert entry["tool"] == "tools/record_private.py"
     assert entry["tool_version"] == provenance["tool_version"]
@@ -800,7 +892,7 @@ def test_index_existing_registers_without_any_network_call(
     assert entry["name"] == "kraken-private-c001-c002-2026-12-05"
     assert entry["file"] == f"fixtures/private/{path.name}"
     assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
-    assert entry["recorded_utc"] == "2026-12-05T00:00:00Z"
+    assert entry["recorded_utc"] == "2026-12-05"
     assert entry["source"] == PRIVATE_SOURCE
     assert [e["name"] for e in _entries(index) if e["name"] in PUBLIC_NAMES] == PUBLIC_NAMES
 
@@ -917,6 +1009,445 @@ def test_public_index_rewrite_preserves_every_private_entry_field_and_public_ent
     assert after[before["name"]] == before  # every field, including the extras, unchanged
     assert [after[e["name"]] for e in public_before] == public_before
     assert after["kraken-ticker-ETHUSD"] == new_public
+
+
+# ------------------------------------------------ hardening (Codex + Sourcery review of #388)
+# Test names carry the review item: h = high (live safety), m = medium. Each item is red today
+# unless noted. Shared helpers first.
+
+EXTRA = "OGGGGG-77777-GGGGGG"
+SAFE_DESCR_KEYS = {"order", "close", "type", "ordertype", "pair", "price", "price2", "leverage"}
+
+
+def _abort(
+    fake: FakeKraken,
+    exc_type: type[BaseException] = Exception,
+    clock: Any = None,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
+    """Run live, expect `exc_type`, and return the plan (the cleanup has run by then)."""
+    plan = rp.build_plan(fake, "XBTUSD")
+    kwargs: dict[str, Any] = {"sleep": _no_sleep}
+    if clock is not None:
+        kwargs["clock"] = clock
+    with pytest.raises(exc_type):
+        rp.run_live(fake, "XBTUSD", plan, rp.Redactor(), **kwargs)
+    return plan
+
+
+def _cancels(fake: FakeKraken) -> list[str]:
+    return [p["txid"] for m, p in fake.private_calls if m == "CancelOrder"]
+
+
+def _sells(fake: FakeKraken) -> list[Decimal]:
+    return [Decimal(p["volume"]) for p in _adds(fake) if p.get("type") == "sell"]
+
+
+def _live_main_args() -> list[str]:
+    return ["--pair", "XBTUSD", "--live"]
+
+
+# H1: every order is tracked BEFORE it is sent; a lost reply is found again by userref/cl_ord_id
+
+
+def test_h1_reply_lost_after_accept_cycle_a_close_is_found_by_userref() -> None:
+    fake = FakeKraken(closes_visible=True, lose_reply=(2, TimeoutError("timed out")))
+    _abort(fake, TimeoutError)
+    assert CLOSE in _cancels(fake)
+    assert FOREIGN not in _cancels(fake)  # userref 5 is not this run's
+
+
+def test_h1_reply_lost_after_accept_cycle_b_close_is_found_by_cl_ord_id() -> None:
+    fake = _accepting(closes_visible=True, lose_reply=(4, ConnectionError("connection lost")))
+    _abort(fake, ConnectionError)
+    assert CLOSE_B in _cancels(fake)
+    assert FOREIGN not in _cancels(fake)
+
+
+def test_h1_keyboard_interrupt_after_send_still_cleans_up_by_userref() -> None:
+    fake = FakeKraken(closes_visible=True, lose_reply=(2, KeyboardInterrupt()))
+    _abort(fake, KeyboardInterrupt)
+    assert CLOSE in _cancels(fake)
+
+
+def test_h1_all_txids_of_an_add_order_reply_are_tracked_and_cancelled() -> None:
+    fake = FakeKraken(extra_entry_txid=EXTRA, fail_on="QueryOrders")
+    _abort(fake, rp.ApiError)
+    assert {ENTRY, EXTRA} <= set(_cancels(fake))
+
+
+# H2: cancel known orders first, then rescan, cancel what the rescan found, rescan to confirm
+
+
+def test_h2_cleanup_cancels_known_then_rescans_then_cancels_released_then_rescans() -> None:
+    fake = FakeKraken(closes_visible=True, fail_on="QueryOrders")
+    _abort(fake, rp.ApiError)
+    first_query = next(i for i, (m, _) in enumerate(fake.private_calls) if m == "QueryOrders")
+    tail = [(m, p.get("txid")) for m, p in fake.private_calls[first_query + 1 :]]
+    assert tail == [
+        ("CancelOrder", ENTRY),
+        ("OpenOrders", None),
+        ("CancelOrder", CLOSE),
+        ("OpenOrders", None),
+    ]
+
+
+# H3 + H4: honour CancelOrder count/pending; flatten only the residual from QueryOrders vol_exec
+
+
+@pytest.mark.parametrize(
+    ("cancel_count", "pending", "entry_exec", "close_fill", "expected_sells"),
+    [
+        (0, False, "0.0001", "0.0001", []),  # the close filled: nothing to sell
+        (0, False, "0.0001", "0.00004", ["0.00006"]),
+        (1, True, "0.0001", "0.00004", ["0.00006"]),  # cancel pending: re-query, then residual
+        (1, True, "0.00008", "0.00005", ["0.00003"]),
+    ],
+    ids=["close-filled", "count-0-partial", "pending-partial", "pending-short-entry"],
+)
+def test_h3_flatten_only_the_residual_and_never_open_a_short(
+    cancel_count: int,
+    pending: bool,
+    entry_exec: str,
+    close_fill: str,
+    expected_sells: list[str],
+) -> None:
+    fake = FakeKraken(
+        cancel_count=cancel_count,
+        cancel_pending=pending,
+        entry_vol_exec=entry_exec,
+        close_fill=close_fill,
+    )
+    _fixture(fake)
+    assert _sells(fake) == [Decimal(v) for v in expected_sells]
+    assert sum(_sells(fake)) <= Decimal(entry_exec) - Decimal(close_fill)
+
+
+def test_h4_flatten_volume_is_the_executed_entry_volume_not_the_planned_one() -> None:
+    fake = FakeKraken(entry_vol_exec="0.00008")
+    _fixture(fake)
+    assert _sells(fake) == [Decimal("0.00008")]
+
+
+# H5: a flatten is settled only once QueryOrders confirms closed AND vol_exec == vol
+
+
+def test_h5_open_flatten_stays_tracked_and_cleanup_cancels_it() -> None:
+    fake = FakeKraken(flatten_status="open", flatten_vol_exec="0.00005")
+    _abort(fake, RuntimeError, clock=_ticking_clock(10.0))
+    assert SELL in _cancels(fake)
+
+
+def test_h5_closed_but_underfilled_flatten_is_not_confirmed() -> None:
+    fake = FakeKraken(flatten_vol_exec="0.00005")
+    _abort(fake, RuntimeError, clock=_ticking_clock(10.0))
+
+
+def test_h5_failed_confirming_query_keeps_the_flatten_unsettled() -> None:
+    fake = FakeKraken(fail_query_txid=SELL)
+    _abort(fake, rp.ApiError)
+    assert SELL in _cancels(fake)
+
+
+# H6: notional cap and price drift
+
+
+def test_h6_limits_are_module_constants() -> None:
+    assert rp.MAX_NOTIONAL_USD == 10
+    assert rp.MAX_PRICE_DRIFT_PCT == 2
+
+
+def test_h6_planned_notional_over_the_cap_refuses_live_and_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(last_prices=["100001.0"])  # 0.0001 * 100001 = 10.0001 > 10
+    assert _live_main(fake) != 0
+    assert fake.private_calls == []
+
+
+def test_h6_price_drift_after_the_confirmation_aborts_before_any_private_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(last_prices=["100000.0", "103000.0"])  # +3% > 2%
+    tickers_at_confirmation: list[int] = []
+
+    def confirm(_: str) -> str:
+        tickers_at_confirmation.append(fake.public_calls.count("Ticker"))
+        return "RECORD LIVE"
+
+    code = _cli(_live_main_args(), transport=fake, input_fn=confirm, env=LIVE_ENV)
+    assert code != 0
+    assert tickers_at_confirmation == [1]
+    assert fake.public_calls.count("Ticker") == 2  # re-fetched AFTER the confirmation
+    assert fake.private_calls == []
+
+
+def test_h6_drift_within_the_limit_proceeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    fake = FakeKraken(last_prices=["100000.0", "101000.0"])  # +1%
+    assert _live_main(fake) == 0
+    assert fake.public_calls.count("Ticker") == 2
+
+
+# H7: the abort instructions come from tracked state
+
+
+def test_h7_instructions_name_this_runs_orders_and_the_exact_residual(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = _accepting(fail_query_txid=SELL_B, entry_vol_exec="0.00008")
+    plan = _abort(fake, rp.ApiError)
+    err = capsys.readouterr().err
+    assert "DID NOT COMPLETE" in err
+    assert ENTRY_B in err or SELL_B in err
+    assert plan["cl_ord_id"] in err
+    assert "0.00008" in err
+    assert "0.0001" not in err  # never the planned volume when the residual is known
+    assert ENTRY not in err and SELL not in err  # cycle A is flat: do not tell the user to sell
+    assert "userref -17" not in err
+    assert "cancel any order" not in err.lower()
+
+
+# H8 + M1: only the exact, sole error is tolerated
+
+
+@pytest.mark.parametrize(
+    ("errors", "tolerated"),
+    [
+        ([CL_ORD_ID_CLOSE_ERROR], True),
+        ([CL_ORD_ID_CLOSE_ERROR, "EService:Busy"], False),
+        ([f"{CL_ORD_ID_CLOSE_ERROR} (retry later)"], False),
+        ([f"wrapped[{CL_ORD_ID_CLOSE_ERROR}]"], False),
+        (["EService:Unavailable"], False),
+        ([], False),
+    ],
+)
+def test_h8_only_one_exactly_equal_error_is_the_tolerated_rejection(
+    errors: list[str], tolerated: bool
+) -> None:
+    assert rp.cl_ord_id_close_rejected(errors) is tolerated
+
+
+def test_h8_extra_errors_next_to_the_rejection_make_the_b_entry_fatal() -> None:
+    fake = FakeKraken(close_errors=[CL_ORD_ID_CLOSE_ERROR, "EService:Busy"])
+    _abort(fake, rp.ApiError)
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        ["EService:Unavailable"],
+        [EXCLUSIVE_ERROR, "EService:Busy"],
+        [f"wrapped {EXCLUSIVE_ERROR}"],
+        ["EGeneral:Invalid arguments:userref cl_ord_id"],
+    ],
+)
+def test_m1_any_other_probe_error_aborts_before_any_real_order(errors: list[str]) -> None:
+    fake = FakeKraken(probe_errors=errors)
+    _abort(fake, rp.ApiError)
+    assert [p for p in _adds(fake) if p.get("validate") != "true"] == []
+
+
+# M2 + M3: redaction and failure output
+
+
+def test_m2_descr_fields_are_whitelisted() -> None:
+    fixture = _fixture(_accepting(extra_descr={"misc": "ACCT-SECRET-123", "account": "acct-9"}))
+    text = json.dumps(fixture)
+    assert "ACCT-SECRET-123" not in text and "acct-9" not in text
+    descrs: list[dict[str, Any]] = []
+    for s in fixture["steps"]:
+        result = s["response"]["result"]
+        if s["endpoint"] == "AddOrder":
+            descrs.append(result.get("descr", {}))
+        elif s["endpoint"] == "QueryOrders":
+            descrs += [o.get("descr", {}) for o in result.values()]
+        elif s["endpoint"] == "OpenOrders":
+            descrs += [o.get("descr", {}) for o in result["open"].values()]
+    assert descrs
+    for descr in descrs:
+        assert set(descr) <= SAFE_DESCR_KEYS
+
+
+def test_m2_error_strings_are_scrubbed_of_txid_and_credential_like_tokens() -> None:
+    fake = FakeKraken()
+    plan = rp.build_plan(fake, "XBTUSD")
+    run = rp.Run(fake, "XBTUSD", plan, rp.Redactor())
+    leak = f"EGeneral:oops {FOREIGN} {SECRET} {KEY}"
+    run.steps.append(
+        {
+            "step": "probe_add_order",
+            "endpoint": "AddOrder",
+            "_request": {},
+            "_result": {},
+            "_error": [leak],
+        }
+    )
+    text = json.dumps(rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64))
+    for token in (FOREIGN, SECRET, KEY):
+        assert token not in text
+    assert "EGeneral:oops" in text
+
+
+@pytest.mark.parametrize("kind", ["api-error", "plain-exception"])
+def test_m3_failure_output_never_prints_raw_exception_text(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    leak = f"{FOREIGN} {SECRET} {KEY}"
+    if kind == "api-error":
+        fake = FakeKraken(fail_on="QueryOrders", fail_leak=leak)
+    else:
+        fake = FakeKraken(fail_on="QueryOrders", fail_exc=RuntimeError(f"bad response {leak}"))
+    assert _live_main(fake) != 0
+    captured = capsys.readouterr()
+    for token in (FOREIGN, SECRET, KEY):
+        assert token not in captured.out + captured.err
+    assert "LIVE RUN FAILED" in captured.err
+
+
+# M4: missing userref means "unknown" (None), never a comparison of None == None
+
+
+def test_m4_close_without_userref_makes_inherit_and_echo_findings_none() -> None:
+    findings = _fixture(FakeKraken(close_has_userref=False))["findings"]
+    assert findings["C-001_released_close_inherits_userref"] is None
+    assert findings["C-002_negative_userref_echoed_in_open_orders"] is None
+
+
+def test_m4_entry_and_close_without_userref_is_not_an_inherited_userref() -> None:
+    fake = FakeKraken(echo_userref_on_entry=False, close_has_userref=False)
+    findings = _fixture(fake)["findings"]
+    assert findings["entry_userref_echoed_in_query_orders"] is None
+    assert findings["C-001_released_close_inherits_userref"] is None
+
+
+def test_m4_entry_without_userref_makes_inheritance_unknown() -> None:
+    findings = _fixture(FakeKraken(echo_userref_on_entry=False))["findings"]
+    assert findings["C-001_released_close_inherits_userref"] is None
+
+
+# M5 + M6: distinct poll steps; a released close with another refid is still found
+
+
+def test_m5_every_poll_is_a_distinct_step() -> None:
+    fixture = _fixture(FakeKraken(entry_open_polls=2, close_visible_after=2))
+    names = [s["step"] for s in fixture["steps"]]
+    assert len(names) == len(set(names))
+    assert len([n for n in names if n.startswith("a_poll_open_orders")]) == 3
+    assert len([n for n in names if n.startswith("a_entry_query_orders")]) == 3
+
+
+def test_m6_released_close_with_a_different_refid_is_found_by_userref_and_side() -> None:
+    fake = FakeKraken(close_refid="OREFID-00000-REFIDX")
+    plan = rp.build_plan(fake, "XBTUSD")
+    red = rp.Redactor()
+    run = rp.run_live(fake, "XBTUSD", plan, red, sleep=_no_sleep, clock=_ticking_clock(10.0))
+    assert CLOSE in _cancels(fake)
+    findings = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)["findings"]
+    assert findings["C-001_released_close_refid_equals_entry_txid"] is False
+
+
+# M7: never overwrite an existing, different fixture
+
+
+def test_m7_write_fixture_refuses_to_overwrite_a_different_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    original = path.read_bytes()
+    run, red = _live(_accepting())  # a new run: another cl_ord_id, so different bytes
+    other = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
+    with pytest.raises((RuntimeError, FileExistsError, ValueError)):
+        rp.write_fixture(other, red, KEY, SECRET, "2026-12-05")
+    assert path.read_bytes() == original
+
+
+def test_m7_write_fixture_accepts_identical_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox(tmp_path, monkeypatch)
+    run, red = _live(_accepting())
+    fixture = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
+    first = rp.write_fixture(fixture, red, KEY, SECRET, "2026-12-05")
+    before = first.read_bytes()
+    assert rp.write_fixture(fixture, red, KEY, SECRET, "2026-12-05") == first
+    assert first.read_bytes() == before
+
+
+def test_m7_live_run_exits_nonzero_and_changes_nothing_when_the_path_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    existing = rp.PRIVATE_DIR / f"kraken_c001_c002_{today}.json"
+    existing.write_bytes(b"{}\n")
+    assert _live_main(FakeKraken()) != 0
+    assert existing.read_bytes() == b"{}\n"
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+# M8 + M9: --index-existing validation
+
+
+def _rewrite(path: Path, mutate: Any) -> None:  # noqa: ANN401
+    data = json.loads(path.read_bytes())
+    mutate(data)
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def test_m8_index_existing_refuses_txids_that_are_not_placeholders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+
+    def mutate(data: dict[str, Any]) -> None:
+        step = next(s for s in data["steps"] if s["step"] == "a_entry_add_order")
+        step["response"]["result"]["txid"][0] = "not-a-placeholder"
+
+    _rewrite(path, mutate)
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env={}) != 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+def test_m8_index_existing_refuses_a_fixture_without_the_redaction_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    _rewrite(path, lambda data: data["provenance"].pop("redaction"))
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env={}) != 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+@pytest.mark.parametrize("bad_date", ['2026-12-05\nname = "x"', "2026-12-05\r", "2026-12-05\x07"])
+def test_m9_index_existing_refuses_control_characters_in_recorded_date(
+    bad_date: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    _rewrite(path, lambda data: data["provenance"].__setitem__("recorded_date", bad_date))
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env={}) != 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+def test_m9_index_existing_refuses_control_characters_in_the_file_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    bad = path.with_name("kraken_c001_c002_2026-12-05\nx.json")
+    bad.write_bytes(path.read_bytes())
+    assert _cli(["--index-existing", str(bad)], transport=FakeKraken(), env={}) != 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
 
 
 def test_private_methods_are_allowlisted() -> None:

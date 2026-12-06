@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +63,7 @@ class FakeKraken:
         self.reject_cl_ord_id_close = reject_cl_ord_id_close
         self.cl_ord_id_close_error = cl_ord_id_close_error
         self.private_calls: list[tuple[str, dict[str, str]]] = []
+        self.public_calls: list[str] = []
         self.fail_on = fail_on
         self.fail_at = fail_at
         self.probe_ok = probe_ok
@@ -73,6 +76,7 @@ class FakeKraken:
         self.cancelled: set[str] = set()
 
     def public(self, method: str, params: dict[str, str]) -> dict[str, Any]:
+        self.public_calls.append(method)
         if method == "AssetPairs":
             return {"XXBTZUSD": PAIR_INFO}
         return {"XXBTZUSD": {"c": ["100000.0", "0.1"]}}
@@ -634,6 +638,257 @@ def test_redacted_open_orders_do_not_expose_other_open_order_count() -> None:
     open_steps = [s for s in fixture["steps"] if s["endpoint"] == "OpenOrders"]
     assert open_steps
     assert "other_open_orders_dropped" not in json.dumps(fixture)
+
+
+# ---------------------------------------------------------------- INDEX.toml registration
+
+PUBLIC_INDEX = """\
+# Recorded public fixtures (raw response bytes). Managed by tools/record_public.py.
+# Fields: name, url, recorded_utc, sha256, file.
+
+[[fixture]]
+name = "kraken-assetpairs-XBTUSDETHUSD"
+url = "https://api.kraken.com/0/public/AssetPairs?pair=XBTUSD%2CETHUSD"
+recorded_utc = "2026-12-03T23:08:00Z"
+sha256 = "d8cda3a2d1c00acc8647e07501df7fd5a946870c0b792ae3666e53541421cdec"
+file = "fixtures/kraken-assetpairs-XBTUSDETHUSD.json"
+
+[[fixture]]
+name = "kraken-depth-XBTUSD-10"
+url = "https://api.kraken.com/0/public/Depth?pair=XBTUSD&count=10"
+recorded_utc = "2026-12-03T23:07:54Z"
+sha256 = "0695661e2d78c37fe86d98ecfd2820243c245c36163b4439b16dfc9007987b85"
+file = "fixtures/kraken-depth-XBTUSD-10.json"
+
+[[fixture]]
+name = "kraken-ticker-XBTUSD"
+url = "https://api.kraken.com/0/public/Ticker?pair=XBTUSD"
+recorded_utc = "2026-12-03T23:07:47Z"
+sha256 = "db91d0ff319dc6d14ec043455fc5dc44479775562e4c72d659895f5a8c6f02ae"
+file = "fixtures/kraken-ticker-XBTUSD.json"
+"""
+PUBLIC_NAMES = [
+    "kraken-assetpairs-XBTUSDETHUSD",
+    "kraken-depth-XBTUSD-10",
+    "kraken-ticker-XBTUSD",
+]
+PRIVATE_SOURCE = "kraken private REST: AddOrder, QueryOrders, OpenOrders, CancelOrder"
+LIVE_ENV = {"KRAKEN_API_KEY": KEY, "KRAKEN_API_SECRET": SECRET}
+RECORD_PUBLIC = Path(__file__).resolve().parent / "tools" / "record_public.py"
+
+
+def _sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A throw-away oracle tree with a copy of the public INDEX.toml; returns the INDEX path.
+
+    The recorder must locate the index through the module constant ``INDEX_PATH`` (like
+    record_public.py) and the ``file`` field relative to ``ORACLE_DIR``.
+    """
+    oracle = tmp_path / "a" / "b" / "oracle"
+    (oracle / "fixtures" / "private").mkdir(parents=True)
+    index = oracle / "fixtures" / "INDEX.toml"
+    index.write_text(PUBLIC_INDEX, encoding="utf-8")
+    monkeypatch.setattr(rp, "ORACLE_DIR", oracle)
+    monkeypatch.setattr(rp, "FIXTURES_DIR", oracle / "fixtures")
+    monkeypatch.setattr(rp, "PRIVATE_DIR", oracle / "fixtures" / "private")
+    monkeypatch.setattr(rp, "INDEX_PATH", index, raising=False)  # new constant to be added
+    return index
+
+
+def _cli(argv: list[str], **kwargs: Any) -> int:  # noqa: ANN401
+    try:
+        return int(rp.main(argv, **kwargs))
+    except SystemExit as exc:  # argparse errors exit with 2
+        return exc.code if isinstance(exc.code, int) else 1
+
+
+def _live_main(fake: FakeKraken) -> int:
+    return _cli(
+        ["--pair", "XBTUSD", "--live"],
+        transport=fake,
+        input_fn=lambda _: "RECORD LIVE",
+        env=LIVE_ENV,
+    )
+
+
+def _entries(index: Path) -> list[dict[str, str]]:
+    return list(tomllib.loads(index.read_text(encoding="utf-8")).get("fixture", []))
+
+
+def _private_entries(index: Path) -> list[dict[str, str]]:
+    return [e for e in _entries(index) if e["name"].startswith("kraken-private-")]
+
+
+def _written(private_dir: Path, partial: bool = False) -> Path:
+    (path,) = [p for p in private_dir.glob("*.json") if p.stem.endswith("_partial") == partial]
+    return path
+
+
+def _recorded_complete_fixture() -> Path:
+    """Write a complete private fixture into the (sandboxed) PRIVATE_DIR, no INDEX touched."""
+    run, red = _live(_accepting())
+    fixture = rp.build_fixture(run, "XBTUSD", "2026-12-05", "0" * 64)
+    return rp.write_fixture(fixture, red, KEY, SECRET, "2026-12-05")
+
+
+def _recorded_partial_fixture() -> Path:
+    fake = _accepting(fail_on="QueryOrders", fail_at=3)
+    red = rp.Redactor()
+    plan = rp.build_plan(fake, "XBTUSD")
+    with pytest.raises(rp.ApiError) as excinfo:
+        rp.run_live(fake, "XBTUSD", plan, red, sleep=_no_sleep)
+    fixture = rp.build_fixture(excinfo.value.run, "XBTUSD", "2026-12-05", "0" * 64)  # type: ignore[attr-defined]
+    return rp.write_fixture(fixture, red, KEY, SECRET, "2026-12-05")
+
+
+def test_live_run_registers_the_complete_fixture_in_the_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    assert _live_main(FakeKraken()) == 0
+    path = _written(rp.PRIVATE_DIR)
+    provenance = json.loads(path.read_bytes())["provenance"]
+    assert provenance["complete"] is True
+    (entry,) = _private_entries(index)
+    assert entry["name"] == f"kraken-private-c001-c002-{provenance['recorded_date']}"
+    assert entry["file"] == f"fixtures/private/{path.name}"  # relative to ORACLE_DIR, as public
+    assert (rp.ORACLE_DIR / entry["file"]).read_bytes() == path.read_bytes()
+    assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    # record_public.update_index requires url and recorded_utc on EVERY entry, so both stay:
+    # url is a non-http marker; recorded_utc is derived (no invented time) from recorded_date.
+    assert entry["url"].startswith("private:")
+    assert entry["recorded_utc"] == f"{provenance['recorded_date']}T00:00:00Z"
+    assert entry["source"] == PRIVATE_SOURCE
+    assert entry["tool"] == "tools/record_private.py"
+    assert entry["tool_version"] == provenance["tool_version"]
+    assert entry["tool_sha256"] == provenance["tool_sha256"]
+
+
+def test_live_run_keeps_public_entries_byte_for_byte_and_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    assert _live_main(FakeKraken()) == 0
+    text = index.read_text(encoding="utf-8")
+    for block in PUBLIC_INDEX.split("\n[[fixture]]\n")[1:]:
+        assert "[[fixture]]\n" + block.rstrip("\n") + "\n" in text
+    names = [e["name"] for e in _entries(index) if e["name"] in PUBLIC_NAMES]
+    assert names == PUBLIC_NAMES
+
+
+def test_partial_run_is_never_indexed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    assert _live_main(_accepting(fail_on="QueryOrders", fail_at=3)) == 1
+    assert _written(rp.PRIVATE_DIR, partial=True).name.endswith("_partial.json")
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+def test_dry_run_never_touches_the_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    assert _cli(["--pair", "XBTUSD"], transport=FakeKraken(), env={}) == 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+def test_index_existing_registers_without_any_network_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    fake = FakeKraken()
+    assert _cli(["--index-existing", str(path)], transport=fake, env=LIVE_ENV) == 0
+    assert fake.public_calls == [] and fake.private_calls == []
+    (entry,) = _private_entries(index)
+    assert entry["name"] == "kraken-private-c001-c002-2026-12-05"
+    assert entry["file"] == f"fixtures/private/{path.name}"
+    assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert entry["recorded_utc"] == "2026-12-05T00:00:00Z"
+    assert entry["source"] == PRIVATE_SOURCE
+    assert [e["name"] for e in _entries(index) if e["name"] in PUBLIC_NAMES] == PUBLIC_NAMES
+
+
+def test_index_existing_is_idempotent_with_no_duplicate_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env={}) == 0
+    first = index.read_bytes()
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env={}) == 0
+    assert index.read_bytes() == first
+    assert len(_private_entries(index)) == 1
+    assert len(_entries(index)) == 4
+
+
+def test_index_existing_refuses_a_file_outside_fixtures_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    inside = _recorded_complete_fixture()
+    outside = rp.FIXTURES_DIR / inside.name
+    outside.write_bytes(inside.read_bytes())
+    elsewhere = tmp_path / inside.name
+    elsewhere.write_bytes(inside.read_bytes())
+    for candidate in (outside, elsewhere):
+        assert _cli(["--index-existing", str(candidate)], transport=FakeKraken(), env={}) != 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+def test_index_existing_refuses_an_incomplete_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    partial = _recorded_partial_fixture()
+    assert json.loads(partial.read_bytes())["provenance"]["complete"] is False
+    assert _cli(["--index-existing", str(partial)], transport=FakeKraken(), env={}) != 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+def test_index_existing_refuses_a_fixture_with_a_real_txid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    leaky = json.loads(path.read_bytes())
+    leaky["note"] = ENTRY  # a real-looking txid (OXXXXX-XXXXX-XXXXXX), not a TXID-n placeholder
+    path.write_text(json.dumps(leaky, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env={}) != 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+def test_index_existing_refuses_a_fixture_containing_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    leaky = json.loads(path.read_bytes())
+    leaky["note"] = SECRET
+    path.write_text(json.dumps(leaky, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env=LIVE_ENV) != 0
+    assert index.read_text(encoding="utf-8") == PUBLIC_INDEX
+
+
+def test_public_recorder_still_rewrites_the_index_with_a_private_entry_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _sandbox(tmp_path, monkeypatch)
+    path = _recorded_complete_fixture()
+    assert _cli(["--index-existing", str(path)], transport=FakeKraken(), env={}) == 0
+    (before,) = _private_entries(index)
+    pub_spec = importlib.util.spec_from_file_location("record_public_under_test", RECORD_PUBLIC)
+    assert pub_spec is not None and pub_spec.loader is not None
+    pub = importlib.util.module_from_spec(pub_spec)
+    pub_spec.loader.exec_module(pub)
+    new_public = {
+        "name": "kraken-ticker-ETHUSD",
+        "url": "https://api.kraken.com/0/public/Ticker?pair=ETHUSD",
+        "recorded_utc": "2026-12-06T00:00:00Z",
+        "sha256": "0" * 64,
+        "file": "fixtures/kraken-ticker-ETHUSD.json",
+    }
+    pub.update_index(new_public, index)  # must not raise on the private entry
+    after = {e["name"]: e for e in _entries(index)}
+    assert "kraken-ticker-ETHUSD" in after
+    assert after[before["name"]]["file"] == before["file"]
+    assert after[before["name"]]["sha256"] == before["sha256"]
 
 
 def test_private_methods_are_allowlisted() -> None:

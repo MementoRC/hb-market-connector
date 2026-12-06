@@ -251,7 +251,11 @@ def test_s3_closed_orders_do_not_use_deprecated_ofs() -> None:
 
 
 def test_s4a_userref_documented_as_int32() -> None:
-    """S4a | specified | Q-KRK-ADD-USERREF-001, Q-KRK-ADD-USERREF-003 (document check)."""
+    """S4a | specified | Q-KRK-ADD-USERREF-001, Q-KRK-ADD-USERREF-003 | owner decision OD-007.
+
+    Document check: userref is ``type: integer``, ``format: int32``. The doc does not say
+    that negative values are accepted; that is observed live (row D5) and kept by OD-007.
+    """
     quote("Q-KRK-ADD-USERREF-001")
     quote("Q-KRK-ADD-USERREF-003")
     block = spec_block(
@@ -263,11 +267,13 @@ def test_s4a_userref_documented_as_int32() -> None:
 
 
 def test_s4b_connector_generated_userrefs_are_int32() -> None:
-    """S4b | specified | Q-KRK-ADD-USERREF-003 (int32: -2**31 .. 2**31-1).
+    """S4b | specified | Q-KRK-ADD-USERREF-003 (int32: -2**31 .. 2**31-1) | OD-004, OD-007.
 
     Userrefs the connector generates itself (linked-order codec at its bounds, the per-order
-    counter including wrap-around) are all integers within int32. Owner decision OD-004: a
-    group id above the codec maximum raises ValueError (no wrap or clamp), checked at the end.
+    counter including wrap-around) are all integers within int32. OD-007 keeps negative
+    userrefs (undocumented by Kraken, accepted and echoed as int, live 2026-12-05, row D5):
+    the linked-order codec must emit negative values. Owner decision OD-004: a group id above
+    the codec maximum raises ValueError (no wrap or clamp), checked at the end.
     """
     from market_connector.exchanges.kraken.linked_order_codec import KrakenUserrefLinkCodec
 
@@ -285,8 +291,11 @@ def test_s4b_connector_generated_userrefs_are_int32() -> None:
         core._userref_counter = counter
         for n in range(3):
             core._assign_userref(f"cid-{counter}-{n}")
+    codec_values = list(values)
     values += list(core._userrefs.values())
     assert values
+    assert codec_values
+    assert all(v < 0 for v in codec_values), "OD-007: linked-order userrefs stay negative"
     for value in values:
         assert type(value) is int
         assert INT32_MIN <= value <= INT32_MAX, f"userref {value} outside int32"

@@ -94,6 +94,15 @@ fixture loaders that assert the pinned hashes, plus a replaying REST double).
   complete live run, or for an existing file with `--index-existing <fixture>`. The rows load
   it by index name via `private_fixture()`; its sha256 is pinned in the rows and in
   `MANIFEST.sha256`.
+- Private fixtures (convention, acknowledged by the owner 2026-12-06): a private fixture is
+  never re-recorded after the recorder is edited. Its provenance and its INDEX entry pin the
+  emitting tool by `tool_version` and `tool_sha256` (plus the commit), so the emitter can be
+  recovered from git history. This fixture was emitted by `record_private.py` v3 at commit
+  `6b7529dd` (tool_sha256 `6453c3785722...`); the repo's recorder is now a later version.
+  Check with `git show 6b7529dd:tests/acceptance/oracle/tools/record_private.py | sha256sum`.
+- D7 scope (acknowledged): the connector has no conditional-close support in `place_order`, so
+  D7's connector half only pins that a `cl_ord_id` body carries no `close[...]` key; the live
+  fixture half carries the claim (OD-006).
 
 P2 and P3 use hand-written QueryOrders / QueryTrades answers (they do not use the private fixture).
 Fields used and their quotes: order `vol` Q-KRK-ORDER-VOL-001, `vol_exec` Q-KRK-ORDER-VOLEXEC-001,

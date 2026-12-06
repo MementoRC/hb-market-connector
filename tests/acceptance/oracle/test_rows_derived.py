@@ -156,6 +156,9 @@ C001_C002_PATH = "fixtures/private/kraken_c001_c002_2026-12-05.json"
 def test_d4_released_close_refid_is_entry_txid() -> None:
     """D4 | derived | fixture kraken_c001_c002_2026-12-05 sha256 e5c5bd20...5843d6 | OD-006.
 
+    Acknowledged (owner, 2026-12-06): the fixture was emitted by record_private.py v3 at
+    commit 6b7529dd (tool_sha256 6453c378...); see README "Private fixtures".
+
     Source paths in fixtures/private/kraken_c001_c002_2026-12-05.json:
     ``steps[a_entry_add_order].response.result.txid[0]`` ("TXID-1", the entry),
     ``steps[a_poll_open_orders].response.result.open["TXID-2"].refid`` (the released close,
@@ -202,6 +205,9 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
 def test_d5_negative_userref_echoed_as_int_and_inherited() -> None:
     """D5 | derived | fixture kraken_c001_c002_2026-12-05 sha256 e5c5bd20...5843d6 | OD-007.
 
+    Acknowledged (owner, 2026-12-06): the fixture was emitted by record_private.py v3 at
+    commit 6b7529dd (tool_sha256 6453c378...); see README "Private fixtures".
+
     Source paths: ``provenance.userref`` (-17), ``steps[a_entry_add_order].request.userref``
     ("-17"), ``steps[a_entry_query_orders].response.result["TXID-1"].userref`` (-17, int),
     ``steps[a_poll_open_orders].response.result.open["TXID-2"].userref`` (-17, int) and
@@ -232,6 +238,9 @@ def test_d5_negative_userref_echoed_as_int_and_inherited() -> None:
 def test_d6_userref_and_cl_ord_id_mutually_exclusive_live() -> None:
     """D6 | derived | fixture kraken_c001_c002_2026-12-05 sha256 e5c5bd20...5843d6 | OD-007.
 
+    Acknowledged (owner, 2026-12-06): the fixture was emitted by record_private.py v3 at
+    commit 6b7529dd (tool_sha256 6453c378...); see README "Private fixtures".
+
     Source paths: ``steps[probe_add_order].request`` (carries both ``userref`` and
     ``cl_ord_id``, ``validate`` true), ``steps[probe_add_order].response.error[0]``
     ("EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"),
@@ -260,6 +269,12 @@ def test_d6_userref_and_cl_ord_id_mutually_exclusive_live() -> None:
 
 def test_d7_cl_ord_id_rejected_with_conditional_close() -> None:
     """D7 | derived | fixture kraken_c001_c002_2026-12-05 sha256 e5c5bd20...5843d6 | OD-006.
+
+    Acknowledged (owner, 2026-12-06): (1) the fixture was emitted by record_private.py v3 at
+    commit 6b7529dd (tool_sha256 6453c378...); see README "Private fixtures". (2) Scope: the
+    connector's place_order has no conditional-close parameter, so the connector half only
+    pins that a cl_ord_id body carries no close[...] key; the live fixture half carries the
+    claim (OD-006).
 
     Source paths: ``steps[b_entry_add_order].request`` (``cl_ord_id`` plus
     ``close[ordertype]`` / ``close[price]``), ``steps[b_entry_add_order].response.error[0]``

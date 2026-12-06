@@ -287,12 +287,21 @@ def test_s4b_connector_generated_userrefs_are_int32() -> None:
     from market_connector.hb_compat.event_bus import EventBus
 
     core = core_cls(make_gateway(replay({})), event_bus=EventBus(name="oracle-s4b"))
+    assigned: list[int] = []
     for counter in (0, 1, INT32_MAX - 2, INT32_MAX - 1, INT32_MAX):
         core._userref_counter = counter
         for n in range(3):
-            core._assign_userref(f"cid-{counter}-{n}")
+            cid = f"cid-{counter}-{n}"
+            core._assign_userref(cid)
+            # _assign_userref must really give THIS order a userref (not silently nothing).
+            assert cid in core._userrefs, f"no userref assigned for {cid}"
+            assigned.append(core._userrefs[cid])
+    assert len(assigned) == 15
+    for value in assigned:
+        assert type(value) is int
+        assert INT32_MIN <= value <= INT32_MAX, f"assigned userref {value} outside int32"
     codec_values = list(values)
-    values += list(core._userrefs.values())
+    values += assigned
     assert values
     assert codec_values
     assert all(v < 0 for v in codec_values), "OD-007: linked-order userrefs stay negative"

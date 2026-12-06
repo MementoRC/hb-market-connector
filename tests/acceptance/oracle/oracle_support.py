@@ -76,13 +76,34 @@ def private_fixture(name: str, sha256: str) -> dict[str, Any]:
     path = ORACLE_DIR / entry["file"]
     assert _sha256(path) == sha256 == entry["sha256"], f"private fixture {name} hash mismatch"
     parsed: dict[str, Any] = json.loads(path.read_bytes())
-    assert parsed["provenance"]["complete"] is True
+    provenance = parsed["provenance"]
+    assert provenance["complete"] is True
+    # The emitting tool must be the one the INDEX entry pins (same version and hash).
+    assert str(provenance["tool"]).endswith(entry["tool"]), "fixture tool != INDEX tool"
+    assert str(provenance["tool"]).endswith("tools/record_private.py")
+    assert provenance["tool_version"] == entry["tool_version"], "tool_version != INDEX"
+    assert provenance["tool_sha256"] == entry["tool_sha256"], "tool_sha256 != INDEX"
+    assert isinstance(parsed["steps"], list)
+    assert parsed["steps"], "private fixture has no steps"
+    for step in parsed["steps"]:
+        assert isinstance(step, dict)
+        assert {"step", "endpoint", "request", "response"} <= set(step)
+    assert isinstance(parsed["findings"], dict)
     return parsed
 
 
+def fixture_steps(parsed: dict[str, Any], step: str) -> list[dict[str, Any]]:
+    """ALL recorded steps named ``step`` or ``step_<n>`` (the recorder suffixes repeats)."""
+    pattern = re.compile(rf"^{re.escape(step)}(_\d+)?$")
+    found = [s for s in parsed["steps"] if pattern.match(s["step"])]
+    assert found, f"no step {step!r} in private fixture"
+    return found
+
+
 def fixture_step(parsed: dict[str, Any], step: str) -> dict[str, Any]:
-    """The recorded step named ``step`` of a private fixture."""
-    return next(s for s in parsed["steps"] if s["step"] == step)  # type: ignore[no-any-return]
+    """The single recorded step named exactly ``step`` of a private fixture."""
+    (found,) = [s for s in parsed["steps"] if s["step"] == step]
+    return found
 
 
 def spec_block(start_regex: str, end_regex: str) -> str:

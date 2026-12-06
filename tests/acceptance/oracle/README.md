@@ -102,6 +102,10 @@ fixture loaders that assert the pinned hashes, plus a replaying REST double).
   VERIFIED from git history on 2026-12-06: `git show
   6b7529dd:tests/acceptance/oracle/tools/record_private.py | sha256sum` gives the full
   `6453c3785722bba28fc2cbcd1d3b6e801758632ceb64bc9dd2fe1550b48fe3bb`.
+- Recorder safety: `userref` -17 is RESERVED for `record_private.py`; its cleanup cancels any
+  open order carrying that userref (to recover lost replies), so never use -17 elsewhere on
+  the recording account. Live runs are capped at `MAX_NOTIONAL_USD=10` and abort on a 2%
+  price drift check.
 - D7 scope (acknowledged): the connector has no conditional-close support in `place_order`, so
   D7's connector half only pins that a `cl_ord_id` body carries no `close[...]` key; the live
   fixture half carries the claim (OD-006).

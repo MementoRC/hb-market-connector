@@ -20,6 +20,7 @@ from market_connector.hb_compat.event_bus import EventBus
 from tests.acceptance.oracle.oracle_support import (
     fixture,
     fixture_step,
+    fixture_steps,
     make_gateway,
     private_fixture,
     quote,
@@ -167,17 +168,29 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     The released close is tracked by its ``refid`` = the entry txid (OD-006). Fixture level:
     the close's refid equals the entry txid and the close has no ``descr.close``. Connector
     level: the recorded open-orders reply (userref replaced by a valid link userref) is
-    listed as ONE leg, of the same group as the control but with a different link tag, whose
-    venue order id is the close txid; the same reply with ``refid`` removed (no entry listed,
-    no other closer) keeps the order's own userref as its tag. No codec decode is used.
+    listed as ONE leg of group "5" (the group of the input, as is the control's) whose venue
+    order id is the close txid and whose link tag is exactly the leg-1 tag of that group
+    (the entry is leg 0, its released close the next leg, OD-006); the same reply with
+    ``refid`` removed (no entry listed, no other closer) keeps the order's own userref as
+    its tag. No codec decode is used; the codec only builds the input and the leg-1 tag.
+    The poll evidence is searched over all ``a_poll_open_orders`` steps (``_2``, ``_3``...).
     """
     from market_connector.exchanges.kraken.linked_order_codec import KrakenUserrefLinkCodec
 
     raw = private_fixture(*C001_C002)
     assert raw["findings"]["C-001_released_close_refid_equals_entry_txid"] is True
     (entry_txid,) = fixture_step(raw, "a_entry_add_order")["response"]["result"]["txid"]
-    reply = fixture_step(raw, "a_poll_open_orders")["response"]
-    ((close_txid, close),) = reply["result"]["open"].items()
+    # Search ALL poll steps (the recorder suffixes repeats _2, _3); take the order whose
+    # refid is the entry txid, together with the poll reply that listed it.
+    matches = [
+        (step["response"], txid, order)
+        for step in fixture_steps(raw, "a_poll_open_orders")
+        for txid, order in step["response"]["result"]["open"].items()
+        if order.get("refid") == entry_txid
+    ]
+    assert matches, "no polled open order has refid == entry txid"
+    reply, close_txid, close = matches[0]
+    reply = {**reply, "result": {"open": {close_txid: close}}}
     assert close["refid"] == entry_txid
     assert close_txid != entry_txid
     assert close["descr"]["close"] == ""
@@ -199,8 +212,14 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     assert control.link_tag == str(entry_userref)
     (leg,) = _legs(entry_txid)  # OD-006: refid = the entry txid marks it a released close
     assert leg.venue_order_id == close_txid
-    assert leg.link_tag != control.link_tag, "released close must get its own (leg) tag"
-    assert leg.group_id == control.group_id, "released close stays in the entry's group"
+    # Concrete expectations. The entry userref was built as encode(5, 0): group 5, leg 0
+    # (the entry). OD-006 tracks a released close by refid as the entry's close, i.e. the
+    # next leg (leg 1) of the SAME group, so its tag is exactly encode(5, 1). Both group ids
+    # must be present (not None) and be group 5, the group of the input.
+    assert control.group_id == "5"
+    assert leg.group_id == "5"
+    assert leg.link_tag == str(KrakenUserrefLinkCodec().encode(5, 1))
+    assert leg.link_tag != control.link_tag
 
 
 def test_d5_negative_userref_echoed_as_int_and_inherited() -> None:
@@ -228,7 +247,13 @@ def test_d5_negative_userref_echoed_as_int_and_inherited() -> None:
     assert raw["provenance"]["userref"] == -17
     assert fixture_step(raw, "a_entry_add_order")["request"]["userref"] == "-17"
     entry = fixture_step(raw, "a_entry_query_orders")["response"]["result"]["TXID-1"]
-    close = fixture_step(raw, "a_poll_open_orders")["response"]["result"]["open"]["TXID-2"]
+    closes = [
+        step["response"]["result"]["open"]["TXID-2"]
+        for step in fixture_steps(raw, "a_poll_open_orders")
+        if "TXID-2" in step["response"]["result"]["open"]
+    ]
+    assert closes, "released close TXID-2 not found in any poll step"
+    close = closes[0]
     for name, order in (("entry", entry), ("close", close)):
         assert type(order["userref"]) is int, name
         assert order["userref"] == -17, name
@@ -254,6 +279,7 @@ def test_d6_userref_and_cl_ord_id_mutually_exclusive_live() -> None:
     probe = fixture_step(raw, "probe_add_order")
     assert raw["findings"]["userref_and_cl_ord_id_mutually_exclusive"] is True
     assert {"userref", "cl_ord_id"} <= set(probe["request"])
+    assert probe["request"]["validate"] == "true", "the probe must be validate-only"
     assert probe["response"]["error"] == [
         "EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"
     ]
@@ -293,7 +319,10 @@ def test_d7_cl_ord_id_rejected_with_conditional_close() -> None:
     step = fixture_step(raw, "b_entry_add_order")
     assert raw["findings"]["cl_ord_id_rejected_on_conditional_close"] is True
     assert "cl_ord_id" in step["request"]
-    assert any(key.startswith("close[") for key in step["request"])
+    close_keys = {key: value for key, value in step["request"].items() if key.startswith("close")}
+    assert set(close_keys) == {"close[ordertype]", "close[price]"}
+    assert close_keys["close[ordertype]"] == "limit"
+    assert Decimal(close_keys["close[price]"]) > 0
     assert step["response"]["error"] == ["EOrder:cl_ord_id is not supported on conditional close"]
     assert step["response"]["result"]["txid"] == []
     assert raw["findings"]["C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid"] is None

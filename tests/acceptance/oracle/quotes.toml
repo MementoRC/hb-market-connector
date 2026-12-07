@@ -337,3 +337,33 @@ id = "Q-KRK-ORDER-OPENTM-001"
 source = "kraken-openapi-spot-rest"
 text = "Unix timestamp of when order was placed"
 locator = "components.schemas (order info) opentm.description"
+
+[[quote]]
+id = "Q-KRK-TIME-001"
+source = "kraken-openapi-spot-rest"
+text = "Get the server's time."
+locator = "paths./public/Time.get.description"
+
+[[quote]]
+id = "Q-KRK-TIME-002"
+source = "kraken-openapi-spot-rest"
+text = "unixtime: description: Unix timestamp type: integer"
+locator = "components.schemas.time.properties.result.properties.unixtime"
+
+[[quote]]
+id = "Q-KRK-PAIR-ALIAS-001"
+source = "kraken-openapi-spot-rest"
+text = "XXBTZUSD: altname: XBTUSD wsname: XBT/USD"
+locator = "paths./public/AssetPairs.get.responses.200 example (pair key, altname, wsname)"
+
+[[quote]]
+id = "Q-KRK-PAIR-ALTNAME-001"
+source = "kraken-openapi-spot-rest"
+text = "altname: description: Alternate pair name"
+locator = "components.schemas.pairs.properties.altname"
+
+[[quote]]
+id = "Q-KRK-PAIR-WSNAME-001"
+source = "kraken-openapi-spot-rest"
+text = "wsname: description: WebSocket pair name (if available)"
+locator = "components.schemas.pairs.properties.wsname"

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
+import contextlib
 import hashlib
 import hmac
 import json
@@ -48,13 +48,25 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
+try:
+    import fcntl
+except ImportError:  # Windows: a lock file replaces flock
+    fcntl = None  # type: ignore[assignment]
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
 PRIVATE_DIR = FIXTURES_DIR / "private"
-TOOL_VERSION = "5"
+TOOL_VERSION = "6"
+LOCK_NAME = ".record_private.lock"
+LOCK_WAIT_S = 10.0
+MAX_CLEANUP_SCANS = 8
+CLEAN_SCANS_TO_STOP = 2
+CLEANUP_POLL_TIMEOUT_S = 30.0
+USD_QUOTES = frozenset({"ZUSD", "USD"})
+LOCK_BUSY = "another live recording holds the run lock"
 INDEX_PATH = FIXTURES_DIR / "INDEX.toml"
 INDEX_HEADER = (
     "# Recorded public fixtures (raw response bytes). Managed by tools/record_public.py.\n"
@@ -76,7 +88,9 @@ HOST = "https://api.kraken.com"
 PUBLIC_PREFIX = "/0/public/"
 PRIVATE_PREFIX = "/0/private/"
 ALLOWED_PUBLIC = frozenset({"AssetPairs", "Ticker"})
-ALLOWED_PRIVATE = frozenset({"AddOrder", "QueryOrders", "OpenOrders", "CancelOrder"})
+ALLOWED_PRIVATE = frozenset(
+    {"AddOrder", "QueryOrders", "OpenOrders", "ClosedOrders", "CancelOrder"}
+)
 LIVE_PHRASE = "RECORD LIVE"
 TEST_USERREF = -17
 CLOSE_MARKUP = Decimal("1.5")
@@ -102,9 +116,12 @@ Json = dict[str, Any]
 class ApiError(RuntimeError):
     """Kraken returned a non-empty error array (only the array is ever shown)."""
 
-    def __init__(self, message: str, errors: list[str] | None = None) -> None:
+    def __init__(
+        self, message: str, errors: list[str] | None = None, txids: list[str] | None = None
+    ) -> None:
         super().__init__(message)
         self.errors: list[str] = errors if errors is not None else [message]
+        self.txids: list[str] = list(txids or [])  # an error reply may still carry orders
 
 
 # --------------------------------------------------------------------------- transport
@@ -172,12 +189,24 @@ def _checked(raw: bytes, method: str) -> Json:
         body = json.loads(raw)
     except ValueError as exc:
         raise RuntimeError(f"non-JSON response from {method}") from exc
-    if not isinstance(body, dict) or "result" not in body and body.get("error") == []:
+    if not isinstance(body, dict):
         raise RuntimeError(f"unexpected response shape from {method}")
-    if body.get("error") != []:
-        raise ApiError(f"{method} returned error {body.get('error')!r}", list(body["error"]))
-    result: Json = body["result"]
+    error = body.get("error")
+    if not (isinstance(error, list) and all(isinstance(e, str) for e in error)):
+        raise RuntimeError(f"malformed error field in the response from {method}")
+    if error:
+        raise ApiError(f"{method} returned error {error!r}", list(error), _reply_txids(body))
+    result = body.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError(f"unexpected response shape from {method}")
     return result
+
+
+def _reply_txids(body: Json) -> list[str]:
+    """Txids an error reply still carries (the order may exist), strings only."""
+    result = body.get("result")
+    txids = result.get("txid") if isinstance(result, dict) else None
+    return [t for t in txids if isinstance(t, str)] if isinstance(txids, list) else []
 
 
 # --------------------------------------------------------------------------- redaction
@@ -186,8 +215,9 @@ def _checked(raw: bytes, method: str) -> Json:
 class Redactor:
     """Maps every real txid to a stable TXID-n placeholder, keeping relations."""
 
-    def __init__(self) -> None:
+    def __init__(self, secrets: list[str] | None = None) -> None:
         self._map: dict[str, str] = {}
+        self._secrets = sorted({s for s in (secrets or []) if s}, key=len, reverse=True)
 
     def txid(self, real: str) -> str:
         if real not in self._map:
@@ -198,6 +228,8 @@ class Redactor:
         return real in self._map
 
     def scrub(self, text: str) -> str:
+        for secret in self._secrets:
+            text = text.replace(secret, "<redacted>")
         for real, placeholder in self._map.items():
             text = text.replace(real, placeholder)
         return text
@@ -215,20 +247,31 @@ ORDER_KEEP = ("status", "reason", "userref", "cl_ord_id", "vol", "vol_exec", "of
 DESCR_KEEP = ("order", "close", "type", "ordertype", "pair", "price", "price2", "leverage")
 
 
+def scrub_value(value: Any, red: Redactor) -> Any:  # noqa: ANN401
+    """Scrub every string of a (possibly nested) JSON value."""
+    if isinstance(value, str):
+        return scrub_text(value, red)
+    if isinstance(value, list):
+        return [scrub_value(v, red) for v in value]
+    if isinstance(value, dict):
+        return {scrub_value(k, red): scrub_value(v, red) for k, v in value.items()}
+    return value
+
+
 def redact_descr(descr: Any, red: Redactor) -> Json:  # noqa: ANN401
-    """Whitelist of descr fields, with every string scrubbed."""
+    """Whitelist of descr fields, with every string scrubbed (recursively)."""
     if not isinstance(descr, dict):
         return {}
-    return {
-        k: scrub_text(v, red) if isinstance(v, str) else v
-        for k, v in descr.items()
-        if k in DESCR_KEEP
-    }
+    return {k: scrub_value(v, red) for k, v in descr.items() if k in DESCR_KEEP}
 
 
 def redact_order(info: Json, red: Redactor) -> Json:
-    """Whitelist of order fields; refid mapped to the entry placeholder; descr whitelisted."""
-    out: Json = {k: info[k] for k in ORDER_KEEP if k in info}
+    """Whitelist of order fields (scrubbed, our own cl_ord_id kept); refid mapped; descr too."""
+    out: Json = {
+        k: info[k] if k == "cl_ord_id" else scrub_value(info[k], red)
+        for k in ORDER_KEEP
+        if k in info
+    }
     refid = info.get("refid")
     out["refid"] = red.txid(refid) if isinstance(refid, str) and refid else refid
     if isinstance(info.get("descr"), dict):
@@ -280,6 +323,7 @@ def plan_order(pair_info: Json, last: Decimal) -> Json:
     fee_each = cost * fee_pct / 100
     return {
         "cl_ord_id": str(uuid.uuid4()),
+        "quote": pair_info.get("quote"),
         "fee_known": fee_known,
         "lot_decimals": lot_decimals,
         "volume": volume,
@@ -306,7 +350,7 @@ def request_plan(pair: str, plan: Json) -> list[tuple[str, Params]]:
             ("QueryOrders", {"txid": f"<{label} entry txid>"}),
             ("OpenOrders", {}),
             ("CancelOrder", {"txid": f"<{label} released close txid>"}),
-            ("AddOrder", flatten_params(pair, plan)),
+            ("AddOrder", flatten_params(pair, plan, cl_ord_id=f"<{label} flatten cl_ord_id>")),
             ("QueryOrders", {"txid": f"<{label} flatten txid>"}),
         ]
     return out
@@ -329,9 +373,14 @@ def entry_params(pair: str, plan: Json, userref: bool = False, cl_ord_id: bool =
     return params
 
 
-def flatten_params(pair: str, plan: Json, volume: Decimal | None = None) -> Params:
+def flatten_params(
+    pair: str, plan: Json, volume: Decimal | None = None, cl_ord_id: str | None = None
+) -> Params:
+    """Market sell with its OWN client id (never the entry's), so a lost reply is recoverable."""
     vol = plan["volume"] if volume is None else volume
-    return {"pair": pair, "type": "sell", "ordertype": "market", "volume": fmt(vol)}
+    params: Params = {"pair": pair, "type": "sell", "ordertype": "market", "volume": fmt(vol)}
+    params["cl_ord_id"] = cl_ord_id if cl_ord_id is not None else str(uuid.uuid4())
+    return params
 
 
 def print_plan(pair: str, plan: Json) -> None:
@@ -378,12 +427,22 @@ class Cycle:
         self.value = value
         self.txids: list[str] = []
         self.entry_exec: Decimal | None = None
+        self.base_fee = Decimal(0)
         self.close_fill: Decimal | None = None
         self.residual: Decimal | None = None
+        self.flatten_id: str | None = None  # the flatten's own cl_ord_id, set BEFORE it is sent
+        self.flatten_txid: str | None = None
+        self.flatten_exec: Decimal | None = None
         self.flat = False
 
     def matches(self, order: Json) -> bool:
         return bool(order.get(self.key) == self.value)
+
+    def owns(self, order: Json) -> bool:
+        """This cycle's identity, or its flatten order's client id."""
+        return self.matches(order) or (
+            self.flatten_id is not None and order.get("cl_ord_id") == self.flatten_id
+        )
 
     def describe(self) -> str:
         return f"{self.key} {self.value}"
@@ -424,12 +483,18 @@ class Run:
         method: str,
         params: Params,
         tolerate: Callable[[list[str]], bool] | None = None,
+        cycle: Cycle | None = None,
     ) -> Json:
-        """One private call. An API error `tolerate` accepts is recorded as the step's error."""
+        """One private call. An API error `tolerate` accepts is recorded as the step's error.
+
+        An error reply that still carries txids is never tolerated: those orders are tracked.
+        """
         try:
             result = self.t.private(method, params)
         except ApiError as exc:
-            if tolerate is None or not tolerate(exc.errors):
+            for txid in exc.txids:
+                self.track(txid, cycle)
+            if exc.txids or tolerate is None or not tolerate(exc.errors):
                 raise
             self.steps.append(
                 {
@@ -459,21 +524,23 @@ class Run:
         params: Params,
         tolerate: Callable[[list[str]], bool],
         cycle: Cycle | None = None,
-    ) -> str | None:
+    ) -> list[str] | None:
         """AddOrder; None when `tolerate` accepted the rejection. Every reply txid is tracked."""
-        result = self.call(step, "AddOrder", params, tolerate)
+        result = self.call(step, "AddOrder", params, tolerate, cycle)
         if not result:
             return None
-        txids = [str(t) for t in result["txid"]]
+        txids = [str(t) for t in result.get("txid", [])]
         for txid in txids:
             self.track(txid, cycle)
-        return txids[0]
+        if not txids:
+            raise RuntimeError(f"AddOrder {step} returned no order id")
+        return txids
 
-    def add(self, step: str, params: Params, cycle: Cycle | None = None) -> str:
-        txid = self.add_tolerant(step, params, _never, cycle)
-        if txid is None:
+    def add(self, step: str, params: Params, cycle: Cycle | None = None) -> list[str]:
+        txids = self.add_tolerant(step, params, _never, cycle)
+        if txids is None:
             raise RuntimeError(f"AddOrder {step} returned no order")
-        return txid
+        return txids
 
 
 def wait_final(
@@ -494,28 +561,50 @@ def wait_final(
         sleep(POLL_INTERVAL_S)
 
 
-def is_released_close(order: Json, entry: str, cycle: Cycle) -> bool:
+def required_vol_exec(info: Json, what: str) -> Decimal:
+    """The executed volume; a missing value is UNKNOWN and never assumed to be zero."""
+    value = info.get("vol_exec")
+    if value is None:
+        raise RuntimeError(f"{what}: QueryOrders returned no vol_exec, so the fill is unknown")
+    return decimals(value)
+
+
+def base_fee_of(info: Json) -> Decimal:
+    """The fee taken from the base currency (oflags fcib); a quote-currency fee is not."""
+    if "fcib" not in str(info.get("oflags", "")).split(","):
+        return Decimal(0)
+    if info.get("fee") is None:
+        raise RuntimeError("entry order pays its fee in base but QueryOrders returned no fee")
+    return decimals(info["fee"])
+
+
+def is_released_close(order: Json, entries: list[str], cycle: Cycle) -> bool:
     """By refid, or by this cycle's identity on a sell (the refid may differ)."""
     side = (order.get("descr") or {}).get("type")
-    return bool(order.get("refid") == entry or (cycle.matches(order) and side == "sell"))
+    return bool(order.get("refid") in entries or (cycle.matches(order) and side == "sell"))
 
 
-def wait_released_close(
+def wait_released_closes(
     run: Run,
     cycle: Cycle,
-    entry: str,
+    entries: list[str],
     sleep: Callable[[float], None],
     clock: Callable[[], float],
-) -> str:
-    """Poll OpenOrders until the close released by the entry appears."""
+) -> list[str]:
+    """Poll OpenOrders until a close released by the entry appears; every one listed is returned."""
     deadline = clock() + CLOSE_TIMEOUT_S
     while True:
         name = run.name(f"{cycle.prefix}poll_open_orders")
         open_orders = run.call(name, "OpenOrders", {}).get("open", {})
-        for txid, order in open_orders.items():
-            if txid not in run.settled and is_released_close(order, entry, cycle):
+        found = [
+            str(txid)
+            for txid, order in open_orders.items()
+            if txid not in run.settled and is_released_close(order, entries, cycle)
+        ]
+        if found:
+            for txid in found:
                 run.track(txid, cycle)
-                return str(txid)
+            return found
         if clock() > deadline:
             raise RuntimeError("timeout waiting for the released close order in OpenOrders")
         sleep(POLL_INTERVAL_S)
@@ -527,16 +616,12 @@ def cancel_released_close(
     close: str,
     sleep: Callable[[float], None],
     clock: Callable[[], float],
-) -> None:
-    """Cancel the close; unless the cancel is clean, read how much it filled from QueryOrders."""
-    result = run.call(f"{cycle.prefix}cancel_released_close", "CancelOrder", {"txid": close})
-    if int(result.get("count") or 0) >= 1 and not result.get("pending"):
-        run.settled.add(close)
-        cycle.close_fill = Decimal(0)
-        return
+) -> Decimal:
+    """Cancel one close, read it back until terminal (settled only then), return what it filled."""
+    run.call(run.name(f"{cycle.prefix}cancel_released_close"), "CancelOrder", {"txid": close})
     info = wait_final(run, f"{cycle.prefix}close_query_orders", close, sleep, clock)
     run.settled.add(close)
-    cycle.close_fill = decimals(info.get("vol_exec", "0"))
+    return required_vol_exec(info, "released close")
 
 
 def flatten_residual(
@@ -545,20 +630,22 @@ def flatten_residual(
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> None:
-    """Sell exactly what is still held (entry fill minus close fill, never short) and confirm."""
-    held = max(Decimal(0), (cycle.entry_exec or Decimal(0)) - (cycle.close_fill or Decimal(0)))
+    """Sell exactly what is held: entry fill net of base fees minus close fills, never short."""
+    held = (cycle.entry_exec or Decimal(0)) - cycle.base_fee - (cycle.close_fill or Decimal(0))
     quantum = Decimal(1).scaleb(-int(run.plan["lot_decimals"]))
-    cycle.residual = held.quantize(quantum, rounding=ROUND_DOWN)
+    cycle.residual = max(Decimal(0), held).quantize(quantum, rounding=ROUND_DOWN)
     if cycle.residual > 0:
-        params = flatten_params(run.pair, run.plan, cycle.residual)
-        sell = run.add(f"{cycle.prefix}flatten_market_sell", params, cycle)
-        info = wait_final(run, f"{cycle.prefix}flatten_query_orders", sell, sleep, clock)
-        filled = "vol" in info and "vol_exec" in info
+        cycle.flatten_id = str(uuid.uuid4())  # tracked BEFORE the order is sent
+        params = flatten_params(run.pair, run.plan, cycle.residual, cycle.flatten_id)
+        cycle.flatten_txid = run.add(f"{cycle.prefix}flatten_market_sell", params, cycle)[0]
+        info = wait_final(
+            run, f"{cycle.prefix}flatten_query_orders", cycle.flatten_txid, sleep, clock
+        )
+        run.settled.add(cycle.flatten_txid)  # terminal
+        cycle.flatten_exec = required_vol_exec(info, "flatten order")
+        filled = "vol" in info and cycle.flatten_exec == decimals(info["vol"])
         if info.get("status") != "closed" or not filled:
-            raise RuntimeError("flatten order ended without filling")
-        if decimals(info["vol_exec"]) != decimals(info["vol"]):
-            raise RuntimeError("flatten order closed under-filled")
-        run.settled.add(sell)
+            raise RuntimeError("flatten order ended without filling completely")
     cycle.flat = True
 
 
@@ -576,18 +663,65 @@ def run_cycle(
     `tolerate_entry` is recorded and ends the cycle (nothing was placed).
     """
     cycle = run.start_cycle(prefix, entry_request)
-    entry = run.add_tolerant(f"{prefix}entry_add_order", entry_request, tolerate_entry, cycle)
-    if entry is None:
+    entries = run.add_tolerant(f"{prefix}entry_add_order", entry_request, tolerate_entry, cycle)
+    if entries is None:
         cycle.flat = True
         return
-    info = wait_final(run, f"{prefix}entry_query_orders", entry, sleep, clock)
-    run.settled.add(entry)
-    cycle.entry_exec = decimals(info.get("vol_exec", "0"))
-    if info.get("status") != "closed":
-        raise RuntimeError(f"entry order ended as {info.get('status')!r} before filling")
-    close = wait_released_close(run, cycle, entry, sleep, clock)
-    cancel_released_close(run, cycle, close, sleep, clock)
+    settle_entries(run, cycle, entries, sleep, clock)
+    closes = wait_released_closes(run, cycle, entries, sleep, clock)
+    fills = [cancel_released_close(run, cycle, close, sleep, clock) for close in closes]
+    cycle.close_fill = sum(fills, Decimal(0))
     flatten_residual(run, cycle, sleep, clock)
+
+
+def settle_entries(
+    run: Run,
+    cycle: Cycle,
+    entries: list[str],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None:
+    """Query EVERY entry txid to a final status and add up what they executed."""
+    infos = []
+    for txid in entries:
+        info = wait_final(run, f"{cycle.prefix}entry_query_orders", txid, sleep, clock)
+        run.settled.add(txid)
+        infos.append(info)
+    cycle.entry_exec = sum((required_vol_exec(i, "entry order") for i in infos), Decimal(0))
+    cycle.base_fee = sum((base_fee_of(i) for i in infos), Decimal(0))
+    for info in infos:
+        if info.get("status") != "closed":
+            raise RuntimeError(f"entry order ended as {info.get('status')!r} before filling")
+
+
+def run_lock_path() -> Path:
+    return PRIVATE_DIR / LOCK_NAME
+
+
+@contextlib.contextmanager
+def run_lock() -> Iterator[None]:
+    """Exclusive process lock for a live run; RuntimeError when another process holds it."""
+    PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+    if fcntl is not None:
+        fd = os.open(PRIVATE_DIR, os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise RuntimeError(LOCK_BUSY) from None
+            yield
+        finally:
+            os.close(fd)  # closing the descriptor releases the lock
+        return
+    path = run_lock_path()
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        raise RuntimeError(LOCK_BUSY) from None
+    try:
+        yield
+    finally:
+        os.unlink(path)
 
 
 def run_live(
@@ -604,7 +738,11 @@ def run_live(
     try:
         probe = entry_params(pair, plan, userref=True, cl_ord_id=True)
         probe["validate"] = "true"
-        run.call("probe_add_order", "AddOrder", probe, tolerate=exclusive_rejected)
+        reply = run.call("probe_add_order", "AddOrder", probe, tolerate=exclusive_rejected)
+        if reply.get("txid"):  # a validate-only request must never create an order
+            for txid in reply["txid"]:
+                run.track(str(txid))
+            raise RuntimeError("the validate probe returned an order id; stopping")
         run_cycle(run, "a_", entry_params(pair, plan, userref=True), sleep, clock)
         run_cycle(
             run,
@@ -620,59 +758,177 @@ def run_live(
         exc.run = run  # type: ignore[attr-defined]  # evidence of a partial run is still stored
         raise
     finally:
-        cleanup(run, scan=not ok)
+        interrupt = cleanup(run, not ok, sleep, clock)
         if not ok:
             print_manual_instructions(run)
+        if interrupt is not None:
+            interrupt.run = run  # type: ignore[attr-defined]
+            raise interrupt  # noqa: B012
     return run
 
 
-def _cancel(run: Run, txid: str) -> None:
-    """Cancel one order; it is settled only when Kraken confirms (count >= 1 or pending)."""
+def _poll_terminal(
+    run: Run,
+    txid: str,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> Json | None:
+    """Read QueryOrders until `txid` is terminal; None when the deadline passes first."""
+    deadline = clock() + CLEANUP_POLL_TIMEOUT_S
+    while True:
+        info = run.t.private("QueryOrders", {"txid": txid}).get(txid)
+        if isinstance(info, dict) and info.get("status") in FINAL_STATUSES:
+            return info
+        if clock() > deadline:
+            return None
+        sleep(POLL_INTERVAL_S)
+
+
+def _cancel(
+    run: Run,
+    txid: str,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> BaseException | None:
+    """Cancel one order. It is settled only once cancelled for sure or seen terminal.
+
+    A KeyboardInterrupt does not stop the cleanup: it is returned and re-raised at the end.
+    """
     label = run.red.txid(txid)
     try:
         result = run.t.private("CancelOrder", {"txid": txid})
+        clean = int(result.get("count") or 0) >= 1 and not result.get("pending")
+        confirmed = clean or _poll_terminal(run, txid, sleep, clock) is not None
     except Exception as exc:  # noqa: BLE001
         print(f"cleanup: FAILED to cancel {label} ({type(exc).__name__}); cancel it manually")
-        return
-    if int(result.get("count") or 0) >= 1 or result.get("pending"):
+        return None
+    except BaseException as exc:  # noqa: BLE001
+        print(f"cleanup: interrupted while cancelling {label}; cancel it manually")
+        return exc
+    if confirmed:
         run.settled.add(txid)
         print(f"cleanup: cancelled {label}")
     else:
-        print(f"cleanup: cancel of {label} returned count 0; verify it manually")
+        print(f"cleanup: cancel of {label} is not confirmed; verify it manually")
+    return None
 
 
 def _scan(run: Run) -> list[str]:
-    """Open orders of THIS run not yet settled: known refid, or a cycle's userref/cl_ord_id."""
+    """Open orders of THIS run not yet settled: known refid, a cycle identity or its flatten id."""
     found: list[str] = []
     for txid, order in run.t.private("OpenOrders", {}).get("open", {}).items():
         if txid in run.settled:
             continue
-        owner = next((c for c in run.cycles.values() if c.matches(order)), None)
+        owner = next((c for c in run.cycles.values() if c.owns(order)), None)
         if owner is not None or order.get("refid") in run.created:
             run.track(txid, owner)
+            if owner is not None and owner.flatten_id == order.get("cl_ord_id"):
+                owner.flatten_txid = txid
             found.append(txid)
     return found
 
 
-def cleanup(run: Run, scan: bool = True) -> None:
-    """Best effort, never CancelAll: cancel known orders, rescan, cancel what was found, rescan."""
-    for txid in [t for t in run.created if t not in run.settled]:
-        _cancel(run, txid)
-    if not scan or not (run.cycles or run.created):
-        return
+def _scan_until_clean(
+    run: Run, sleep: Callable[[float], None], clock: Callable[[], float]
+) -> BaseException | None:
+    """Scan, cancel what is found, and stop only after two consecutive clean scans (bounded)."""
+    interrupt: BaseException | None = None
+    clean = 0
     try:
-        found = _scan(run)
-        if not found:
-            return
-        for txid in found:
-            _cancel(run, txid)
-        if _scan(run):
-            print("cleanup: orders of this run are still open after cancelling; see below")
+        for _ in range(MAX_CLEANUP_SCANS):
+            found = _scan(run)
+            clean = clean + 1 if not found else 0
+            if clean >= CLEAN_SCANS_TO_STOP:
+                return interrupt
+            for txid in found:
+                interrupt = _cancel(run, txid, sleep, clock) or interrupt
+        print("cleanup: orders of this run may still be open after cancelling; see below")
     except Exception as exc:  # noqa: BLE001
         print(f"cleanup: cannot scan open orders ({type(exc).__name__}); cancel manually")
+    except BaseException as exc:  # noqa: BLE001
+        return exc
+    return interrupt
+
+
+def _closed_by_client_id(run: Run, ident: str) -> Json | None:
+    closed = run.t.private("ClosedOrders", {}).get("closed", {})
+    return next(({t: o} for t, o in closed.items() if o.get("cl_ord_id") == ident), None)
+
+
+def _lookup_flatten(run: Run, cycle: Cycle) -> tuple[str, Json] | None:
+    """The flatten order by txid, or (reply lost) by its own cl_ord_id; None when not found."""
+    if cycle.flatten_txid is not None:
+        found: Json | None = run.t.private("QueryOrders", {"txid": cycle.flatten_txid})
+    else:
+        try:
+            found = run.t.private("QueryOrders", {"txid": str(cycle.flatten_id)})
+        except ApiError:
+            found = _closed_by_client_id(run, str(cycle.flatten_id))
+    if not found:
+        return None
+    txid, info = next(iter(found.items()))
+    return str(txid), info
+
+
+def _reconcile_flattens(run: Run) -> BaseException | None:
+    """Learn what each sent flatten executed (it may have been sent with a lost reply)."""
+    for cycle in run.cycles.values():
+        if cycle.flatten_id is None or cycle.flat or cycle.flatten_exec is not None:
+            continue
+        try:
+            looked = _lookup_flatten(run, cycle)
+        except Exception:  # noqa: BLE001
+            continue  # what it executed stays unknown and is reported as such
+        except BaseException as exc:  # noqa: BLE001
+            return exc
+        if looked is None:
+            continue
+        txid, info = looked
+        run.track(txid, cycle)
+        cycle.flatten_txid = txid
+        if info.get("status") in FINAL_STATUSES and info.get("vol_exec") is not None:
+            run.settled.add(txid)
+            cycle.flatten_exec = decimals(info["vol_exec"])
+            filled = info.get("vol") is not None and decimals(info["vol"]) == cycle.flatten_exec
+            cycle.flat = info.get("status") == "closed" and filled
+    return None
+
+
+def cleanup(
+    run: Run,
+    scan: bool = True,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> BaseException | None:
+    """Best effort, never CancelAll. Returns a KeyboardInterrupt met on the way, to re-raise."""
+    interrupt: BaseException | None = None
+    for txid in [t for t in run.created if t not in run.settled]:
+        interrupt = _cancel(run, txid, sleep, clock) or interrupt
+    if scan and (run.cycles or run.created):
+        interrupt = _scan_until_clean(run, sleep, clock) or interrupt
+        interrupt = _reconcile_flattens(run) or interrupt
+    return interrupt
+
+
+def _sent_flatten_advice(run: Run, cycle: Cycle) -> str:
+    """Advice for a cycle whose flatten was sent: built from what it is known to have executed."""
+    if cycle.flatten_exec is None or cycle.residual is None:
+        return (
+            f"the flatten order (cl_ord_id {cycle.flatten_id}) was sent but what it executed "
+            "is unknown: look it up, then sell whatever remains at market."
+        )
+    left = cycle.residual - cycle.flatten_exec
+    if left > 0:
+        return (
+            f"sell {fmt(left)} {run.pair} at market to flatten "
+            f"(the flatten order cl_ord_id {cycle.flatten_id} executed {fmt(cycle.flatten_exec)})."
+        )
+    return f"nothing left to sell (the flatten order cl_ord_id {cycle.flatten_id} filled)."
 
 
 def _flatten_advice(run: Run, cycle: Cycle) -> str:
+    if cycle.flatten_id is not None:
+        return _sent_flatten_advice(run, cycle)
     if cycle.residual is not None:
         if cycle.residual > 0:
             return f"sell {fmt(cycle.residual)} {run.pair} at market to flatten."
@@ -893,7 +1149,7 @@ def _toml_value(value: Any) -> str:  # noqa: ANN401
         return _toml_str(value)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(v) for v in value) + "]"
-    raise TypeError(f"cannot write {type(value).__name__} to INDEX.toml")
+    raise ValueError(f"cannot write {type(value).__name__} to INDEX.toml")
 
 
 def _toml_key(key: str) -> str:
@@ -906,17 +1162,57 @@ def _index_block(entry: dict[str, Any]) -> str:
     return "\n[[fixture]]\n" + "".join(f"{_toml_key(k)} = {_toml_value(entry[k])}\n" for k in keys)
 
 
-def _replace_atomically(path: Path, text: str) -> None:
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace_atomically(path: Path, data: bytes) -> None:
+    """Temp file next to `path`, fsync, os.replace, then fsync the directory."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+    if fcntl is not None:
+        _fsync_dir(path.parent)
+
+
+@contextlib.contextmanager
+def index_lock(path: Path) -> Iterator[None]:
+    """Exclusive lock for the directory of `path` (flock; a lock file where fcntl is absent)."""
+    if fcntl is not None:
+        lock_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(lock_fd)  # closing the descriptor releases the lock
+        return
+    lock_path = path.parent / f".{path.name}.lock"
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            os.close(os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                raise RuntimeError("the index is locked by another writer") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        os.unlink(lock_path)
 
 
 def update_index(entry: dict[str, Any], path: Path) -> None:
@@ -924,18 +1220,14 @@ def update_index(entry: dict[str, Any], path: Path) -> None:
 
     On a name collision the incoming fields win and the existing extra fields are kept.
     """
-    lock_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    with index_lock(path):
         entries: dict[str, dict[str, Any]] = {}
         if path.is_file():
             data = tomllib.loads(path.read_text(encoding="utf-8"))
             entries = {e["name"]: e for e in data.get("fixture", [])}
         entries[entry["name"]] = {**entries.get(entry["name"], {}), **entry}
         text = INDEX_HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
-        _replace_atomically(path, text)
-    finally:
-        os.close(lock_fd)  # closing the descriptor releases the lock
+        _replace_atomically(path, text.encode("utf-8"))
 
 
 def _fixture_txids(data: Json) -> list[str]:
@@ -1059,14 +1351,22 @@ def _live_refusal(
         return (
             f"planned notional {fmt(plan['cost'])} USD exceeds MAX_NOTIONAL_USD {MAX_NOTIONAL_USD}"
         )
+    if plan.get("quote") not in USD_QUOTES:
+        return f"the pair's quote currency {plan.get('quote')!r} is not USD; nothing was sent"
     if any(p.exists() for p in _fixture_paths(today)):
         return f"a fixture for {today} already exists in {PRIVATE_DIR}; nothing was sent"
     if not live_confirmed(True, input_fn):
         return "Phrase not confirmed: aborting, nothing was sent."
-    drift = _price_drift_pct(plan["last"], fetch_last(t, pair))
+    latest = fetch_last(t, pair)
+    drift = _price_drift_pct(plan["last"], latest)
     if drift > MAX_PRICE_DRIFT_PCT:
         return (
             f"price moved {drift:.2f}% since the plan (limit {MAX_PRICE_DRIFT_PCT}%); nothing sent"
+        )
+    if plan["volume"] * latest > MAX_NOTIONAL_USD:
+        return (
+            f"refreshed notional {fmt(plan['volume'] * latest)} USD exceeds MAX_NOTIONAL_USD "
+            f"{MAX_NOTIONAL_USD}; nothing sent"
         )
     return None
 
@@ -1126,26 +1426,50 @@ def main(
         print("KRAKEN_API_KEY and KRAKEN_API_SECRET must be set for --live.", file=sys.stderr)
         return 2
     today = datetime.now(UTC).strftime("%Y-%m-%d")
-    refusal = _live_refusal(t, args.pair, plan, today, input_fn)
-    if refusal:
-        print(f"REFUSED: {refusal}", file=sys.stderr)
+    try:
+        with run_lock():
+            refusal = _live_refusal(t, args.pair, plan, today, input_fn)
+            if refusal:
+                print(f"REFUSED: {refusal}", file=sys.stderr)
+                return 2
+            return _record_session(t, args.pair, plan, today, key, secret)
+    except RuntimeError as exc:
+        if str(exc) != LOCK_BUSY:
+            raise
+        print(f"REFUSED: {LOCK_BUSY}; nothing was sent", file=sys.stderr)
         return 2
 
-    red = Redactor()
-    failed = False
+
+def _report_failure(exc: Exception, red: Redactor) -> None:
+    detail = "; ".join(scrub_text(e, red) for e in exc.errors) if isinstance(exc, ApiError) else ""
+    print(
+        f"LIVE RUN FAILED: {type(exc).__name__}{': ' + detail if detail else ''}",
+        file=sys.stderr,
+    )
+
+
+def _record_session(
+    t: Any,  # noqa: ANN401
+    pair: str,
+    plan: Json,
+    today: str,
+    key: str,
+    secret: str,
+) -> int:
+    """Run live and store the (possibly partial) fixture, even when an interrupt propagates."""
+    red = Redactor(secrets=[key, secret])
     try:
-        run = run_live(t, args.pair, plan, red)
-    except Exception as exc:  # noqa: BLE001
-        detail = (
-            "; ".join(scrub_text(e, red) for e in exc.errors) if isinstance(exc, ApiError) else ""
-        )
-        print(
-            f"LIVE RUN FAILED: {type(exc).__name__}{': ' + detail if detail else ''}",
-            file=sys.stderr,
-        )
-        run, failed = getattr(exc, "run", None), True
-    code = _finish(run, args.pair, today, key, secret, red) if run is not None and run.steps else 0
-    return 1 if failed else code
+        run = run_live(t, pair, plan, red)
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, Exception):
+            _report_failure(exc, red)
+        run = getattr(exc, "run", None)
+        if run is not None and run.steps:
+            _finish(run, pair, today, key, secret, red)
+        if not isinstance(exc, Exception):
+            raise
+        return 1
+    return _finish(run, pair, today, key, secret, red) if run.steps else 0
 
 
 if __name__ == "__main__":

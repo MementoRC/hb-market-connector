@@ -18,19 +18,31 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import fcntl
+import contextlib
 import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlparse
+
+try:
+    import fcntl
+except ImportError:  # Windows: a lock file replaces flock
+    fcntl = None  # type: ignore[assignment]
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+LOCK_WAIT_S = 10.0
+PRIVATE_PREFIX = "kraken-private-"
 
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
@@ -127,7 +139,7 @@ def _toml_value(value: Any) -> str:  # noqa: ANN401
         return _toml_str(value)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(v) for v in value) + "]"
-    raise TypeError(f"cannot write {type(value).__name__} to INDEX.toml")
+    raise ValueError(f"cannot write {type(value).__name__} to INDEX.toml")
 
 
 def _toml_key(key: str) -> str:
@@ -140,36 +152,95 @@ def _index_block(entry: dict[str, Any]) -> str:
     return "\n[[fixture]]\n" + "".join(f"{_toml_key(k)} = {_toml_value(entry[k])}\n" for k in keys)
 
 
-def _replace_atomically(path: Path, text: str) -> None:
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace_atomically(path: Path, data: bytes) -> None:
+    """Temp file next to `path`, fsync, os.replace, then fsync the directory."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+    if fcntl is not None:
+        _fsync_dir(path.parent)
+
+
+@contextlib.contextmanager
+def index_lock(path: Path) -> Iterator[None]:
+    """Exclusive lock for the directory of `path` (flock; a lock file where fcntl is absent)."""
+    if fcntl is not None:
+        lock_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(lock_fd)  # closing the descriptor releases the lock
+        return
+    lock_path = path.parent / f".{path.name}.lock"
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            os.close(os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                raise RuntimeError("the index is locked by another writer") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        os.unlink(lock_path)
+
+
+def _read_entries(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    return {e["name"]: e for e in data.get("fixture", [])}
+
+
+def _is_private(entry: dict[str, Any]) -> bool:
+    return str(entry.get("name", "")).startswith(PRIVATE_PREFIX) or str(
+        entry.get("url", "")
+    ).startswith("private:")
+
+
+def _refuse_private_name(name: str, path: Path) -> None:
+    existing = _read_entries(path).get(name)
+    if existing is not None and _is_private(existing):
+        raise ValueError(f"refusing {name!r}: it belongs to a private fixture entry")
+
+
+def _merge_entry(entry: dict[str, Any], path: Path) -> None:
+    """Merge `entry` into the index; the caller holds the lock."""
+    entries = _read_entries(path)
+    _refuse_private_name(entry["name"], path)
+    entries[entry["name"]] = {**entries.get(entry["name"], {}), **entry}
+    text = HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
+    _replace_atomically(path, text.encode("utf-8"))
 
 
 def update_index(entry: dict[str, Any], path: Path = INDEX_PATH) -> None:
     """Merge `entry` into the index: exclusive lock, re-read under it, temp file + os.replace.
 
-    On a name collision the incoming fields win and the existing extra fields are kept.
+    On a name collision the incoming fields win and the existing extra fields are kept. A
+    name that belongs to a private entry is refused.
     """
-    lock_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        entries: dict[str, dict[str, Any]] = {}
-        if path.is_file():
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-            entries = {e["name"]: e for e in data.get("fixture", [])}
-        entries[entry["name"]] = {**entries.get(entry["name"], {}), **entry}
-        text = HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
-        _replace_atomically(path, text)
-    finally:
-        os.close(lock_fd)  # closing the descriptor releases the lock
+    with index_lock(path):
+        _merge_entry(entry, path)
 
 
 def record(name: str, url: str) -> dict[str, str]:
@@ -178,7 +249,6 @@ def record(name: str, url: str) -> dict[str, str]:
     raw = fetch(url)
     check_response(raw, url)
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
-    (FIXTURES_DIR / f"{name}.json").write_bytes(raw)
     entry = {
         "name": name,
         "url": url,
@@ -186,7 +256,10 @@ def record(name: str, url: str) -> dict[str, str]:
         "sha256": hashlib.sha256(raw).hexdigest(),
         "file": f"fixtures/{name}.json",
     }
-    update_index(entry)
+    with index_lock(INDEX_PATH):
+        _refuse_private_name(name, INDEX_PATH)
+        _replace_atomically(FIXTURES_DIR / f"{name}.json", raw)
+        _merge_entry(entry, INDEX_PATH)
     return entry
 
 

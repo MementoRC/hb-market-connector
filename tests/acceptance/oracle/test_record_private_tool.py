@@ -154,7 +154,7 @@ class FakeKraken:
             return {"XXBTZUSD": info}
         prices = self.o["last_prices"]
         price = prices[min(self.public_calls.count("Ticker") - 1, len(prices) - 1)]
-        return {"XXBTZUSD": {"c": [price, "0.1"]}}
+        return {"XXBTZUSD": {"c": [price, "0.1"], "a": [price, "1", "1"]}}  # ask == last
 
     def _descr(self, base: dict[str, Any]) -> dict[str, Any]:
         return {**base, **(self.o["extra_descr"] or {})}
@@ -923,6 +923,9 @@ def _sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _cli(argv: list[str], **kwargs: Any) -> int:  # noqa: ANN401
+    """rp.main with EXPLICIT virtual time (main never infers it from an injected transport)."""
+    if "sleep" not in kwargs and "clock" not in kwargs:
+        kwargs["sleep"], kwargs["clock"] = rp.virtual_time()
     try:
         return int(rp.main(argv, **kwargs))
     except SystemExit as exc:  # argparse errors exit with 2

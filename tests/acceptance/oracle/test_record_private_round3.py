@@ -570,11 +570,14 @@ def test_r3_11_the_run_lock_is_account_level_not_checkout_local(
         return "no"
 
     second = Fake3()
+    virtual = other.virtual_time()
     other.main(
         ["--pair", "XBTUSD", "--live"],
         transport=second,
         input_fn=while_checkout2_holds_its_lock,
         env=base.LIVE_ENV,
+        sleep=virtual[0],  # explicit virtual time (never inferred)
+        clock=virtual[1],
     )
     assert inner["code"] != 0
     assert inner["calls"] == []  # nothing was sent from checkout 1

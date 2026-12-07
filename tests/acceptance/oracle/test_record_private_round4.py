@@ -12,9 +12,11 @@ Interfaces the tests rely on (the implementation must provide them):
   * ``rp.account_lock_path(key)``: a fixed per-user path ``<XDG_STATE_HOME or ~/.local/state>/
     hb-oracle/...`` that does NOT depend on TMPDIR; ``run_lock(key)`` refuses a symlink or a file
     owned by another uid with RuntimeError or OSError; ``main`` turns that into a refusal.
-  * ``main`` gives the real clock/sleep to every ``rp.Transport`` instance (and subclass); virtual
-    time is only ever used for injected fakes that are NOT a ``Transport``. A falsey injected fake
-    is still used. ``main`` hands its timing to ``run_live(t, pair, plan, red, sleep, clock)``.
+  * ``main`` uses virtual time ONLY when the caller passes ``sleep``/``clock`` explicitly (for
+    instance ``rp.virtual_time()``); it is never inferred from the transport (type or injection).
+    A falsey injected fake is still used. ``main`` hands its timing to
+    ``run_live(t, pair, plan, red, sleep, clock)``.
+  * a Ticker without an ``a`` (ask) field refuses live and stops cycle B.
   * the cleanup scan keeps going after a transient OpenOrders failure, and also runs after a
     successful run.
   * historical orders are bounded by the run start time (``opentm``) and by ``descr.pair``.
@@ -50,14 +52,6 @@ NONCE = r3.NONCE
 OLD = "OOOOOO-00000-OOOOOO"  # a historical order of an earlier recording
 _UNSET = object()
 Json = dict[str, Any]
-
-
-@pytest.fixture(autouse=True)
-def _isolated_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep any per-user lock or state file out of the real home directory."""
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
-    (tmp_path / "home").mkdir()
 
 
 def _old_buy(**over: Any) -> Json:  # noqa: ANN401
@@ -408,9 +402,15 @@ def test_r4_07b_a_closed_flatten_found_after_a_lost_reply_is_checked_against_the
 # ---------------------------------------------------------------------------- item 8
 
 
+_ABSENT = object()  # the Ticker has no `a` field at all
+
+
 def _set_ask(value: Any) -> Any:  # noqa: ANN401
     def edit(info: Json) -> None:
-        info["a"] = value
+        if value is _ABSENT:
+            info.pop("a", None)
+        else:
+            info["a"] = value
 
     return edit
 
@@ -425,11 +425,13 @@ def test_r4_08a_guard_the_cycle_b_recheck_follows_the_ask_not_the_last_trade() -
 
 @pytest.mark.parametrize(
     "ask",
-    [[], [""], ["0", "1", "1"], ["-5", "1", "1"]],
-    ids=["empty-list", "empty-string", "zero", "negative"],
+    [_ABSENT, [], [""], ["0", "1", "1"], ["-5", "1", "1"]],
+    ids=["no-a-field", "empty-list", "empty-string", "zero", "negative"],
 )
-def test_r4_08b_an_unusable_ask_refuses_live_instead_of_falling_back_to_the_last_trade(
-    ask: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_r4_08b_a_missing_or_unusable_ask_refuses_live_instead_of_using_the_last_trade(
+    ask: Any,  # noqa: ANN401
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     base._sandbox(tmp_path, monkeypatch)
     fake = Fake4(ticker_before=lambda info: _set_ask(ask)(info))
@@ -437,8 +439,9 @@ def test_r4_08b_an_unusable_ask_refuses_live_instead_of_falling_back_to_the_last
     assert fake.private_calls == []
 
 
-def test_r4_08c_an_unusable_ask_before_cycle_b_stops_it() -> None:
-    fake = Fake4(accept_cl_ord_id_close=True, ticker_after=_set_ask([""]))
+@pytest.mark.parametrize("ask", [_ABSENT, [""]], ids=["no-a-field", "empty-string"])
+def test_r4_08c_a_missing_or_unusable_ask_before_cycle_b_stops_it(ask: Any) -> None:  # noqa: ANN401
+    fake = Fake4(accept_cl_ord_id_close=True, ticker_after=_set_ask(ask))
     run, _ = _try(fake)
     assert _entries_b(fake) == []  # a market buy with an unknown fill price is never sent
     assert run.sell_done is False
@@ -497,10 +500,8 @@ def test_r4_11a_the_account_lock_path_does_not_depend_on_tmpdir(
     assert rp.account_lock_path("another-key") != first  # still one lock per key
 
 
-def test_r4_11b_the_account_lock_lives_in_a_private_dir_under_the_xdg_state_dir(
-    tmp_path: Path,
-) -> None:
-    state = tmp_path / "xdg-state"
+def test_r4_11b_the_account_lock_lives_in_a_private_dir_under_the_xdg_state_dir() -> None:
+    state = Path(os.environ["XDG_STATE_HOME"])  # set by the oracle conftest
     path = rp.account_lock_path(base.KEY)
     assert state in path.parents
     with rp.run_lock(base.KEY):
@@ -509,10 +510,11 @@ def test_r4_11b_the_account_lock_lives_in_a_private_dir_under_the_xdg_state_dir(
 
 
 def test_r4_11c_without_xdg_state_home_the_lock_is_under_home_local_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    home = Path(os.environ["HOME"])
     monkeypatch.delenv("XDG_STATE_HOME")
-    assert tmp_path / "home" / ".local" / "state" in rp.account_lock_path(base.KEY).parents
+    assert home / ".local" / "state" in rp.account_lock_path(base.KEY).parents
 
 
 def test_r4_11d_a_symlinked_lock_file_is_refused_and_its_target_untouched(
@@ -755,7 +757,7 @@ def _timing_given_to_run_live(
         raise _Stop
 
     monkeypatch.setattr(rp, "run_live", spy)
-    base._cli(
+    rp.main(  # raw main: NO helper may add virtual time here
         ["--pair", "XBTUSD", "--live"],
         transport=transport,
         input_fn=lambda _: "RECORD LIVE",
@@ -774,18 +776,44 @@ def test_r4_n3a_a_real_transport_injected_into_main_gets_real_time(
     assert seen[0] == (time.sleep, time.monotonic)
 
 
-def test_r4_n3b_a_real_transport_never_runs_with_a_virtual_pair_passed_to_main(
+class _Proxy:
+    """A wrapper around a Transport that is NOT a Transport (a logging proxy, say)."""
+
+    def __init__(self, inner: Any) -> None:  # noqa: ANN401
+        self.inner = inner
+
+    def public(self, method: str, params: dict[str, str]) -> dict[str, Any]:
+        return self.inner.public(method, params)  # type: ignore[no-any-return]
+
+    def private(self, method: str, params: dict[str, str]) -> dict[str, Any]:
+        return self.inner.private(method, params)  # type: ignore[no-any-return]
+
+
+def test_r4_n3b_an_injected_fake_with_no_timing_gets_real_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Either main refuses, or it ignores the pair: no real order is ever paced virtually."""
+    """Virtual time is explicit opt-in: injecting a (non-Transport) fake never implies it."""
     base._sandbox(tmp_path, monkeypatch)
-    seen = _timing_given_to_run_live(
-        monkeypatch,
-        _OfflineTransport(Fake4()),
-        sleep=lambda _s: None,
-        clock=lambda: 0.0,
-    )
-    assert all(pair == (time.sleep, time.monotonic) for pair in seen)
+    seen = _timing_given_to_run_live(monkeypatch, Fake4())
+    assert seen == [(time.sleep, time.monotonic)]
+
+
+def test_r4_n3d_a_proxy_around_a_transport_gets_real_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base._sandbox(tmp_path, monkeypatch)
+    seen = _timing_given_to_run_live(monkeypatch, _Proxy(_OfflineTransport(Fake4())))
+    assert seen == [(time.sleep, time.monotonic)]
+
+
+def test_r4_n3e_guard_an_explicit_virtual_pair_is_passed_through_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GUARD (green today): the explicit opt-in still works."""
+    base._sandbox(tmp_path, monkeypatch)
+    pair = rp.virtual_time()
+    seen = _timing_given_to_run_live(monkeypatch, Fake4(), sleep=pair[0], clock=pair[1])
+    assert seen == [pair]
 
 
 def test_r4_n3c_a_falsey_injected_transport_is_used_not_replaced_by_a_real_one(

@@ -1,0 +1,74 @@
+# Probe: does a GitHub App installation token minted with only
+# `permission-administration: read` receive the `bypass_actors` field when
+# GETting each repository ruleset? Compared against github.token.
+#
+# THROWAWAY PROBE for ci-framework #525 - NEVER MERGE.
+# Drop into any repo that has the ORACLE_GUARD_RULES_APP_CLIENT_ID and
+# ORACLE_GUARD_RULES_APP_PRIVATE_KEY secrets and at least one repository ruleset.
+name: Probe ruleset bypass visibility
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/probe-ruleset-bypass-visibility.yml'
+
+permissions: {}
+
+jobs:
+  probe:
+    name: Probe bypass_actors visibility
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ secrets.ORACLE_GUARD_RULES_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ORACLE_GUARD_RULES_APP_PRIVATE_KEY }}
+          permission-administration: read
+
+      - name: Probe ruleset bypass_actors visibility
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_DEFAULT_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          JQ_ONE='{has_bypass_actors: has("bypass_actors"), type: (.bypass_actors|type), count: ((.bypass_actors // [])|length), current_user_can_bypass: .current_user_can_bypass}'
+          JQ_LIST='[.[] | {id, has_bypass_actors: has("bypass_actors")}]'
+
+          probe() {
+            # $1 = label, $2 = token, $3 = API path, $4 = jq filter
+            local label="$1" token="$2" path="$3" filter="$4" out rc=0
+            out="$(GH_TOKEN="$token" gh api "$path" 2>&1)" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              printf '| %s | FAILED: %s |\n' "$label" "$(printf '%s' "$out" | head -n 1)"
+            else
+              printf '| %s | %s |\n' "$label" "$(printf '%s' "$out" | jq -c "$filter")"
+            fi
+          }
+
+          # Collect ruleset ids with the app token. Zero ids (or a failed list call)
+          # means the probe cannot prove anything, so fail loudly.
+          if ! RULESET_IDS="$(GH_TOKEN="$GH_APP_TOKEN" gh api "repos/$REPO/rulesets" --jq '.[].id')" || [ -z "$RULESET_IDS" ]; then
+            msg='FAILED: ruleset list call failed or returned zero rulesets; probe proves nothing without one.'
+            echo "$msg" >&2
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          {
+            echo '| Token / endpoint | Result |'
+            echo '| --- | --- |'
+            while read -r id; do
+              [ -n "$id" ] || continue
+              probe "app token, GET ruleset $id" "$GH_APP_TOKEN" "repos/$REPO/rulesets/$id" "$JQ_ONE"
+              probe "github.token, GET ruleset $id" "$GH_DEFAULT_TOKEN" "repos/$REPO/rulesets/$id" "$JQ_ONE"
+            done <<< "$RULESET_IDS"
+            probe 'app token, LIST rulesets' "$GH_APP_TOKEN" "repos/$REPO/rulesets" "$JQ_LIST"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

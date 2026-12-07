@@ -1350,7 +1350,9 @@ def test_h6_drift_within_the_limit_proceeds(
 def test_h7_instructions_name_this_runs_orders_and_the_exact_residual(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fake = _accepting(fail_query_txid=SELL_B, entry_vol_exec="0.00008")
+    # Round 3 (#10): 0.00008 would be dust; 0.0002 keeps every leftover above ordermin (and the
+    # text "0.0001" below still only ever means the planned volume).
+    fake = _accepting(fail_query_txid=SELL_B, entry_vol_exec="0.0002")
     plan = _abort(fake, rp.ApiError)
     err = capsys.readouterr().err
     assert "DID NOT COMPLETE" in err
@@ -1686,13 +1688,17 @@ def test_r1_lost_flatten_reply_is_found_by_cl_ord_id_and_never_sold_twice(
 def test_r1_lost_open_flatten_reply_is_found_in_open_orders_and_cancelled(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Round 3 (#10): the leftover after the partial must stay at or above ordermin.
     fake = FakeKraken(
-        flatten_status="open", flatten_vol_exec="0.00005", lose_reply=(3, TimeoutError("lost"))
+        flatten_status="open",
+        flatten_vol_exec="0.00015",
+        entry_vol_exec="0.0003",
+        lose_reply=(3, TimeoutError("lost")),
     )
     _abort(fake, TimeoutError)
     assert SELL in _cancels(fake)
     assert FOREIGN not in _cancels(fake)
-    assert _sell_advice(capsys.readouterr().err) == [Decimal("0.00005")]  # R7: after the partial
+    assert _sell_advice(capsys.readouterr().err) == [Decimal("0.00015")]  # R7: after the partial
 
 
 # R2: cleanup scans until two consecutive clean scans and reports every order it found
@@ -1748,19 +1754,21 @@ def test_r3_pending_cancel_that_never_terminates_stays_unsettled_and_is_reported
 
 
 def test_r4_cancelled_close_that_partly_filled_is_queried_and_subtracted() -> None:
-    fake = FakeKraken(close_fill="0.00004")  # count 1, not pending
+    # Round 3 (#10): volumes chosen so the leftover (0.00018) is above ordermin.
+    fake = FakeKraken(entry_vol_exec="0.0003", close_fill="0.00012")  # count 1, not pending
     _fixture(fake)
-    assert _sells(fake) == [Decimal("0.00006")]
+    assert _sells(fake) == [Decimal("0.00018")]
     calls = [(m, p.get("txid")) for m, p in fake.private_calls]
     cancel_at = calls.index(("CancelOrder", CLOSE))
     assert ("QueryOrders", CLOSE) in calls[cancel_at + 1 :]
 
 
 def test_n1_residual_is_entry_vol_exec_minus_close_vol_exec_after_a_clean_cancel() -> None:
-    fake = FakeKraken(entry_vol_exec="0.00008", close_fill="0.00003")
+    # Round 3 (#10): leftover 0.00018 is above ordermin (the old 0.00005 would be dust).
+    fake = FakeKraken(entry_vol_exec="0.0003", close_fill="0.00012")
     fixture = _fixture(fake)
-    assert _sells(fake) == [Decimal("0.00005")]
-    assert sum(_sells(fake)) <= Decimal("0.00008") - Decimal("0.00003")
+    assert _sells(fake) == [Decimal("0.00018")]
+    assert sum(_sells(fake)) <= Decimal("0.0003") - Decimal("0.00012")
     assert fixture["provenance"]["complete"] is True
 
 
@@ -1915,13 +1923,15 @@ def test_n2_every_entry_txid_is_queried_and_its_fill_counted() -> None:
 
 
 def test_n2_every_released_close_is_cancelled_queried_and_subtracted() -> None:
-    fake = FakeKraken(extra_close_fill="0.00002")  # CLOSE (fill 0) and CLOSE_X (fill 0.00002)
+    # CLOSE (fill 0) and CLOSE_X (fill 0.00012); round 3 (#10): entry 0.0003 keeps the leftover
+    # (0.00018) above ordermin.
+    fake = FakeKraken(entry_vol_exec="0.0003", extra_close_fill="0.00012")
     _fixture(fake)
     assert {CLOSE, CLOSE_X} <= set(_cancels(fake))
     calls = [(m, p.get("txid")) for m, p in fake.private_calls]
     for close in (CLOSE, CLOSE_X):
         assert ("QueryOrders", close) in calls[calls.index(("CancelOrder", close)) + 1 :]
-    assert _sells(fake) == [Decimal("0.00008")]
+    assert _sells(fake) == [Decimal("0.00018")]
 
 
 # N4: the flatten identity is covered by test_r1_*.

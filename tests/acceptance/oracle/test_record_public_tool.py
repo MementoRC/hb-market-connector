@@ -394,3 +394,125 @@ def test_r3_13_failed_index_update_never_leaves_fixture_and_index_disagreeing(
     recorded = _read(index)["kraken-x"]["sha256"]
     assert hashlib.sha256(target.read_bytes()).hexdigest() == recorded
     assert _leftovers(fixtures) == ["kraken-x.json"]  # no temp file left behind
+
+
+# ------------------------------------------------ round 4 (Codex re-review of #388), finding 13
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _two_versions(pub: Any, fixtures: Path, monkeypatch: pytest.MonkeyPatch) -> str:  # noqa: ANN401
+    """Record kraken-x once (v1) and make the next fetch return v2; returns the url."""
+    url = "https://example.invalid/x"
+    monkeypatch.setattr(pub, "fetch", lambda _url: b'{"error": [], "result": {"v": 1}}')
+    pub.record("kraken-x", url)
+    assert (fixtures / "kraken-x.json").is_file()
+    monkeypatch.setattr(pub, "fetch", lambda _url: b'{"error": [], "result": {"v": 2}}')
+    return url
+
+
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["first-dir-sync", "second-dir-sync"])
+def test_r4_13a_a_directory_sync_failure_never_leaves_fixture_and_index_disagreeing(
+    fail_at: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The k-th directory fsync fails AFTER a rename. Whatever was renamed, bytes and hash agree.
+
+    k=1 is the index sync after the index rename; k=2 is the sync after the fixture rename, which
+    makes the rollback of the index disagree with the already replaced fixture.
+    """
+    pub = _load("record_public")
+    fixtures, index = _record_env(pub, tmp_path, monkeypatch)
+    url = _two_versions(pub, fixtures, monkeypatch)
+    real_fsync = os.fsync
+    dir_syncs = {"n": 0}
+
+    def fsync_spy(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            dir_syncs["n"] += 1
+            if dir_syncs["n"] == fail_at:
+                raise OSError("EIO on the directory sync")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync_spy)
+    with contextlib.suppress(OSError):
+        pub.record("kraken-x", url)
+    assert dir_syncs["n"] >= fail_at  # the failure really happened
+    assert _sha(fixtures / "kraken-x.json") == _read(index)["kraken-x"]["sha256"]
+
+
+class _Crash(BaseException):
+    """The process dies here: no handler, no cleanup, nothing after this point runs."""
+
+
+@pytest.mark.parametrize("dies_after", [1, 2], ids=["after-first-rename", "after-second-rename"])
+def test_r4_13b_a_crash_between_the_renames_is_repaired_by_the_next_writer(
+    dies_after: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Design: a crash can leave the pair disagreeing, but the next writer repairs it (journal).
+
+    Whatever order the writer uses, after a crash following its k-th rename the NEXT call of any
+    writer (here: record of another fixture) must leave kraken-x consistent again. The
+    after-second-rename case is a GUARD (green on the current code).
+    """
+    pub = _load("record_public")
+    fixtures, index = _record_env(pub, tmp_path, monkeypatch)
+    url = _two_versions(pub, fixtures, monkeypatch)
+    names = ("replace", "rename", "link", "unlink", "remove", "chmod")
+    real = {name: getattr(os, name) for name in names}
+    state = {"renames": 0, "dead": False}
+
+    def guarded(name: str) -> Any:  # noqa: ANN401
+        def call(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            if state["dead"]:
+                raise _Crash  # a dead process runs nothing more
+            result = real[name](*args, **kwargs)
+            if name in ("replace", "rename", "link"):
+                state["renames"] += 1
+                if state["renames"] == dies_after:
+                    state["dead"] = True
+                    raise _Crash
+            return result
+
+        return call
+
+    for name in names:
+        monkeypatch.setattr(os, name, guarded(name))
+    with contextlib.suppress(_Crash):
+        pub.record("kraken-x", url)
+    for name, function in real.items():  # a new process starts: the real calls are back
+        monkeypatch.setattr(os, name, function)
+    pub.record("kraken-y", url)
+    for name in ("kraken-x", "kraken-y"):
+        assert _sha(fixtures / f"{name}.json") == _read(index)[name]["sha256"], name
+
+
+# ------------------------------------------------ round 4, finding 14 (index half)
+
+
+@pytest.mark.parametrize("name", ["record_public", "record_private"])
+def test_r4_14b_the_fcntl_free_index_writer_still_syncs_the_directory_after_the_rename(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    module = _load(name)
+    assert module.fcntl is None
+    index = tmp_path / "INDEX.toml"
+    module.update_index(_entry("first"), index)
+    real_fsync, real_replace = os.fsync, os.replace
+    events: list[str] = []
+
+    def fsync_spy(fd: int) -> None:
+        events.append("fsync-dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync-file")
+        real_fsync(fd)
+
+    def replace_spy(src: Any, dst: Any) -> None:  # noqa: ANN401
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", fsync_spy)
+    monkeypatch.setattr(os, "replace", replace_spy)
+    module.update_index(_entry("second"), index)
+    last_dir_sync = max((i for i, e in enumerate(events) if e == "fsync-dir"), default=-1)
+    assert last_dir_sync > events.index("replace")

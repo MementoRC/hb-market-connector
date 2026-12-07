@@ -18,11 +18,15 @@ GetApiKeyInfo is read first: the key needs query-open-trades, query-closed-trade
 modify-trades, and the account id (iban) it reports names the run lock. ClosedOrders is used to
 recover orders whose AddOrder reply was lost (the entry, its released close, the flatten) and to
 read terminal children before the flatten is sized; it is paged with `with_cursor`/`cursor`,
-filtered by userref or cl_ord_id where possible and bounded by the run start and the pair. Public
-AssetPairs and Ticker are used to size the order. The entry orders are IOC limit buys priced at
-the highest tick within MAX_NOTIONAL_USD, every live AddOrder carries a short `deadline`, and the
-userref is a random negative number per run. Orders whose fate stays unknown are written to
-<XDG_STATE_HOME>/hb-oracle/unresolved-*.json and reconciled before the next live run.
+filtered by userref or cl_ord_id where possible and bounded by the run start (Kraken's own clock,
+public Time, with a bounded skew tolerance) and the pair (key, altname and wsname are one pair).
+Public AssetPairs, Ticker and Time are used to size the order and to date the run. The entry
+orders are IOC limit buys priced at the highest tick within MAX_NOTIONAL_USD, every live AddOrder
+carries a short `deadline`, and the userref is a random negative number per run. An unresolved
+record <XDG_STATE_HOME>/hb-oracle/unresolved-*.json is made durable (file and directory fsynced)
+BEFORE every live AddOrder, and is deleted only when the run proves clean; the next live run
+reconciles it and deletes it only when every order of that run is terminal with a known fill and
+the position is flat (residual below the minimum order size).
 
 Keys come only from the environment: KRAKEN_API_KEY, KRAKEN_API_SECRET. They, the nonce
 and the signature are never printed, logged or written.
@@ -71,12 +75,12 @@ except ImportError:  # Windows: a lock file replaces flock
     fcntl = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Collection, Iterator
 
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
 PRIVATE_DIR = FIXTURES_DIR / "private"
-TOOL_VERSION = "9"
+TOOL_VERSION = "10"
 LOCK_NAME = ".record_private.lock"
 JOURNAL_NAME = ".record.journal"  # record_public's index journal: every index writer repairs it
 UNRESOLVED_PREFIX = "unresolved-"
@@ -120,7 +124,11 @@ CL_ORD_ID_CLOSE_ERROR = "EOrder:cl_ord_id is not supported on conditional close"
 HOST = "https://api.kraken.com"
 PUBLIC_PREFIX = "/0/public/"
 PRIVATE_PREFIX = "/0/private/"
-ALLOWED_PUBLIC = frozenset({"AssetPairs", "Ticker"})
+ALLOWED_PUBLIC = frozenset({"AssetPairs", "Ticker", "Time"})
+CLOCK_SKEW_TOLERANCE_S = (
+    120  # an order opened this long before the run start (exchange time) counts
+)
+RECORD_VERSION = 2
 ALLOWED_PRIVATE = frozenset(
     {"GetApiKeyInfo", "AddOrder", "QueryOrders", "OpenOrders", "ClosedOrders", "CancelOrder"}
 )
@@ -556,6 +564,9 @@ class Cycle:
         self.flatten_txids: list[str] = []
         self.flatten_exec: Decimal | None = None
         self.flat = False
+        self.children_unknown = (
+            False  # the last read of the terminal children (ClosedOrders) failed
+        )
 
     def matches(self, order: Json) -> bool:
         return bool(order.get(self.key) == self.value)
@@ -598,7 +609,11 @@ class Run:
         self.sell_done = False
         self.cleaned = False  # the cleanup affirmatively saw nothing of this run left open
         self.lookup_failed = False  # the last lookup of a lost entry failed (fate unknown)
-        self.started = time.time()  # epoch seconds: orders opened before it are not this run's
+        # epoch seconds in EXCHANGE time (public Time, set before the first order): orders opened
+        # before it (less the clock skew tolerance) are not this run's
+        self.started = time.time()
+        self.aliases = frozenset(plan.get("pair_aliases", ())) | {pair}  # one pair, every spelling
+        self.journal: UnresolvedJournal | None = None  # made durable before every live AddOrder
         self.last_deadline = 0.0  # epoch seconds after which the last live AddOrder is void
         self._attempts: dict[str, int] = {}
 
@@ -639,11 +654,14 @@ class Run:
 
         None means a tolerated rejection. An error reply that still carries txids is never
         tolerated: those orders are tracked. A live AddOrder carries a matching-engine
-        `deadline` (not recorded: the fixture keeps no timestamps).
+        `deadline` (not recorded: the fixture keeps no timestamps), and its unresolved record is
+        durable BEFORE it is sent: when that fails the order is not sent.
         """
         wire = params
         if method == "AddOrder" and params.get("validate") != "true":
             wire = {**params, "deadline": self._deadline()}
+            if self.journal is not None:
+                self.journal.save(self)
         try:
             result = self.t.private(method, wire)
         except ApiError as exc:
@@ -788,23 +806,29 @@ def dust_advice(run: Run, amount: Decimal, entry_exec: Decimal, sold: Decimal) -
     )
 
 
-def is_released_close(order: Json, entries: list[str], cycle: Cycle) -> bool:
-    """By refid, or by this cycle's identity on a sell (the refid may differ)."""
-    side = (order.get("descr") or {}).get("type")
-    return bool(order.get("refid") in entries or (cycle.matches(order) and side == "sell"))
+def is_child(run: Run, cycle: Cycle, order: Json) -> bool:
+    """THE ownership test of a child (released close) of a cycle, in OpenOrders and ClosedOrders.
+
+    On the run's pair (any spelling), opened inside the run window, and carrying the cycle's
+    identity on a sell. Its refid never disqualifies it; an order that echoes no identity at all
+    is still linked to the cycle by the refid of one of its entries.
+    """
+    if not in_scope(run, order):
+        return False
+    side = order["descr"].get("type")
+    return bool((cycle.matches(order) and side == "sell") or order.get("refid") in cycle.entries)
 
 
 def wait_released_closes(
     run: Run,
     cycle: Cycle,
-    entries: list[str],
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> list[str]:
     """Poll OpenOrders until a close released by the entry appears; every one listed is returned."""
     deadline = clock() + CLOSE_TIMEOUT_S
     while True:
-        found = _poll_closes(run, cycle, entries, "poll_open_orders")
+        found = _poll_closes(run, cycle, "poll_open_orders")
         if found:
             return found
         if clock() > deadline:
@@ -812,16 +836,13 @@ def wait_released_closes(
         sleep(POLL_INTERVAL_S)
 
 
-def _poll_closes(run: Run, cycle: Cycle, entries: list[str], base: str) -> list[str]:
+def _poll_closes(run: Run, cycle: Cycle, base: str) -> list[str]:
     """One OpenOrders snapshot (its own recorded step): the unsettled closes of this cycle."""
     open_orders = run.call(run.name(f"{cycle.prefix}{base}"), "OpenOrders", {}).get("open", {})
     found = [
         str(txid)
         for txid, order in open_orders.items()
-        if is_txid(txid)
-        and txid not in run.settled
-        and in_scope(run, order)
-        and is_released_close(order, entries, cycle)
+        if is_txid(txid) and txid not in run.settled and is_child(run, cycle, order)
     ]
     for txid in found:
         run.track(txid, cycle)
@@ -832,7 +853,6 @@ def _poll_closes(run: Run, cycle: Cycle, entries: list[str], base: str) -> list[
 def settle_closes(
     run: Run,
     cycle: Cycle,
-    entries: list[str],
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> Decimal:
@@ -847,7 +867,7 @@ def settle_closes(
             break
         sleep(CLOSE_SETTLE_POLL_S)
         slept += CLOSE_SETTLE_POLL_S
-        found = _poll_closes(run, cycle, entries, "settle_open_orders")
+        found = _poll_closes(run, cycle, "settle_open_orders")
         quiet = 0 if found else quiet + 1
         for close in found:
             total += cancel_released_close(run, cycle, close, sleep, clock)
@@ -941,10 +961,10 @@ def run_cycle(
     cycle.acked = True
     cycle.entries = list(entries)
     settle_entries(run, cycle, entries, sleep, clock)
-    closes = wait_released_closes(run, cycle, entries, sleep, clock)
+    closes = wait_released_closes(run, cycle, sleep, clock)
     for close in closes:
         cancel_released_close(run, cycle, close, sleep, clock)
-    settle_closes(run, cycle, entries, sleep, clock)
+    settle_closes(run, cycle, sleep, clock)
     # A close can fill between two OpenOrders snapshots and then only be in ClosedOrders: read
     # the terminal children of every entry too, and send no sell when that cannot be done.
     _learn_closed_closes(run, cycle, strict=True)
@@ -1152,9 +1172,26 @@ def run_live(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> Run:
-    """Execute the live sequence; SIGTERM ends it like Ctrl-C (the finally-cleanup runs)."""
+    """Execute the live sequence; SIGTERM ends it like Ctrl-C (the finally-cleanup runs).
+
+    A `plan["journal"]` (an UnresolvedJournal, set by main) is made durable before every live
+    AddOrder.
+    """
     with sigterm_raises():
         return _run_live(transport, pair, plan, red, sleep, clock)
+
+
+def exchange_now(transport: Any) -> float:  # noqa: ANN401
+    """Kraken's clock in epoch seconds (public Time, `unixtime`; Q-KRK-TIME-001).
+
+    Order times (`opentm`) are exchange time, so the run start must be too. A reply without a
+    usable `unixtime` (never seen from Kraken) falls back to the local clock, as before v10.
+    """
+    reply = transport.public("Time", {})
+    unixtime = reply.get("unixtime") if isinstance(reply, dict) else None
+    if isinstance(unixtime, int) and not isinstance(unixtime, bool) and unixtime > 0:
+        return float(unixtime)
+    return time.time()
 
 
 def recheck_price(run: Run) -> None:
@@ -1186,8 +1223,10 @@ def _run_live(
 ) -> Run:
     """Execute the live sequence; ALWAYS clean up in finally. The Run carries the evidence."""
     run = Run(transport, pair, plan, red)
+    run.journal = plan.get("journal")
     ok = False
     try:
+        run.started = exchange_now(transport)  # before the first order, in the clock of its opentm
         probe = entry_params(pair, plan, userref=True, cl_ord_id=True)
         probe["validate"] = "true"
         reply = run.call("probe_add_order", "AddOrder", probe, tolerate=exclusive_rejected)
@@ -1321,17 +1360,24 @@ def _classify(owner: Cycle, txid: str, order: Json) -> None:
         owner.closes.add(txid)
 
 
+def _on_pair(order: Json, aliases: Collection[str]) -> bool:
+    """The order's pair is one of the spellings (AssetPairs key, altname, wsname) of the pair."""
+    descr = order.get("descr")
+    pair = descr.get("pair") if isinstance(descr, dict) else None
+    return isinstance(pair, str) and pair in aliases
+
+
 def in_scope(run: Run, order: Json) -> bool:
-    """An order of the run's own pair opened at or after the run start (nothing older, no alien).
+    """An order of the run's own pair opened inside the run window (nothing older, no alien).
 
     Only these are ever cancelled or counted: an earlier recording or another pair can carry
     the same userref.
     """
-    if not isinstance(order, dict):
-        return False
-    descr = order.get("descr")
-    on_pair = isinstance(descr, dict) and descr.get("pair") == run.pair
-    return on_pair and _opened_since(order, run.started)
+    return (
+        isinstance(order, dict)
+        and _on_pair(order, run.aliases)
+        and _opened_since(order, run.started)
+    )
 
 
 def _scan(run: Run) -> list[str]:
@@ -1379,7 +1425,8 @@ def _closed_search(run: Run, params: Params, wanted: Callable[[Json], bool]) -> 
 
 
 def _opened_since(order: Json, started: float) -> bool:
-    """Opened at or after the run start; a missing, null or malformed opentm is rejected."""
+    """Opened inside the run window: at or after `started` (EXCHANGE time) less the clock skew
+    tolerance. A missing, null or malformed opentm is rejected."""
     opened = order.get("opentm")
     if opened is None or isinstance(opened, bool):
         return False
@@ -1387,7 +1434,7 @@ def _opened_since(order: Json, started: float) -> bool:
         moment = float(opened)
     except (TypeError, ValueError):
         return False
-    return math.isfinite(moment) and moment >= started
+    return math.isfinite(moment) and moment >= started - CLOCK_SKEW_TOLERANCE_S
 
 
 def _lookup_entries(run: Run, cycle: Cycle) -> Json:
@@ -1403,7 +1450,7 @@ def _lookup_entries(run: Run, cycle: Cycle) -> Json:
         return (
             cycle.matches(order)
             and descr.get("type") == "buy"
-            and descr.get("pair") == run.pair
+            and _on_pair(order, run.aliases)
             and _opened_since(order, run.started)
         )
 
@@ -1415,15 +1462,17 @@ def _learn_closed_closes(run: Run, cycle: Cycle, strict: bool = False) -> None:
 
     Each child is counted once, by txid (a cancelled close is listed there too). When `strict`
     (before the flatten is sized) a child whose fill cannot be read raises, so nothing is sold
-    on a guess; otherwise its fill stays unknown. A failed lookup always raises.
+    on a guess; otherwise its fill stays unknown. A failed lookup always raises, and the cycle
+    then has children nobody has seen (`children_unknown`: the advice must not name a sell).
+    The children are those `is_child` accepts, the same test OpenOrders goes through.
     """
-
-    def is_close(order: Json) -> bool:
-        descr = order.get("descr")
-        side = descr.get("type") if isinstance(descr, dict) else None
-        return order.get("refid") in cycle.entries and side == "sell" and in_scope(run, order)
-
-    for txid, info in _closed_search(run, {}, is_close).items():
+    try:
+        children = _closed_search(run, {}, lambda order: is_child(run, cycle, order))
+    except BaseException:
+        cycle.children_unknown = True
+        raise
+    cycle.children_unknown = False
+    for txid, info in children.items():
         run.track(txid, cycle)
         run.settled.add(txid)  # ClosedOrders lists terminal orders only
         cycle.closes.add(txid)
@@ -1668,7 +1717,29 @@ def _held_advice(run: Run, cycle: Cycle, entry_exec: Decimal) -> str:
     )
 
 
+def _children_unknown_advice(cycle: Cycle) -> str:
+    """ClosedOrders could not be read: an unseen child may have sold, so no amount is advised."""
+    known = []
+    if cycle.entry_exec is not None:
+        known.append(f"the entry filled {fmt(cycle.entry_exec)}")
+    if cycle.close_fills:
+        executed = ", ".join(fmt(fill) for fill in cycle.close_fills.values())
+        known.append(f"the closes read so far executed {executed}")
+    if cycle.flatten_exec is not None:
+        known.append(
+            f"the flatten order (cl_ord_id {cycle.flatten_id}) executed {fmt(cycle.flatten_exec)}"
+        )
+    return (
+        "the terminal orders of this cycle could not be read back from ClosedOrders, so a close "
+        "or another child may already have sold part of the position. Known fills: "
+        f"{'; '.join(known) or 'none'}. Do not sell anything until ClosedOrders can be read and "
+        "the fills are added up in your Kraken account."
+    )
+
+
 def _flatten_advice(run: Run, cycle: Cycle) -> str:
+    if cycle.children_unknown:
+        return _children_unknown_advice(cycle)
     if cycle.flatten_id is not None:
         return _sent_flatten_advice(run, cycle)
     if cycle.entry_exec is not None:
@@ -2151,8 +2222,11 @@ def fetch_last(transport: Any, pair: str) -> Decimal:  # noqa: ANN401
 
 def build_plan(transport: Any, pair: str) -> Json:  # noqa: ANN401
     pairs = transport.public("AssetPairs", {"pair": pair})
-    info = next(iter(pairs.values()))
-    return plan_order(info, fetch_last(transport, pair))
+    key, info = next(iter(pairs.items()))
+    plan = plan_order(info, fetch_last(transport, pair))
+    spellings = {pair, key, info.get("altname"), info.get("wsname")}  # Q-KRK-PAIR-ALIAS-001
+    plan["pair_aliases"] = sorted(s for s in spellings if isinstance(s, str))
+    return plan
 
 
 def _price_drift_pct(first: Decimal, second: Decimal) -> Decimal:
@@ -2212,30 +2286,81 @@ def unresolved_orders(run: Run) -> list[Json]:
     return [dict(t) for t in {tuple(sorted(i.items())) for i in items}]
 
 
-def persist_unresolved(run: Run, account: str) -> Path | None:
-    """Write the unresolved orders to <state dir>/unresolved-*.json (0600, no credentials)."""
-    orders = unresolved_orders(run)
-    if not orders:
-        return None
-    directory = state_dir()
-    _private_state_dir(directory)
-    record = {
-        "version": 1,
+def needs_record(run: Run) -> bool:
+    """The record stays when an order is unresolved or a sent cycle is not known to be flat."""
+    return bool(unresolved_orders(run)) or any(c.sent and not c.flat for c in run.cycles.values())
+
+
+def build_record(run: Run, account: str) -> Json:
+    """Everything the next live run needs to prove this run settled (no credentials).
+
+    `orders` are the identities to look up (every cycle's userref or cl_ord_id, every flatten's
+    own cl_ord_id, every unsettled txid); `cycles` say which flatten belongs to which entry.
+    `started` is in exchange time (Run.started), like the opentm it is compared with.
+    """
+    cycles = [
+        {"identity": {c.key: c.value}, "flatten": [c.flatten_id] if c.flatten_id else []}
+        for c in run.cycles.values()
+        if c.sent
+    ]
+    items = [
+        *(c["identity"] for c in cycles),
+        *({"cl_ord_id": ident} for c in cycles for ident in c["flatten"]),
+        *unresolved_orders(run),
+    ]
+    return {
+        "version": RECORD_VERSION,
         "account": _account_digest(account),
         "pair": run.pair,
+        "aliases": sorted(run.aliases),
         "started": run.started,
         "safe_after": run.last_deadline + 2,  # no queued AddOrder of this run can run later
-        "orders": orders,
+        "dust": {
+            "ordermin": fmt(run.plan["ordermin"]),
+            "costmin": fmt(run.plan["costmin"]),
+            "last": fmt(run.plan["last"]),
+            "lot_decimals": int(run.plan["lot_decimals"]),
+        },
+        "cycles": cycles,
+        "orders": [dict(t) for t in dict.fromkeys(tuple(sorted(i.items())) for i in items)],
     }
-    path = directory / f"{UNRESOLVED_PREFIX}{uuid.uuid4().hex}.json"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    _fsync_dir(directory)
-    return path
+
+
+class UnresolvedJournal:
+    """The unresolved-order record of one live run: ONE file, rewritten atomically (0600).
+
+    `save` makes the current record durable (the file fsynced, then its directory) and raises
+    when it cannot. The run calls it BEFORE every live AddOrder, so no order is ever sent
+    without a durable record that names it; `clear` removes it once the run proved clean.
+    """
+
+    def __init__(self, account: str) -> None:
+        self.account = account
+        self.path = state_dir() / f"{UNRESOLVED_PREFIX}{uuid.uuid4().hex}.json"
+
+    def save(self, run: Run) -> None:
+        directory = self.path.parent
+        _private_state_dir(directory)
+        data = (json.dumps(build_record(run, self.account), sort_keys=True) + "\n").encode()
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".record.", suffix=".tmp")  # mode 0600
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())  # the contents are durable before the name exists
+            os.replace(tmp, self.path)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+            raise
+        _fsync_dir(directory)  # then the directory entry
+
+    def clear(self) -> None:
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            return
+        _fsync_dir(self.path.parent)
 
 
 def _unresolved_files() -> list[Path]:
@@ -2247,58 +2372,138 @@ def _matches_identity(order: Json, identity: Json) -> bool:
     return all(order.get(k) == v for k, v in identity.items() if k in ("userref", "cl_ord_id"))
 
 
+def _side(order: Json) -> Any:  # noqa: ANN401
+    descr = order.get("descr")
+    return descr.get("type") if isinstance(descr, dict) else None
+
+
+def _fills(order: Json) -> tuple[Decimal, Decimal] | None:
+    """(executed, base fee) of a TERMINAL order with a readable fill; None when unknown."""
+    if order.get("status") not in FINAL_STATUSES:
+        return None
+    executed = fill_amount(order.get("vol_exec"))
+    if executed is None:
+        return None
+    try:
+        return executed, base_fee_of(order)
+    except (RuntimeError, ArithmeticError, TypeError):
+        return None
+
+
+def _cycle_position(cycle: Json, orders: Json) -> Decimal | None:
+    """Base still held after one cycle: what its entries bought less every owned sell and fee.
+
+    Owned: the cycle's identity, its flatten's own cl_ord_id, or the refid of one of its entries.
+    None when an owned order is unreadable (its side or fill is unknown).
+    """
+    identity, flattens = cycle["identity"], set(cycle["flatten"])
+    entries = {t for t, o in orders.items() if _matches_identity(o, identity) and _side(o) == "buy"}
+    held = Decimal(0)
+    for txid, order in orders.items():
+        owned = (
+            txid in entries
+            or order.get("cl_ord_id") in flattens
+            or _matches_identity(order, identity)
+            or order.get("refid") in entries
+        )
+        if not owned:
+            continue
+        fills = _fills(order)
+        if fills is None or _side(order) not in ("buy", "sell"):
+            return None
+        executed, fee = fills
+        held += executed - fee if txid in entries else -(executed + fee)
+    return held
+
+
+def _record_settled(record: Json, orders: Json) -> bool:
+    """Every order terminal with a known fill, and what each cycle still holds is dust or less."""
+    if any(_fills(order) is None for order in orders.values()):
+        return False
+    dust = record["dust"]
+    plan = {k: Decimal(dust[k]) for k in ("ordermin", "costmin", "last")}
+    quantum = Decimal(1).scaleb(-int(dust["lot_decimals"]))
+    for cycle in record["cycles"]:
+        held = _cycle_position(cycle, orders)
+        if held is None or held <= -quantum:  # unknown, or sold more than bought (maybe SHORT)
+            return False
+        left = max(held, Decimal(0)).quantize(quantum, rounding=ROUND_DOWN)
+        if left > 0 and not is_dust(plan, left):
+            return False
+    return True
+
+
+def _cancel_and_read(
+    t: Any,  # noqa: ANN401
+    txid: str,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> Json:
+    """Cancel an order of an earlier run and read it back terminal (so its fill is known)."""
+    t.private("CancelOrder", {"txid": txid})
+    info = _poll_terminal(t, txid, sleep, clock)
+    if info is None:
+        raise RefusedError("an order of an earlier run could not be confirmed cancelled")
+    return info
+
+
+def _earlier_orders(
+    t: Any,  # noqa: ANN401
+    record: Json,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> Json:
+    """Every order of the earlier run, terminal: ClosedOrders by identity, open ones cancelled.
+
+    One ownership test for both lists: the record's identity, the pair (any spelling) and an
+    opentm inside the window of its start (exchange time). A txid the record names that neither
+    list shows is read with QueryOrders. Raises when anything cannot be established.
+    """
+    started = float(record["started"])
+    aliases = {*(record.get("aliases") or ()), record["pair"]}
+    identities: list[Json] = [i for i in record["orders"] if "txid" not in i]
+
+    def mine(order: Json) -> bool:
+        return (
+            _on_pair(order, aliases)
+            and _opened_since(order, started)
+            and any(_matches_identity(order, i) for i in identities)
+        )
+
+    orders: Json = {}
+    for identity in identities:
+        orders.update(closed_search(t, {k: str(v) for k, v in identity.items()}, mine))
+    known = {i["txid"] for i in record["orders"] if is_txid(i.get("txid"))} | set(orders)
+    opened = t.private("OpenOrders", {}).get("open", {})
+    known |= {x for x, o in opened.items() if is_txid(x) and isinstance(o, dict) and mine(o)}
+    for txid, order in opened.items():
+        if not (is_txid(txid) and isinstance(order, dict)):
+            continue
+        if txid in known or order.get("refid") in known:
+            orders[txid] = _cancel_and_read(t, txid, sleep, clock)
+    for txid in sorted(known - set(orders)):
+        info = t.private("QueryOrders", {"txid": txid}).get(txid)
+        orders[txid] = info if isinstance(info, dict) else {}
+    return orders
+
+
 def _reconcile_record(
     t: Any,  # noqa: ANN401
     record: Json,
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> None:
-    """Cancel what is still open of one earlier run, after looking it up in OpenOrders/ClosedOrders.
+    """Settle one earlier run: wait out its queued orders, cancel what is open, prove it flat.
 
-    The identity (userref or cl_ord_id) is looked up in both lists (closed ones with the server
-    filter); the children of what is found (refid) are cancelled too. Only txids ever reach
-    CancelOrder. Raises when anything cannot be established.
+    Returns only when the entry and every owned child are terminal with known fills, the
+    flatten is accounted for and the residual is dust (below ordermin or costmin). Raises
+    otherwise, and the record is kept.
     """
-    pair, started = record["pair"], float(record["started"])
     wait = float(record["safe_after"]) - time.time()
     if wait > 0:  # a queued AddOrder of that run may still land until its deadline
         sleep(wait)
-    identities: list[Json] = list(record["orders"])
-    known = {i["txid"] for i in identities if is_txid(i.get("txid"))}
-
-    def mine(order: Json) -> bool:
-        descr = order.get("descr")
-        return (
-            isinstance(descr, dict)
-            and descr.get("pair") == pair
-            and _opened_since(order, started)
-            and any(_matches_identity(order, i) for i in identities if "txid" not in i)
-        )
-
-    for identity in identities:
-        params: Params = {k: str(v) for k, v in identity.items() if k != "txid"}
-        if params:
-            known |= set(closed_search(t, params, mine))
-    opened = t.private("OpenOrders", {}).get("open", {})
-    known |= {x for x, o in opened.items() if is_txid(x) and isinstance(o, dict) and mine(o)}
-    for txid, order in opened.items():
-        if not is_txid(txid) or not isinstance(order, dict):
-            continue
-        listed = txid in known or order.get("refid") in known
-        if listed and not _cancel_confirmed(t, txid, sleep, clock):
-            raise RefusedError("an order of an earlier run could not be confirmed cancelled")
-
-
-def _cancel_confirmed(
-    t: Any,  # noqa: ANN401
-    txid: str,
-    sleep: Callable[[float], None],
-    clock: Callable[[], float],
-) -> bool:
-    result = t.private("CancelOrder", {"txid": txid})
-    if int(result.get("count") or 0) >= 1 and not result.get("pending"):
-        return True
-    return _poll_terminal(t, txid, sleep, clock) is not None
+    if not _record_settled(record, _earlier_orders(t, record, sleep, clock)):
+        raise RefusedError("an earlier run is not proven settled (fills unknown or not flat)")
 
 
 def reconcile_unresolved(
@@ -2309,8 +2514,9 @@ def reconcile_unresolved(
 ) -> str | None:
     """Settle the unresolved orders of earlier runs of this account BEFORE any live AddOrder.
 
-    Returns the reason to refuse, or None. A record is deleted only when its orders were looked
-    up and everything still open was cancelled; an unreadable record or a failing lookup refuses.
+    Returns the reason to refuse, or None. A record is deleted only when its run is proven
+    settled (see `_reconcile_record`); an unreadable record, a failing lookup or a run that is
+    not proven flat keeps the record and refuses.
     """
     digest = _account_digest(account)
     for path in _unresolved_files():
@@ -2322,6 +2528,7 @@ def reconcile_unresolved(
                 continue  # another account's record: not ours to settle
             _reconcile_record(t, record, sleep, clock)
             path.unlink()
+            _fsync_dir(path.parent)
         except Exception as exc:  # noqa: BLE001
             return (
                 f"cannot reconcile the unresolved record {path.name} ({type(exc).__name__}); "
@@ -2465,31 +2672,39 @@ def _record_session(
 ) -> int:
     """Run live and store the (possibly partial) fixture, even when an interrupt propagates.
 
-    Orders whose fate stayed unknown are persisted first, so the next live run reconciles them.
+    The unresolved record is durable before every live order; at the end it is rewritten with
+    the final state (the next live run reconciles it) or deleted when the run proved clean.
     """
     today, key, secret, account = ident
     red = Redactor(secrets=[key, secret])
+    journal = UnresolvedJournal(account)
     try:
-        run = run_live(t, pair, plan, red, *timing)
+        run = run_live(t, pair, {**plan, "journal": journal}, red, *timing)
     except BaseException as exc:  # noqa: BLE001
         if isinstance(exc, Exception):
             _report_failure(exc, red)
         run = getattr(exc, "run", None)
         if run is not None:
-            _persist(run, account)
+            _persist(run, journal)
         if run is not None and run.steps:
             _finish(run, pair, today, key, secret, red)
         if not isinstance(exc, Exception):
             raise
         return 1
-    _persist(run, account)
+    _persist(run, journal)
     return _finish(run, pair, today, key, secret, red) if run.steps else 0
 
 
-def _persist(run: Run, account: str) -> None:
-    """Keep unresolved orders for the next run; failing to is reported, never hidden."""
+def _persist(run: Run, journal: UnresolvedJournal) -> None:
+    """Keep the record of a run that is not provably clean, delete it otherwise.
+
+    Failing to is reported, never hidden: the record written before the last live order stays.
+    """
     try:
-        persist_unresolved(run, account)
+        if needs_record(run):
+            journal.save(run)
+        else:
+            journal.clear()
     except (LockError, OSError) as exc:
         print(
             f"UNRESOLVED ORDERS NOT SAVED ({type(exc).__name__}): check the open orders of this "

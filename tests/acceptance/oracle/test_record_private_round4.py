@@ -4,6 +4,11 @@ Covers the 12 partly fixed round-3 items (1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13 an
 new findings (N1-N6). Item 13 (record_public) and the index half of item 14 live in
 test_record_public_tool.py. Test names carry the item: ``test_r4_<item>_...``.
 
+Owner decisions behind the round-4 rows (decisions.md): N1 = OD-008, N2 = OD-009, N3 = OD-010,
+item 3b = OD-011, item 8 = OD-012, item 10 = OD-013, item 11 = OD-014, item 13 (public
+writer) = OD-015. Each section header below repeats its id. Round 5 (test_record_private_round5.py)
+builds on these fakes.
+
 The module reuses the round-3 fakes (``Fake3``) and extends them with a few knobs (``Fake4``).
 No network, no keys, no live orders. Tests marked GUARD pass on the current code: they pin a
 behaviour the fixes must not lose (they close a coverage gap named in the review).
@@ -271,7 +276,7 @@ def test_r4_02_an_already_terminal_refid_only_close_is_found_in_closed_orders(
     assert base._sell_advice(err) == expected
 
 
-# ---------------------------------------------------------------------------- item 3
+# ---------------------------------------------------------------------------- item 3 (3b: OD-011)
 
 
 def test_r4_03a_a_sibling_released_after_the_settle_window_is_cancelled_on_success() -> None:
@@ -399,7 +404,7 @@ def test_r4_07b_a_closed_flatten_found_after_a_lost_reply_is_checked_against_the
     assert cycle.flat is False  # 0.0001 was requested
 
 
-# ---------------------------------------------------------------------------- item 8
+# ---------------------------------------------------------------------------- item 8 (OD-012)
 
 
 _ABSENT = object()  # the Ticker has no `a` field at all
@@ -447,7 +452,7 @@ def test_r4_08c_a_missing_or_unusable_ask_before_cycle_b_stops_it(ask: Any) -> N
     assert run.sell_done is False
 
 
-# ---------------------------------------------------------------------------- item 10
+# ---------------------------------------------------------------------------- item 10 (OD-013)
 
 
 def test_r4_10a_a_positive_residual_that_rounds_to_zero_is_not_marked_flat(
@@ -477,7 +482,7 @@ def test_r4_10b_guard_a_residual_under_costmin_but_over_ordermin_is_dust(
     assert "0.0003" in err
 
 
-# ---------------------------------------------------------------------------- item 11
+# ---------------------------------------------------------------------------- item 11 (OD-014)
 
 
 def _point_tmpdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> Path:
@@ -661,7 +666,7 @@ def test_r4_14a_the_fcntl_free_fixture_writer_still_syncs_the_directory_after_th
     assert last_dir_sync > events.index("link")
 
 
-# ---------------------------------------------------------------------------- N1
+# ---------------------------------------------------------------------------- N1 (OD-008)
 
 
 @pytest.mark.parametrize(
@@ -692,7 +697,7 @@ def test_r4_n1_a_historical_userref_buy_is_not_taken_for_the_lost_entry(stale: s
     assert cycle.entry_exec == Decimal("0.0001")  # not the old order's 0.0005
 
 
-# ---------------------------------------------------------------------------- N2
+# ---------------------------------------------------------------------------- N2 (OD-009)
 
 
 def test_r4_n2_advice_after_a_late_close_fill_uses_the_residual_that_is_really_left(
@@ -717,7 +722,7 @@ def test_r4_n2_advice_after_a_late_close_fill_uses_the_residual_that_is_really_l
     assert base._sell_advice(err) == [Decimal("0.00013")]
 
 
-# ---------------------------------------------------------------------------- N3
+# ---------------------------------------------------------------------------- N3 (OD-010)
 
 
 class _Stop(Exception):  # noqa: N818

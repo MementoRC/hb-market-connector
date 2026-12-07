@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import json
 import re
 import sys
+import time
 import tomllib
 import uuid
 from datetime import UTC, datetime
@@ -58,6 +60,15 @@ FLATTENS = (SELL, SELL_B)
 
 
 CLOSE_OF = {close: entry for entry, close in CLOSES.items()}
+# Round 5 (OD-022, OD-019): the answer of GetApiKeyInfo. Permission names and the `iban` field come
+# from the stored Kraken spec (Q-KRK-APIKEY-PERM-001..003, Q-KRK-APIKEY-IBAN-001).
+ACCOUNT_IBAN = "AA00 TEST 0000 0001"
+REQUIRED_PERMISSIONS = ("query-open-trades", "query-closed-trades", "modify-trades")
+KEY_INFO = {
+    "api_key_name": "oracle-test",
+    "permissions": ["query-funds", *REQUIRED_PERMISSIONS, "close-trades"],
+    "iban": ACCOUNT_IBAN,
+}
 FAKE_DEFAULTS: dict[str, Any] = {
     "last_prices": ["100000.0"],  # one price per Ticker call (the last one repeats)
     "probe_errors": None,  # error list for a validate probe (None: the live mutual-exclusion rule)
@@ -144,6 +155,11 @@ class FakeKraken:
         self.pending_reads: dict[str, int] = {}
         self.open_log: list[set[str]] = []  # the txids every OpenOrders reply listed
         self.cancel_exc_used: set[str] = set()
+        # GetApiKeyInfo is a read-only preflight: it is NOT in private_calls (which keeps meaning
+        # "orders and account data"); key_info_at has len(private_calls) at each such call.
+        self.key_info: dict[str, Any] = copy.deepcopy(KEY_INFO)
+        self.key_info_error: BaseException | None = None
+        self.key_info_at: list[int] = []
 
     def public(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         self.public_calls.append(method)
@@ -174,6 +190,11 @@ class FakeKraken:
         raise _api(method, [text])
 
     def private(self, method: str, params: dict[str, str]) -> dict[str, Any]:
+        if method == "GetApiKeyInfo":
+            self.key_info_at.append(len(self.private_calls))
+            if self.key_info_error is not None:
+                raise self.key_info_error
+            return copy.deepcopy(self.key_info)
         self.private_calls.append((method, dict(params)))
         self.counts[method] = self.counts.get(method, 0) + 1
         if self.o["on_private"] is not None:
@@ -261,6 +282,7 @@ class FakeKraken:
             "status": status,
             "vol": sent["volume"],
             "vol_exec": self.flatten_vol_exec or sent["volume"],
+            "opentm": time.time(),
             "descr": self._descr({"pair": "XBTUSD", "type": "sell", "ordertype": "market"}),
         }
         if "cl_ord_id" in sent:
@@ -308,7 +330,7 @@ class FakeKraken:
             "status": "open" if self.entry_polls[txid] <= self.o["entry_open_polls"] else "closed",
             "vol": "0.0001",
             "vol_exec": vol_exec,
-            "opentm": 1.7e9,
+            "opentm": time.time(),  # round 5 (OD-027): orders of this run are opened "now"
             "fee": self.o["entry_fee"] or "0.04",
             "trades": ["TRADE-ID-1"],
             "descr": descr,
@@ -357,7 +379,7 @@ class FakeKraken:
             open_orders[close] = {
                 "status": "open",
                 "refid": self.o["close_refid"] or entry,
-                "opentm": 1.7e9,
+                "opentm": time.time(),
                 **identity,
                 "descr": self._descr(
                     {"pair": "XBTUSD", "type": "sell", "ordertype": "limit", "price": "150000.0"}
@@ -367,7 +389,7 @@ class FakeKraken:
             if txid in self.sent and self.o["flatten_status"] == "open":
                 info = self._flatten_info(txid)
                 if info["status"] == "open":
-                    open_orders[txid] = {**info, "refid": None, "opentm": 1.7e9}
+                    open_orders[txid] = {**info, "refid": None, "opentm": time.time()}
         return open_orders
 
 
@@ -449,7 +471,7 @@ def test_redaction_keeps_refid_to_entry_placeholder_and_strips_secrets() -> None
     assert entry_ph == "TXID-1"
     (close_ph,) = orders
     assert orders[close_ph]["refid"] == entry_ph
-    assert orders[close_ph]["userref"] == -17
+    assert orders[close_ph]["userref"] == int(_adds(fake)[1]["userref"])  # round 5 (OD-019)
     assert "cl_ord_id" not in orders[close_ph]
     assert "other_open_orders_dropped" not in open_step["response"]["result"]
     b_open = _steps(fixture, "b_", "OpenOrders")[0]["response"]["result"]["open"]
@@ -507,7 +529,7 @@ def test_dry_run_makes_no_private_calls(capsys: pytest.CaptureFixture[str]) -> N
     assert code == 0
     assert fake.private_calls == []
     assert "DRY RUN" in out
-    assert "AddOrder" in out and "-17" in out
+    assert "AddOrder" in out and '"userref": "-' in out  # round 5 (OD-019): a per-run negative ref
 
 
 def test_live_gate_needs_flag_and_exact_phrase() -> None:
@@ -579,9 +601,9 @@ def test_request_plan_is_probe_then_two_cycles_in_order() -> None:
     assert [m for m, _ in reqs] == ["AddOrder", *CYCLE_METHODS, *CYCLE_METHODS]
     probe, a_entry, b_entry = reqs[0][1], reqs[1][1], reqs[7][1]
     assert probe["validate"] == "true"
-    assert probe["userref"] == "-17"
+    assert probe["userref"] == str(plan["userref"])  # round 5 (OD-019): per run, not -17
     assert probe["cl_ord_id"]
-    assert a_entry["userref"] == "-17"
+    assert a_entry["userref"] == str(plan["userref"])
     assert "cl_ord_id" not in a_entry
     assert "validate" not in a_entry
     assert b_entry["cl_ord_id"]
@@ -598,8 +620,8 @@ def test_dry_run_lists_all_requests_and_probe_shows_validate_true(
     assert len(lines) == 13
     assert "AddOrder" in lines[0]
     assert '"validate": "true"' in lines[0]
-    assert "-17" in lines[0] and "cl_ord_id" in lines[0]
-    assert "-17" in lines[1] and "cl_ord_id" not in lines[1]
+    assert '"userref": "-' in lines[0] and "cl_ord_id" in lines[0]  # round 5 (OD-019)
+    assert '"userref": "-' in lines[1] and "cl_ord_id" not in lines[1]
     assert "cl_ord_id" in lines[7] and "userref" not in lines[7]
     assert all("validate" not in ln for ln in lines[1:])
     assert fake.private_calls == []
@@ -611,7 +633,7 @@ def test_probe_is_first_private_call_and_is_validate_only() -> None:
     method, params = fake.private_calls[0]
     assert method == "AddOrder"
     assert params["validate"] == "true"
-    assert params["userref"] == "-17"
+    assert -(2**31) <= int(params["userref"]) < 0  # round 5 (OD-019): per-run negative int32
     assert params["cl_ord_id"]
 
 
@@ -623,7 +645,8 @@ def test_no_non_probe_add_order_carries_both_userref_and_cl_ord_id() -> None:
     for params in adds[1:]:
         assert not ("userref" in params and "cl_ord_id" in params)
         assert "validate" not in params
-    assert adds[1]["userref"] == "-17" and "cl_ord_id" not in adds[1]
+    assert -(2**31) <= int(adds[1]["userref"]) < 0  # round 5 (OD-019)
+    assert "cl_ord_id" not in adds[1]
     assert adds[3]["cl_ord_id"] and "userref" not in adds[3]
 
 
@@ -1368,7 +1391,7 @@ def test_h7_instructions_name_this_runs_orders_and_the_exact_residual(
     assert _sell_advice(err) == []
     assert "0.0001" not in err  # never the planned volume when the residual is known
     assert ENTRY not in err and SELL not in err  # cycle A is flat: do not tell the user to sell
-    assert "userref -17" not in err
+    assert f"userref {plan.get('userref', -17)}" not in err  # round 5 (OD-019)
     assert "cancel any order" not in err.lower()
 
 

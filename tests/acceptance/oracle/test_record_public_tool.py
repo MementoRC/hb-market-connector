@@ -15,6 +15,7 @@ import importlib.util
 import os
 import re
 import stat
+import subprocess
 import sys
 import tomllib
 from datetime import UTC, date, datetime, time
@@ -253,7 +254,10 @@ def test_m10_p3_a_failed_replace_leaves_the_old_index_and_no_temp_file(
     assert _leftovers(tmp_path) == []
 
 
-@pytest.mark.skipif(fcntl is None, reason="fcntl is unavailable on this platform")
+@pytest.mark.skipif(
+    fcntl is None,
+    reason="OD-034: flock is POSIX only; the fallback lock is covered by test_n13/test_r4_14b",
+)
 def test_m10_writer_locks_exclusively_and_merges_a_concurrent_writer(
     writer: Any,  # noqa: ANN401
     tmp_path: Path,
@@ -396,7 +400,7 @@ def test_r3_13_failed_index_update_never_leaves_fixture_and_index_disagreeing(
     assert _leftovers(fixtures) == ["kraken-x.json"]  # no temp file left behind
 
 
-# ------------------------------------------------ round 4 (Codex re-review of #388), finding 13
+# ------------------------------------------------ round 4 (Codex re-review), finding 13 (OD-015)
 
 
 def _sha(path: Path) -> str:
@@ -516,3 +520,98 @@ def test_r4_14b_the_fcntl_free_index_writer_still_syncs_the_directory_after_the_
     module.update_index(_entry("second"), index)
     last_dir_sync = max((i for i, e in enumerate(events) if e == "fsync-dir"), default=-1)
     assert last_dir_sync > events.index("replace")
+
+
+# ------------------------------------------------ round 5 (Codex re-review), item 16 (OD-031)
+
+
+@pytest.mark.parametrize(
+    "dies_after", [1, 2, 3], ids=["after-journal", "after-index", "after-fixture"]
+)
+def test_r5_16a_the_private_writer_repairs_a_crashed_public_record(
+    dies_after: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-16a | owner-decision | OD-031 (OD-015).
+
+    record_public crashes after its k-th rename (journal, index, fixture). The NEXT writer is
+    record_private.update_index on the same index: it must finish or undo the interrupted record
+    (fixture and index agree again) and drop the journal, as the public writer does.
+    """
+    pub = _load("record_public")
+    priv = _load("record_private")
+    fixtures, index = _record_env(pub, tmp_path, monkeypatch)
+    url = _two_versions(pub, fixtures, monkeypatch)
+    names = ("replace", "rename", "link", "unlink", "remove", "chmod")
+    real = {name: getattr(os, name) for name in names}
+    state = {"renames": 0, "dead": False}
+
+    def guarded(name: str) -> Any:  # noqa: ANN401
+        def call(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            if state["dead"]:
+                raise _Crash  # a dead process runs nothing more
+            result = real[name](*args, **kwargs)
+            if name in ("replace", "rename", "link"):
+                state["renames"] += 1
+                if state["renames"] == dies_after:
+                    state["dead"] = True
+                    raise _Crash
+            return result
+
+        return call
+
+    for name in names:
+        monkeypatch.setattr(os, name, guarded(name))
+    with contextlib.suppress(_Crash):
+        pub.record("kraken-x", url)
+    for name, function in real.items():  # a new process starts: the real calls are back
+        monkeypatch.setattr(os, name, function)
+    assert (fixtures / pub.JOURNAL_NAME).is_file()  # the crash really left a journal
+    priv.update_index(_entry("kraken-private-z"), index)
+    assert _sha(fixtures / "kraken-x.json") == _read(index)["kraken-x"]["sha256"]
+    assert not (fixtures / pub.JOURNAL_NAME).exists()
+
+
+_LOCK_HOLDER = """
+import importlib.util, sys, time
+from pathlib import Path
+sys.modules["fcntl"] = None  # no flock: the fallback lock file
+spec = importlib.util.spec_from_file_location("holder", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+with module.index_lock(Path(sys.argv[2])):
+    print("locked", flush=True)
+    time.sleep(120)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="OD-031: the crash is a POSIX SIGKILL")
+@pytest.mark.parametrize("name", ["record_public", "record_private"])
+def test_r5_16b_a_killed_writer_does_not_strand_the_fcntl_free_lock(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-16b | owner-decision | OD-031: SIGKILL while the fallback lock is held.
+
+    The next writer (also without fcntl) must take the lock within its wait time instead of
+    failing with "locked by another writer" for ever.
+    """
+    index = tmp_path / "INDEX.toml"
+    holder = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-I", "-c", _LOCK_HOLDER, str(TOOLS / f"{name}.py"), str(index)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        holder.kill()  # SIGKILL: no finally, no unlink
+        holder.wait(timeout=10)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=10)
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    module = _load(name)
+    assert module.fcntl is None
+    monkeypatch.setattr(module, "LOCK_WAIT_S", 1.0)
+    module.update_index(_entry("after-the-crash"), index)
+    assert set(_read(index)) == {"after-the-crash"}

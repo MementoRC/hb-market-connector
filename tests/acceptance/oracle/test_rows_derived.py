@@ -177,6 +177,12 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     not called (neither encode nor decode). The same reply with ``refid`` removed (no entry
     listed, no other closer) keeps the order's own userref (-81) as its tag.
     The poll evidence is searched over all ``a_poll_open_orders`` steps (``_2``, ``_3``...).
+
+    Acknowledgement (audit item (b), OD-006, 2026-12-07): the tags ``-81`` / ``-82`` and the
+    group-5 layout are MIRRORED from the codec's own class docstring; there is no external
+    source (Kraken documents ``userref`` only as an int32, not any link layout). They are
+    therefore a documented-layout expectation, not an independent oracle. What IS independent
+    is the leg relation (a refid-linked released close is leg 1, the entry leg 0): OD-006.
     """
     raw = private_fixture(*C001_C002)
     assert raw["findings"]["C-001_released_close_refid_equals_entry_txid"] is True
@@ -203,6 +209,8 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     # released close (leg 1) = -(1 + 81) = -82.
     entry_userref = -(1 + ((5 << 4) | 0))
     close_userref = -(1 + ((5 << 4) | 1))
+    # Mirrored from the codec docstring (no external source, see the docstring note); the leg
+    # relation behind it is OD-006.
     assert (entry_userref, close_userref) == (-81, -82)
 
     def _legs(refid: str | None) -> list[Any]:
@@ -223,6 +231,7 @@ def test_d4_released_close_refid_is_entry_txid() -> None:
     # group ids must be present (not None) and be group 5.
     assert control.group_id == "5"
     assert leg.group_id == "5"
+    # "-82" is the codec's documented layout, not an external fact (OD-006 backs the leg relation).
     assert leg.link_tag == str(close_userref) == "-82"
     assert leg.link_tag != control.link_tag
 

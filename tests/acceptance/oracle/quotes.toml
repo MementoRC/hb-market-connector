@@ -262,3 +262,78 @@ id = "Q-KRK-WS1-BOOK-011"
 source = "kraken-ws-v1-book"
 text = "Bid price levels."
 locator = "WebSocket v1 book: Update, object field `b`"
+
+# Round 5 of the private recorder review (PR #388): quotes for the exchange facts the red
+# tests in test_record_private_round5.py rely on (OD-016 onward). All from the stored OpenAPI spec.
+
+[[quote]]
+id = "Q-KRK-CLOSED-CURSOR-001"
+source = "kraken-openapi-spot-rest"
+text = "`count` in the response is not the total number of matching orders. To read all results, use cursor pagination: set `with_cursor` and pass each `cursor.next` as `cursor` until the response has no `cursor.next`. If you still use offset pagination (`ofs`, deprecated), stop at the first page with fewer than 50 orders."
+locator = "paths./private/ClosedOrders.post.description"
+
+[[quote]]
+id = "Q-KRK-CLOSED-CURSOR-002"
+source = "kraken-openapi-spot-rest"
+text = "* `count` is `0` when `without_count` or `with_cursor` is `true`."
+locator = "components.schemas.closed-2.properties.result.properties.count.description"
+
+[[quote]]
+id = "Q-KRK-ADD-DEADLINE-001"
+source = "kraken-openapi-spot-rest"
+text = "RFC3339 timestamp (e.g. 2021-04-01T00:18:45Z) after which the matching engine should reject the new order request, in presence of latency or order queueing: min now() + 2 seconds, max now() + 60 seconds."
+locator = "components.schemas.add.properties.deadline.description"
+
+[[quote]]
+id = "Q-KRK-ADD-IOC-001"
+source = "kraken-openapi-spot-rest"
+text = "IOC (immediate-or-cancel) will immediately execute the amount possible and cancel any remaining balance rather than resting in the book."
+locator = "components.schemas.add.properties.timeinforce.description"
+
+[[quote]]
+id = "Q-KRK-ADD-OFLAGS-FCIB-001"
+source = "kraken-openapi-spot-rest"
+text = "* `fcib` prefer fee in base currency (default if selling)"
+locator = "components.schemas (order flags: oflags), fcib"
+
+[[quote]]
+id = "Q-KRK-CANCEL-001"
+source = "kraken-openapi-spot-rest"
+text = "Cancel a particular open order (or set of open orders) by `txid`, `userref` or `cl_ord_id`"
+locator = "paths./private/CancelOrder.post.description"
+
+[[quote]]
+id = "Q-KRK-CANCEL-PERM-001"
+source = "kraken-openapi-spot-rest"
+text = "**API Key Permissions Required:** `Orders and trades - Create & modify orders` or `Orders and trades - Cancel & close orders`"
+locator = "paths./private/CancelOrder.post.description"
+
+[[quote]]
+id = "Q-KRK-APIKEY-PERM-001"
+source = "kraken-openapi-spot-rest"
+text = "| `query-open-trades` | Orders and trades - Query open orders & trades |"
+locator = "paths./private/GetApiKeyInfo.post.responses.200 permissions table"
+
+[[quote]]
+id = "Q-KRK-APIKEY-PERM-002"
+source = "kraken-openapi-spot-rest"
+text = "| `query-closed-trades` | Orders and trades - Query closed orders & trades |"
+locator = "paths./private/GetApiKeyInfo.post.responses.200 permissions table"
+
+[[quote]]
+id = "Q-KRK-APIKEY-PERM-003"
+source = "kraken-openapi-spot-rest"
+text = "| `modify-trades` | Orders and trades - Create & modify orders |"
+locator = "paths./private/GetApiKeyInfo.post.responses.200 permissions table"
+
+[[quote]]
+id = "Q-KRK-APIKEY-IBAN-001"
+source = "kraken-openapi-spot-rest"
+text = "IIBAN (Internal IBAN) of the account associated with the API key"
+locator = "paths./private/GetApiKeyInfo.post.responses.200 result.iban.description"
+
+[[quote]]
+id = "Q-KRK-ORDER-OPENTM-001"
+source = "kraken-openapi-spot-rest"
+text = "Unix timestamp of when order was placed"
+locator = "components.schemas (order info) opentm.description"

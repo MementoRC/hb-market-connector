@@ -22,6 +22,7 @@ import os
 import re
 import signal
 import stat
+import time
 import tomllib
 from decimal import Decimal
 from pathlib import Path
@@ -109,16 +110,33 @@ class Fake3(base.FakeKraken):
         return super().private(method, params)
 
     def _closed_page(self, params: dict[str, str]) -> dict[str, Any]:
-        """ClosedOrders as Kraken serves it: 50 per page, `ofs` offset, `count` = total."""
+        """ClosedOrders as the stored Kraken spec describes it (round 5, OD-021).
+
+        50 orders per page. `count` is NOT the total (Q-KRK-CLOSED-CURSOR-001, -002): on a page
+        with fewer than 50 orders it is `ofs` plus the number returned, on a full page it is
+        250000 (one more than ofs + returned from 250000 on), and 0 with `with_cursor`. With
+        `with_cursor` true the reply carries `cursor.next` while more orders are available, and
+        `ofs` must be absent or 0. `cursor_only` (a Fake4 knob) simulates the removal of the
+        deprecated `ofs`: it is then ignored.
+        """
         self.private_calls.append(("ClosedOrders", dict(params)))
         self.counts["ClosedOrders"] = self.counts.get("ClosedOrders", 0) + 1
         if self.o["on_private"] is not None:
             self.o["on_private"]("ClosedOrders")
         self._maybe_fail("ClosedOrders", params)
-        history = self._closed_history(params)
-        offset = int(params.get("ofs", "0"))
-        page = dict(list(history.items())[offset : offset + 50])
-        return {"closed": page, "count": len(history)}
+        items = list(self._closed_history(params).items())
+        if params.get("with_cursor") == "true":
+            if params.get("ofs", "0") != "0":
+                raise base._api("ClosedOrders", ["EGeneral:Invalid arguments:ofs"])
+            start = int(params["cursor"].removeprefix("cur-")) if "cursor" in params else 0
+            reply: dict[str, Any] = {"closed": dict(items[start : start + 50]), "count": 0}
+            if start + 50 < len(items):
+                reply["cursor"] = {"next": f"cur-{start + 50}"}
+            return reply
+        offset = 0 if getattr(self, "cursor_only", False) else int(params.get("ofs", "0"))
+        page = dict(items[offset : offset + 50])
+        count = offset + len(page) if len(page) < 50 else 250000
+        return {"closed": page, "count": count}
 
     def _closed_history(self, params: dict[str, str]) -> dict[str, Any]:
         history: dict[str, Any] = {}
@@ -138,6 +156,7 @@ class Fake3(base.FakeKraken):
                         "status": "closed",
                         "vol": "0.0001",
                         "vol_exec": self.o["entry_vol_exec"],
+                        "opentm": time.time(),  # round 5 (OD-027): a missing opentm is rejected
                         "descr": self._descr(
                             {"pair": "XBTUSD", "type": "buy", "ordertype": "market"}
                         ),

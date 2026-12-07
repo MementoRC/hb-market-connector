@@ -92,6 +92,8 @@ FAKE_DEFAULTS: dict[str, Any] = {
     "cancel_exc": None,  # {txid: exception} raised ONCE by the first CancelOrder of that txid
     "close_error_txids": None,  # txids the tolerated cl_ord_id rejection ALSO carries
     "probe_txids": None,  # txids a validate=true success reply carries
+    "entry_price": None,  # round 3 (#9): average price string on the entry QueryOrders
+    "entry_cost": None,  # round 3 (#9): total cost string on the entry QueryOrders
 }
 
 
@@ -313,6 +315,10 @@ class FakeKraken:
         }
         if self.o["entry_oflags"]:
             info["oflags"] = self.o["entry_oflags"]
+        if self.o["entry_price"] is not None:
+            info["price"] = self.o["entry_price"]
+        if self.o["entry_cost"] is not None:
+            info["cost"] = self.o["entry_cost"]
         if self.o["entry_omit_vol_exec"]:
             info.pop("vol_exec")
         if info["status"] == "closed":
@@ -1239,9 +1245,11 @@ def test_h2_cleanup_cancels_known_then_rescans_then_cancels_released_then_rescan
     ("cancel_count", "pending", "entry_exec", "close_fill", "expected_sells"),
     [
         (0, False, "0.0001", "0.0001", []),  # the close filled: nothing to sell
-        (0, False, "0.0001", "0.00004", ["0.00006"]),
-        (1, True, "0.0001", "0.00004", ["0.00006"]),  # cancel pending: re-query, then residual
-        (1, True, "0.00008", "0.00005", ["0.00003"]),
+        # Round 3 (#10, owner decision): a leftover under ordermin 0.0001 is never sold, so the
+        # partial cases now use volumes whose leftover is at or above ordermin (same intent).
+        (0, False, "0.0003", "0.0001", ["0.0002"]),
+        (1, True, "0.0003", "0.0001", ["0.0002"]),  # cancel pending: re-query, then residual
+        (1, True, "0.00025", "0.00015", ["0.0001"]),
     ],
     ids=["close-filled", "count-0-partial", "pending-partial", "pending-short-entry"],
 )
@@ -1264,9 +1272,10 @@ def test_h3_flatten_only_the_residual_and_never_open_a_short(
 
 
 def test_h4_flatten_volume_is_the_executed_entry_volume_not_the_planned_one() -> None:
-    fake = FakeKraken(entry_vol_exec="0.00008")
+    # Round 3 (#10): 0.00008 is below ordermin; use an executed volume above the planned 0.0001.
+    fake = FakeKraken(entry_vol_exec="0.00012")
     _fixture(fake)
-    assert _sells(fake) == [Decimal("0.00008")]
+    assert _sells(fake) == [Decimal("0.00012")]
 
 
 # H5: a flatten is settled only once QueryOrders confirms closed AND vol_exec == vol
@@ -1840,10 +1849,13 @@ def test_n7_usd_quote_proceeds(quote: str, tmp_path: Path, monkeypatch: pytest.M
 def test_r7_abort_advice_uses_the_residual_left_after_a_partial_flatten(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fake = FakeKraken(flatten_status="open", flatten_vol_exec="0.00005")
+    # Round 3 (#10): the leftover 0.00015 must stay at or above ordermin, so the entry is 0.0003.
+    fake = FakeKraken(
+        flatten_status="open", flatten_vol_exec="0.00015", entry_vol_exec="0.0003"
+    )
     _abort(fake, RuntimeError, clock=_ticking_clock(10.0))  # the flatten never completes
     assert SELL in _cancels(fake)
-    assert _sell_advice(capsys.readouterr().err) == [Decimal("0.00005")]  # not the pre-sell 0.0001
+    assert _sell_advice(capsys.readouterr().err) == [Decimal("0.00015")]  # not the pre-sell 0.0003
 
 
 # R8: redaction catches short secrets and nested values in allowed fields
@@ -1995,20 +2007,29 @@ def test_n6_the_lock_is_released_after_a_successful_run(
 @pytest.mark.parametrize(
     ("fee", "oflags", "close_fill", "expected"),
     [
-        ("0.000002", "fcib", "0", "0.000098"),
-        ("0.000002", "fciq", "0", "0.0001"),  # a quote-currency fee does not reduce the base
-        ("0.000002", "fcib", "0.00004", "0.000058"),
+        # Round 3 (#9, #10): `fee` is QUOTE-denominated (USD); with fcib the base fee is
+        # fee / price = 0.2 / 100000 = 0.000002. The entry is 0.0003 so every leftover is >= ordermin.
+        ("0.2", "fcib", "0", "0.000298"),
+        ("0.2", "fciq", "0", "0.0003"),  # a quote-currency fee does not reduce the base
+        ("0.2", "fcib", "0.0001", "0.000198"),
     ],
     ids=["base-fee", "quote-fee", "base-fee-and-partial-close"],
 )
 def test_n8_flatten_never_sells_more_than_the_net_base_after_base_fees(
     fee: str, oflags: str, close_fill: str, expected: str
 ) -> None:
-    fake = FakeKraken(entry_fee=fee, entry_oflags=oflags, close_fill=close_fill)
+    fake = FakeKraken(
+        entry_fee=fee,
+        entry_oflags=oflags,
+        close_fill=close_fill,
+        entry_vol_exec="0.0003",
+        entry_price="100000.0",
+        entry_cost="30.0",
+    )
     _fixture(fake)
     assert _sells(fake) == [Decimal(expected)]
-    base_fee = Decimal(fee) if oflags == "fcib" else Decimal(0)
-    assert sum(_sells(fake)) <= Decimal("0.0001") - base_fee - Decimal(close_fill)
+    base_fee = Decimal(fee) / Decimal("100000.0") if oflags == "fcib" else Decimal(0)
+    assert sum(_sells(fake)) <= Decimal("0.0003") - base_fee - Decimal(close_fill)
 
 
 # N9: Ctrl-C during cleanup

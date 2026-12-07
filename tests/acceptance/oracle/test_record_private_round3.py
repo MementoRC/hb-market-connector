@@ -58,8 +58,7 @@ class Fake3(base.FakeKraken):
         query_by_client_id: str = "info",
         empty_add_at: int | None = None,
         flatten_split: bool = False,
-        entry_price: str | None = None,
-        entry_cost: str | None = None,
+        delayed_entry_s: float | None = None,
         visible_after_s: float | None = None,
         vt: dict[str, float] | None = None,
         accept_cl_ord_id_close: bool = False,
@@ -74,8 +73,8 @@ class Fake3(base.FakeKraken):
         self.query_by_client_id = query_by_client_id
         self.empty_add_at = empty_add_at
         self.flatten_split = flatten_split
-        self.entry_price = entry_price
-        self.entry_cost = entry_cost
+        self.delayed_entry_s = delayed_entry_s
+        self.delayed: tuple[str, dict[str, str]] | None = None
         self.visible_after_s = visible_after_s
         self.vt = vt if vt is not None else {"now": 0.0}
 
@@ -101,6 +100,10 @@ class Fake3(base.FakeKraken):
     def private(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         if len(self.private_calls) > 3000:
             raise RuntimeError("runaway: more than 3000 private calls")
+        if self.delayed is not None and self.vt["now"] >= (self.delayed_entry_s or 0.0):
+            txid, sent = self.delayed  # the late AddOrder is finally processed
+            self.sent[txid] = sent
+            self.delayed = None
         if method == "ClosedOrders":
             return self._closed_page(params)
         return super().private(method, params)
@@ -148,7 +151,12 @@ class Fake3(base.FakeKraken):
         return history
 
     def _add_order(self, params: dict[str, str]) -> dict[str, Any]:
-        reply = super()._add_order(params)
+        try:
+            reply = super()._add_order(params)
+        except BaseException:
+            if self.delayed_entry_s is not None and ENTRY in self.sent:
+                self.delayed = (ENTRY, self.sent.pop(ENTRY))  # accepted, but not visible yet
+            raise
         if self.empty_add_at == self.counts["AddOrder"]:
             return {}  # placed, but the reply carries no descr and no txid
         if self.flatten_split and reply.get("txid") == [SELL]:
@@ -172,11 +180,6 @@ class Fake3(base.FakeKraken):
         if by_client_id and self.query_by_client_id == "error":
             raise base._api("QueryOrders", ["EOrder:Unknown order"])
         out = super()._query_orders(txid)
-        if txid in (ENTRY, ENTRY_B):
-            if self.entry_price is not None:
-                out[txid]["price"] = self.entry_price
-            if self.entry_cost is not None:
-                out[txid]["cost"] = self.entry_cost
         if self.flatten_split and txid == SELL:
             out[SELL].update({"vol": "0.00006", "vol_exec": "0.00006"})
         return out
@@ -311,13 +314,15 @@ def test_r3_02b_advice_after_a_lost_entry_reply_subtracts_what_the_close_already
         close_has_userref=False,
         close_inherits_cl_ord_id=False,
         closed_includes_entries=True,
-        close_fill="0.00004",
+        entry_vol_exec="0.0003",
+        close_fill="0.00012",
         lose_reply=(2, TimeoutError("timed out")),
     )
     _go(fake, TimeoutError)
     err = capsys.readouterr().err
     assert base._sells(fake) == []  # cleanup never sells
-    assert base._sell_advice(err) == [Decimal("0.00006")]  # 0.0001 bought - 0.00004 sold
+    # 0.0003 bought - 0.00012 sold by the close (the leftover is above ordermin, so it is advised)
+    assert base._sell_advice(err) == [Decimal("0.00018")]
 
 
 def test_r3_02c_advice_does_not_say_to_sell_when_the_close_sold_everything(
@@ -449,15 +454,36 @@ def test_r3_08b_the_cap_is_rechecked_with_a_fresh_price_before_cycle_b() -> None
 
 
 def test_r3_09_a_quote_denominated_fcib_fee_is_converted_before_leaving_the_base_volume() -> None:
-    """QueryOrders `fee` is in QUOTE (USD): 0.04 USD at 100000 is 0.0000004 BTC, not 0.04 BTC."""
+    """QueryOrders `fee` is in QUOTE (USD): 0.12 USD at 100000 is 0.0000012 BTC, not 0.12 BTC."""
     fake = Fake3(
-        entry_fee="0.04",
+        entry_fee="0.12",
         entry_oflags="fcib",
         entry_price="100000.0",
-        entry_cost="10.0",
+        entry_cost="30.0",
+        entry_vol_exec="0.0003",
     )
     _complete(fake)
-    assert base._sells(fake) == [Decimal("0.0000996")]  # 0.0001 - 0.0000004
+    assert base._sells(fake) == [Decimal("0.0002988")]  # 0.0003 - 0.0000012
+
+
+def test_r3_09b_cost_over_vol_exec_is_used_when_price_is_absent() -> None:
+    """Owner decision: base fee = fee / price, or fee / (cost / vol_exec) when only cost exists."""
+    fake = Fake3(
+        entry_fee="0.12", entry_oflags="fcib", entry_cost="30.0", entry_vol_exec="0.0003"
+    )
+    _complete(fake)
+    assert base._sells(fake) == [Decimal("0.0002988")]
+
+
+def test_r3_09c_fcib_without_price_or_cost_is_fatal_and_sells_nothing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Owner decision: the quote fee cannot be converted, so abort (no guessing, no sell)."""
+    fake = Fake3(entry_fee="0.12", entry_oflags="fcib", entry_vol_exec="0.0003")
+    _, run = _go(fake, RuntimeError)
+    assert base._sells(fake) == []
+    assert run.sell_done is False
+    assert "DID NOT COMPLETE" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------- finding 10
@@ -480,6 +506,38 @@ def test_r3_10_a_residual_below_the_order_minimums_is_not_submitted_or_advised(
     assert base._sell_advice(err) == []  # no "sell 0.000002 XBTUSD at market" retry advice
     assert "minimum" in err.lower()
     assert "0.000002" in err  # the dust amount is named so the owner can deal with it
+
+
+def test_r3_10b_a_residual_below_ordermin_but_above_costmin_is_dust_too(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Owner decision: ordermin alone stops the sale. 0.00006 BTC = 6 USD > costmin 0.5 USD,
+    but it is below ordermin 0.0001 BTC, so nothing is sold and no retry is advised."""
+    fake = Fake3(close_fill="0.00006")
+    _, run = _go(fake, RuntimeError)
+    assert base._sells(fake) == []
+    assert run.sell_done is False
+    err = capsys.readouterr().err
+    assert base._sell_advice(err) == []
+    assert "minimum" in err.lower()
+    assert "0.00006" in err
+
+
+# ---------------------------------------------------------------------------- finding 4 (AddOrder)
+
+
+def test_r3_04b_a_delayed_add_order_is_still_found_and_its_close_cancelled() -> None:
+    """The entry reply is lost and the order only becomes visible after 6 virtual seconds
+    (more than two empty scans): cleanup must keep looking and cancel its released close."""
+    state, sleep, clock = _vt()
+    fake = Fake3(
+        closes_visible=True,
+        lose_reply=(2, TimeoutError("timed out")),
+        delayed_entry_s=6.0,
+        vt=state,
+    )
+    _go(fake, TimeoutError, sleep, clock)
+    assert CLOSE in base._cancels(fake)
 
 
 # ---------------------------------------------------------------------------- finding 11

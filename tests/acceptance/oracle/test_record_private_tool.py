@@ -1341,7 +1341,8 @@ def test_h6_drift_within_the_limit_proceeds(
     _sandbox(tmp_path, monkeypatch)
     fake = FakeKraken(last_prices=["100000.0", "99000.0"])  # -1%
     assert _live_main(fake) == 0
-    assert fake.public_calls.count("Ticker") == 2
+    # Round 3 (#8): plan + refresh after the confirmation + a fresh price before cycle B's entry.
+    assert fake.public_calls.count("Ticker") == 3
 
 
 # H7: the abort instructions come from tracked state
@@ -1858,9 +1859,7 @@ def test_r7_abort_advice_uses_the_residual_left_after_a_partial_flatten(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     # Round 3 (#10): the leftover 0.00015 must stay at or above ordermin, so the entry is 0.0003.
-    fake = FakeKraken(
-        flatten_status="open", flatten_vol_exec="0.00015", entry_vol_exec="0.0003"
-    )
+    fake = FakeKraken(flatten_status="open", flatten_vol_exec="0.00015", entry_vol_exec="0.0003")
     _abort(fake, RuntimeError, clock=_ticking_clock(10.0))  # the flatten never completes
     assert SELL in _cancels(fake)
     assert _sell_advice(capsys.readouterr().err) == [Decimal("0.00015")]  # not the pre-sell 0.0003
@@ -2018,7 +2017,8 @@ def test_n6_the_lock_is_released_after_a_successful_run(
     ("fee", "oflags", "close_fill", "expected"),
     [
         # Round 3 (#9, #10): `fee` is QUOTE-denominated (USD); with fcib the base fee is
-        # fee / price = 0.2 / 100000 = 0.000002. The entry is 0.0003 so every leftover is >= ordermin.
+        # fee / price = 0.2 / 100000 = 0.000002. The entry is 0.0003 so every leftover is
+        # at or above ordermin.
         ("0.2", "fcib", "0", "0.000298"),
         ("0.2", "fciq", "0", "0.0003"),  # a quote-currency fee does not reduce the base
         ("0.2", "fcib", "0.0001", "0.000198"),

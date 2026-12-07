@@ -468,9 +468,7 @@ def test_r3_09_a_quote_denominated_fcib_fee_is_converted_before_leaving_the_base
 
 def test_r3_09b_cost_over_vol_exec_is_used_when_price_is_absent() -> None:
     """Owner decision: base fee = fee / price, or fee / (cost / vol_exec) when only cost exists."""
-    fake = Fake3(
-        entry_fee="0.12", entry_oflags="fcib", entry_cost="30.0", entry_vol_exec="0.0003"
-    )
+    fake = Fake3(entry_fee="0.12", entry_oflags="fcib", entry_cost="30.0", entry_vol_exec="0.0003")
     _complete(fake)
     assert base._sells(fake) == [Decimal("0.0002988")]
 
@@ -512,8 +510,9 @@ def test_r3_10b_a_residual_below_ordermin_but_above_costmin_is_dust_too(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Owner decision: ordermin alone stops the sale. 0.00006 BTC = 6 USD > costmin 0.5 USD,
-    but it is below ordermin 0.0001 BTC, so nothing is sold and no retry is advised."""
-    fake = Fake3(close_fill="0.00006")
+    but it is below ordermin 0.0001 BTC, so nothing is sold and no retry is advised.
+    Entry 0.0001 minus close fill 0.00004 leaves exactly 0.00006."""
+    fake = Fake3(close_fill="0.00004")
     _, run = _go(fake, RuntimeError)
     assert base._sells(fake) == []
     assert run.sell_done is False

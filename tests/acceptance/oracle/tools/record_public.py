@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 LOCK_WAIT_S = 10.0
 PRIVATE_PREFIX = "kraken-private-"
+JOURNAL_NAME = ".record.journal"
 
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
@@ -153,6 +154,9 @@ def _index_block(entry: dict[str, Any]) -> str:
 
 
 def _fsync_dir(directory: Path) -> None:
+    """Make a rename durable. Windows cannot open a directory; everywhere else it is synced."""
+    if os.name == "nt":
+        return
     fd = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -174,8 +178,7 @@ def _replace_atomically(path: Path, data: bytes) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
-    if fcntl is not None:
-        _fsync_dir(path.parent)
+    _fsync_dir(path.parent)
 
 
 @contextlib.contextmanager
@@ -224,13 +227,46 @@ def _refuse_private_name(name: str, path: Path) -> None:
         raise ValueError(f"refusing {name!r}: it belongs to a private fixture entry")
 
 
+def _write_entries(path: Path, entries: dict[str, dict[str, Any]]) -> None:
+    text = HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
+    _replace_atomically(path, text.encode("utf-8"))
+
+
 def _merge_entry(entry: dict[str, Any], path: Path) -> None:
     """Merge `entry` into the index; the caller holds the lock."""
     entries = _read_entries(path)
     _refuse_private_name(entry["name"], path)
     entries[entry["name"]] = {**entries.get(entry["name"], {}), **entry}
-    text = HEADER + "".join(_index_block(entries[n]) for n in sorted(entries))
-    _replace_atomically(path, text.encode("utf-8"))
+    _write_entries(path, entries)
+
+
+def _sha_of(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def repair_journal(index_path: Path) -> None:
+    """Finish or undo an interrupted record(); the caller holds the lock.
+
+    The journal names the entry being written and the one it replaces. The fixture file is the
+    truth: when it already has the new bytes the index gets the new entry, otherwise the old one.
+    """
+    journal = index_path.parent / JOURNAL_NAME
+    if not journal.is_file():
+        return
+    data = json.loads(journal.read_text(encoding="utf-8"))
+    entry, old = data["entry"], data["old"]
+    name = entry["name"]
+    written = _sha_of(index_path.parent / f"{name}.json") == entry["sha256"]
+    wanted = entry if written else old
+    entries = _read_entries(index_path)
+    if entries.get(name) != wanted:
+        if wanted is None:
+            del entries[name]
+        else:
+            entries[name] = wanted
+        _write_entries(index_path, entries)
+    journal.unlink()
+    _fsync_dir(index_path.parent)
 
 
 def update_index(entry: dict[str, Any], path: Path = INDEX_PATH) -> None:
@@ -240,7 +276,25 @@ def update_index(entry: dict[str, Any], path: Path = INDEX_PATH) -> None:
     name that belongs to a private entry is refused.
     """
     with index_lock(path):
+        repair_journal(path)
         _merge_entry(entry, path)
+
+
+def _commit(entry: dict[str, Any], raw: bytes) -> None:
+    """Journal, then index, then fixture; a crash or failure in between is repaired or undone."""
+    entries = _read_entries(INDEX_PATH)
+    old = entries.get(entry["name"])
+    entries[entry["name"]] = {**(old or {}), **entry}
+    intent = {"entry": entries[entry["name"]], "old": old}
+    try:
+        _replace_atomically(INDEX_PATH.parent / JOURNAL_NAME, json.dumps(intent).encode("utf-8"))
+        _write_entries(INDEX_PATH, entries)
+        _replace_atomically(FIXTURES_DIR / f"{entry['name']}.json", raw)
+    except Exception:
+        with contextlib.suppress(Exception):
+            repair_journal(INDEX_PATH)  # else the next writer does it
+        raise
+    repair_journal(INDEX_PATH)  # complete: drops the journal
 
 
 def record(name: str, url: str) -> dict[str, str]:
@@ -257,22 +311,10 @@ def record(name: str, url: str) -> dict[str, str]:
         "file": f"fixtures/{name}.json",
     }
     with index_lock(INDEX_PATH):
+        repair_journal(INDEX_PATH)
         _refuse_private_name(name, INDEX_PATH)
-        old_index = INDEX_PATH.read_bytes() if INDEX_PATH.is_file() else None
-        _merge_entry(entry, INDEX_PATH)  # index first: a failure here leaves the fixture alone
-        try:
-            _replace_atomically(FIXTURES_DIR / f"{name}.json", raw)
-        except BaseException:
-            _restore_index(INDEX_PATH, old_index)  # fixture and index must keep agreeing
-            raise
+        _commit(entry, raw)
     return entry
-
-
-def _restore_index(path: Path, old: bytes | None) -> None:
-    if old is None:
-        path.unlink(missing_ok=True)
-    else:
-        _replace_atomically(path, old)
 
 
 def main(argv: list[str] | None = None) -> int:

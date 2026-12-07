@@ -10,6 +10,7 @@ Codex + Sourcery review of #388, plus round 2 (R9, N11, N12, N13). The tests cal
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import os
 import re
@@ -360,3 +361,36 @@ def test_n13_no_unconditional_fcntl_import_at_module_top(source: str | None) -> 
     text = path.read_text(encoding="utf-8")
     assert not re.search(r"^import fcntl", text, re.MULTILINE)
     assert not re.search(r"^from fcntl import", text, re.MULTILINE)
+
+
+# ------------------------------------------------ round 3 (Codex re-review of #388), finding 13
+
+
+def test_r3_13_failed_index_update_never_leaves_fixture_and_index_disagreeing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fixture is replaced and the INDEX replace then fails: bytes and hash must still agree.
+
+    Either order (index first) or a rollback of the fixture satisfies this.
+    """
+    pub = _load("record_public")
+    fixtures, index = _record_env(pub, tmp_path, monkeypatch)
+    monkeypatch.setattr(pub, "fetch", lambda _url: b'{"error": [], "result": {"v": 1}}')
+    pub.record("kraken-x", "https://example.invalid/x")
+    target = fixtures / "kraken-x.json"
+    assert _read(index)["kraken-x"]["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(pub, "fetch", lambda _url: b'{"error": [], "result": {"v": 2}}')
+    real_replace = os.replace
+
+    def replace_failing_on_the_index(src: Any, dst: Any) -> None:  # noqa: ANN401
+        if Path(dst) == index:
+            raise OSError("disk full")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace_failing_on_the_index)
+    with pytest.raises(OSError, match="disk full"):
+        pub.record("kraken-x", "https://example.invalid/x")
+    recorded = _read(index)["kraken-x"]["sha256"]
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == recorded
+    assert _leftovers(fixtures) == ["kraken-x.json"]  # no temp file left behind

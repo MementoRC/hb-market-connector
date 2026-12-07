@@ -181,6 +181,57 @@ def _replace_atomically(path: Path, data: bytes) -> None:
     _fsync_dir(path.parent)
 
 
+def _pid_alive(pid: int) -> bool:
+    """Whether a process with this pid exists. Windows cannot tell safely: always True there."""
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it exists but belongs to someone else
+    return True
+
+
+def _lock_holder_gone(lock_path: Path) -> int | None:
+    """The pid in a fallback lock file when that process is dead; None when held or unreadable."""
+    try:
+        pid = int(lock_path.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pid > 0 and not _pid_alive(pid) else None
+
+
+def acquire_lock_file(lock_path: Path, wait_s: float) -> None:
+    """Take the fcntl-free lock: a file holding our pid, created whole (never empty) by a link.
+
+    A lock whose holder died (SIGKILL leaves no finally) is detected by its pid and broken, so a
+    crashed process never strands it. FileExistsError when it stays held for `wait_s`.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        fd, tmp = tempfile.mkstemp(
+            dir=lock_path.parent, prefix=f".{lock_path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                handle.write(str(os.getpid()))
+            os.link(tmp, lock_path)
+            return
+        except FileExistsError:
+            dead = _lock_holder_gone(lock_path)
+            if dead is not None and _lock_holder_gone(lock_path) == dead:
+                with contextlib.suppress(FileNotFoundError):
+                    lock_path.unlink()
+                continue
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+        finally:
+            os.unlink(tmp)
+
+
 @contextlib.contextmanager
 def index_lock(path: Path) -> Iterator[None]:
     """Exclusive lock for the directory of `path` (flock; a lock file where fcntl is absent)."""
@@ -193,15 +244,10 @@ def index_lock(path: Path) -> Iterator[None]:
             os.close(lock_fd)  # closing the descriptor releases the lock
         return
     lock_path = path.parent / f".{path.name}.lock"
-    deadline = time.monotonic() + LOCK_WAIT_S
-    while True:
-        try:
-            os.close(os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except FileExistsError:
-            if time.monotonic() > deadline:
-                raise RuntimeError("the index is locked by another writer") from None
-            time.sleep(0.05)
+    try:
+        acquire_lock_file(lock_path, LOCK_WAIT_S)
+    except FileExistsError:
+        raise RuntimeError("the index is locked by another writer") from None
     try:
         yield
     finally:

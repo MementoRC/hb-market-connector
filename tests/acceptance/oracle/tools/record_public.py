@@ -258,9 +258,21 @@ def record(name: str, url: str) -> dict[str, str]:
     }
     with index_lock(INDEX_PATH):
         _refuse_private_name(name, INDEX_PATH)
-        _replace_atomically(FIXTURES_DIR / f"{name}.json", raw)
-        _merge_entry(entry, INDEX_PATH)
+        old_index = INDEX_PATH.read_bytes() if INDEX_PATH.is_file() else None
+        _merge_entry(entry, INDEX_PATH)  # index first: a failure here leaves the fixture alone
+        try:
+            _replace_atomically(FIXTURES_DIR / f"{name}.json", raw)
+        except BaseException:
+            _restore_index(INDEX_PATH, old_index)  # fixture and index must keep agreeing
+            raise
     return entry
+
+
+def _restore_index(path: Path, old: bytes | None) -> None:
+    if old is None:
+        path.unlink(missing_ok=True)
+    else:
+        _replace_atomically(path, old)
 
 
 def main(argv: list[str] | None = None) -> int:

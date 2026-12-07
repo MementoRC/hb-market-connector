@@ -18,7 +18,7 @@ file = "fixtures/kraken-depth-XBTUSD-10.json"
 [[fixture]]
 name = "kraken-private-c001-c002-2026-12-05"
 url = "private:kraken-rest-private-c001-c002-2026-12-05"
-recorded_utc = "2026-12-05T00:00:00Z"
+recorded_utc = "2026-12-05"
 sha256 = "e5c5bd2037cc15d0e44de8666793f75d8a01f01443dfebbd074ddfe30b5843d6"
 file = "fixtures/private/kraken_c001_c002_2026-12-05.json"
 source = "kraken private REST: AddOrder, QueryOrders, OpenOrders, CancelOrder"

@@ -72,7 +72,6 @@ CLOSE_SETTLE_S = 2.0  # after the first released close, keep looking for sibling
 CLOSE_SETTLE_POLL_S = 1.0
 CLOSE_QUIET_POLLS = 2
 MAX_SETTLE_POLLS = 20
-PRICE_MAX_AGE_S = 5.0  # a price check older than this is repeated before cycle B
 CLOSED_PAGE_LIMIT = 200
 NONCE_RE = re.compile(r"(?<![\d.])\d{13,}(?!\d)")
 USD_QUOTES = frozenset({"ZUSD", "USD"})
@@ -871,6 +870,16 @@ def run_lock(api_key: str | None = None) -> Iterator[None]:
         os.unlink(fallback)
 
 
+def virtual_time() -> tuple[Callable[[float], None], Callable[[], float]]:
+    """A (sleep, clock) pair where only sleep advances time: windows pass without waiting."""
+    state = {"now": 0.0}
+
+    def sleep(seconds: float) -> None:
+        state["now"] += seconds
+
+    return sleep, lambda: state["now"]
+
+
 def run_live(
     transport: Any,  # noqa: ANN401
     pair: str,
@@ -884,16 +893,12 @@ def run_live(
         return _run_live(transport, pair, plan, red, sleep, clock)
 
 
-def recheck_price(run: Run, clock: Callable[[], float]) -> None:
-    """Repeat the notional cap with a fresh ask when the last price check is stale."""
-    checked = run.plan.get("priced_at")
-    if checked is not None and clock() - checked < PRICE_MAX_AGE_S:
-        return
+def recheck_price(run: Run) -> None:
+    """Repeat the notional cap with a fresh ask before cycle B (always)."""
     _, price = fetch_prices(run.t, run.pair)
     notional = run.plan["volume"] * price
     if notional > MAX_NOTIONAL_USD:
         raise RuntimeError(f"refreshed notional {fmt(notional)} USD exceeds {MAX_NOTIONAL_USD}")
-    run.plan["priced_at"] = clock()
 
 
 def _run_live(
@@ -916,7 +921,7 @@ def _run_live(
                 run.track(str(txid))
             raise RuntimeError("the validate probe returned an order id; stopping")
         run_cycle(run, "a_", entry_params(pair, plan, userref=True), sleep, clock)
-        recheck_price(run, clock)  # the market buy of cycle B fills at the CURRENT ask
+        recheck_price(run)  # the market buy of cycle B fills at the CURRENT ask
         run_cycle(
             run,
             "b_",
@@ -1686,7 +1691,6 @@ def _live_refusal(
             f"refreshed notional {fmt(plan['volume'] * ask)} USD (ask) exceeds "
             f"MAX_NOTIONAL_USD {MAX_NOTIONAL_USD}; nothing sent"
         )
-    plan["priced_at"] = time.monotonic()
     return None
 
 
@@ -1713,7 +1717,17 @@ def main(
     transport: Any = None,  # noqa: ANN401
     input_fn: Callable[[str], str] = input,
     env: dict[str, str] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> int:
+    """Run the CLI. An injected transport is a simulation: time then advances virtually.
+
+    The real Transport always gets the real sleep and clock, so every live window is real.
+    """
+    if transport is not None and sleep is None and clock is None:
+        sleep, clock = virtual_time()
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -1751,7 +1765,7 @@ def main(
             if refusal:
                 print(f"REFUSED: {refusal}", file=sys.stderr)
                 return 2
-            return _record_session(t, args.pair, plan, today, key, secret)
+            return _record_session(t, args.pair, plan, (today, key, secret), (sleep, clock))
     except RuntimeError as exc:
         if str(exc) != LOCK_BUSY:
             raise
@@ -1771,14 +1785,14 @@ def _record_session(
     t: Any,  # noqa: ANN401
     pair: str,
     plan: Json,
-    today: str,
-    key: str,
-    secret: str,
+    ident: tuple[str, str, str],
+    timing: tuple[Callable[[float], None], Callable[[], float]],
 ) -> int:
     """Run live and store the (possibly partial) fixture, even when an interrupt propagates."""
+    today, key, secret = ident
     red = Redactor(secrets=[key, secret])
     try:
-        run = run_live(t, pair, plan, red)
+        run = run_live(t, pair, plan, red, *timing)
     except BaseException as exc:  # noqa: BLE001
         if isinstance(exc, Exception):
             _report_failure(exc, red)

@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import functools
 import hashlib
 import hmac
 import json
@@ -88,6 +89,9 @@ REQUIRED_PERMISSIONS = ("query-open-trades", "query-closed-trades", "modify-trad
 ADD_DEADLINE_S = 30  # every live AddOrder: the matching engine rejects it after this (2..60 s)
 STATE_DIR_NAME = "hb-oracle"  # per-user: <XDG_STATE_HOME or ~/.local/state>/hb-oracle/
 ACCOUNT_LOCK_PREFIX = "record-private-"
+ACCOUNT_DIGEST_VERSION = "p1"  # the digest format: lock and record names and the record field
+ACCOUNT_DIGEST_SALT = b"hb-oracle-account-digest-salt-p1"
+ACCOUNT_DIGEST_ITERATIONS = 200_000
 LOCK_WAIT_S = 10.0
 MAX_CLEANUP_SCANS = 60
 CLEAN_SCANS_TO_STOP = 2
@@ -1061,10 +1065,13 @@ def state_dir() -> Path:
     return _state_home() / STATE_DIR_NAME
 
 
+def _lock_named(digest: str) -> Path:
+    return state_dir() / f"{ACCOUNT_LOCK_PREFIX}{digest}.lock"
+
+
 def account_lock_path(account: str) -> Path:
     """The lock file of one account id (the GetApiKeyInfo iban; the API key for the key lock)."""
-    digest = _account_digest(account)
-    return state_dir() / f"{ACCOUNT_LOCK_PREFIX}{digest}.lock"
+    return _lock_named(_account_digest(account))
 
 
 def _euid() -> int | None:
@@ -1175,20 +1182,14 @@ def acquire_lock_file(lock_path: Path, wait_s: float) -> None:
 
 
 @contextlib.contextmanager
-def run_lock(account: str | None = None) -> Iterator[None]:
-    """Exclusive process lock for a live run; LockError when it cannot be taken.
+def _single_lock(path: Path, *, checkout: bool = False) -> Iterator[None]:
+    """Hold one lock file (or, for the checkout, the fixture directory); LockError when held.
 
-    Without an id it guards this checkout's fixture directory; with one (the API key, or the
-    account's iban from GetApiKeyInfo) it is a lock that every checkout of this user shares.
-    A symlinked lock file or one owned by another user is refused, never followed.
+    A checkout lock is an fd on the fixture directory (`path.parent`) plus the fallback file
+    `path`; an account lock is the file itself.
     """
-    if account is None:
-        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
-        target, fallback = PRIVATE_DIR, run_lock_path()
-    else:
-        target = fallback = account_lock_path(account)
     if fcntl is not None:
-        fd = _open_checkout_lock(target) if account is None else _open_account_lock(target)
+        fd = _open_checkout_lock(path.parent) if checkout else _open_account_lock(path)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1198,16 +1199,37 @@ def run_lock(account: str | None = None) -> Iterator[None]:
         finally:
             os.close(fd)  # closing the descriptor releases the lock
         return
-    if account is not None:
-        _private_state_dir(fallback.parent)
+    if not checkout:
+        _private_state_dir(path.parent)
     try:
-        acquire_lock_file(fallback, 0.0)
+        acquire_lock_file(path, 0.0)
     except FileExistsError:
         raise LockError(LOCK_BUSY) from None
     try:
         yield
     finally:
-        os.unlink(fallback)
+        os.unlink(path)
+
+
+@contextlib.contextmanager
+def run_lock(account: str | None = None) -> Iterator[None]:
+    """Exclusive process lock for a live run; LockError when it cannot be taken.
+
+    Without an id it guards this checkout's fixture directory; with one (the API key, or the
+    account's iban from GetApiKeyInfo) it is a lock that every checkout of this user shares: the
+    current-format name AND the legacy names of the same account, all held for the run.
+    A symlinked lock file or one owned by another user is refused, never followed.
+    """
+    if account is None:
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        with _single_lock(run_lock_path(), checkout=True):
+            yield
+        return
+    paths = [account_lock_path(account), *(_lock_named(d) for d in _legacy_lock_digests(account))]
+    with contextlib.ExitStack() as stack:
+        for path in paths:
+            stack.enter_context(_single_lock(path))
+        yield
 
 
 def _open_checkout_lock(directory: Path) -> int:
@@ -2346,10 +2368,25 @@ def preflight_account(t: Any, credentials: list[str]) -> str:  # noqa: ANN401
     return iban
 
 
+@functools.cache
 def _account_digest(account: str) -> str:
-    # An identifier for lock/record file names, not a secret store: the keyed hash only keeps the
-    # raw account id (iban or API key) out of the path.
-    return hmac.new(b"hb-oracle-account-v1", account.encode(), hashlib.sha256).hexdigest()[:24]
+    # An identifier for lock/record file names, not a secret store: the stretched hash only keeps
+    # the raw account id (iban or API key) out of the path.
+    stretched = hashlib.pbkdf2_hmac(
+        "sha256", account.encode(), ACCOUNT_DIGEST_SALT, ACCOUNT_DIGEST_ITERATIONS
+    )
+    return f"{ACCOUNT_DIGEST_VERSION}-" + stretched.hex()[:24]
+
+
+def _legacy_lock_digests(account: str) -> tuple[str, ...]:
+    """The digests of the earlier formats (plain SHA-256; HMAC-SHA256 of v10.2), lock names only.
+
+    Only for lock names during the transition: old checkouts still hold these names, so a new run
+    takes them too. Nothing is read or written under a legacy record name.
+    """
+    plain = hashlib.sha256(account.encode()).hexdigest()[:24]
+    keyed = hmac.new(b"hb-oracle-account-v1", account.encode(), hashlib.sha256).hexdigest()[:24]
+    return (plain, keyed)
 
 
 def unresolved_orders(run: Run) -> list[Json]:
@@ -2628,7 +2665,10 @@ def reconcile_unresolved(
             if path.is_symlink() or not path.is_file():
                 raise RefusedError("not a plain file")
             record = json.loads(path.read_text(encoding="utf-8"))
-            if record.get("account") != digest:
+            owner = record.get("account")
+            if not (isinstance(owner, str) and owner.startswith(f"{ACCOUNT_DIGEST_VERSION}-")):
+                raise RefusedError("a record has no current-format account digest; keeping it")
+            if owner != digest:
                 continue  # another account's record: not ours to settle
             _reconcile_record(t, record, sleep, clock)
             path.unlink()

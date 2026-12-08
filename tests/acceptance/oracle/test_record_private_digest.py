@@ -1,4 +1,5 @@
-"""Red tests for the account digest, the replay refusal and the lock namespace (PR #399, #398 items 17-18).
+"""Red tests for the account digest, the replay refusal and the lock namespace
+(PR #399, #398 items 17-18).
 
 Row header: ``<row id> | <type> | <evidence>``. Expected values come from the stdlib
 (``hashlib.pbkdf2_hmac``), the owner brief (OD ids pending) and the legacy formulas recorded in
@@ -87,7 +88,8 @@ def test_d_01a_the_digest_constants_are_exported() -> None:
 
 @pytest.mark.parametrize("account", [ACCOUNT, OTHER, base.KEY])
 def test_d_01b_the_digest_is_a_versioned_pbkdf2_hmac_sha256(account: str) -> None:
-    """D-01b | property | relation: digest == version tag + pbkdf2_hmac(sha256, salt, iterations)."""
+    """D-01b | property | relation: digest == version tag + pbkdf2_hmac(sha256, salt,
+    iterations)."""
     stretched = hashlib.pbkdf2_hmac(
         "sha256", account.encode(), rp.ACCOUNT_DIGEST_SALT, rp.ACCOUNT_DIGEST_ITERATIONS
     )
@@ -113,7 +115,9 @@ def test_d_01d_the_account_lock_name_uses_the_versioned_digest() -> None:
 
 
 def _replay_with_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, account: Any  # noqa: ANN401
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account: Any,  # noqa: ANN401
 ) -> tuple[int, Fake5, Path]:
     base._sandbox(tmp_path, monkeypatch)
     record = _write_record(account)
@@ -137,7 +141,9 @@ def _unrecognised() -> list[Any]:
 
 @pytest.mark.parametrize("account", _unrecognised())
 def test_d_02a_replay_refuses_a_record_whose_digest_it_does_not_recognise(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, account: Any  # noqa: ANN401
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account: Any,  # noqa: ANN401
 ) -> None:
     """D-02a | owner-decision | #398 item 17 (OD pending): refuse, never skip, an unknown digest."""
     code, fake, record = _replay_with_record(tmp_path, monkeypatch, account)
@@ -177,9 +183,11 @@ def flock() -> Any:  # noqa: ANN401
 
 @pytest.mark.parametrize("kind", ["sha256", "hmac"])
 def test_d_03a_a_legacy_named_lock_held_by_an_old_checkout_blocks_the_recorder(
-    kind: str, flock: Any  # noqa: ANN401
+    kind: str,
+    flock: Any,  # noqa: ANN401
 ) -> None:
-    """D-03a | owner-decision | #398 item 18 (OD pending): the transition keeps old checkouts out."""
+    """D-03a | owner-decision | #398 item 18 (OD pending): the transition keeps old
+    checkouts out."""
     legacy = _legacy_sha256(ACCOUNT) if kind == "sha256" else _legacy_hmac(ACCOUNT)
     rp._private_state_dir(rp.state_dir())
     fd = os.open(_lock_file(legacy), os.O_RDWR | os.O_CREAT, 0o600)
@@ -193,7 +201,8 @@ def test_d_03a_a_legacy_named_lock_held_by_an_old_checkout_blocks_the_recorder(
 
 @pytest.mark.parametrize("kind", ["sha256", "hmac"])
 def test_d_03b_while_it_runs_the_recorder_holds_the_legacy_lock_names(
-    kind: str, flock: Any  # noqa: ANN401
+    kind: str,
+    flock: Any,  # noqa: ANN401
 ) -> None:
     """D-03b | owner-decision | #398 item 18: an old checkout cannot start during a new run."""
     legacy = _legacy_sha256(ACCOUNT) if kind == "sha256" else _legacy_hmac(ACCOUNT)

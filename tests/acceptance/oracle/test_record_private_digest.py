@@ -78,10 +78,22 @@ def test_d_01a_the_digest_constants_are_exported() -> None:
 def test_d_01b_the_digest_is_a_versioned_pbkdf2_hmac_sha256(account: str) -> None:
     """D-01b | property | relation: digest == version tag + pbkdf2_hmac(sha256, salt,
     iterations)."""
+    assert rp.ACCOUNT_DIGEST_VERSION == "p1"  # pinned independently of the module constants
+    assert rp.ACCOUNT_DIGEST_ITERATIONS >= 200_000
+    digest = rp._account_digest(account)
+    assert re.fullmatch(r"p1-[0-9a-f]{24}", digest)
     stretched = hashlib.pbkdf2_hmac(
         "sha256", account.encode(), rp.ACCOUNT_DIGEST_SALT, rp.ACCOUNT_DIGEST_ITERATIONS
     )
-    assert rp._account_digest(account) == f"{rp.ACCOUNT_DIGEST_VERSION}-{stretched.hex()[:24]}"
+    assert digest == f"{rp.ACCOUNT_DIGEST_VERSION}-{stretched.hex()[:24]}"
+
+
+def test_d_01b_recorded_vector_with_literal_salt_and_iterations() -> None:
+    """D-01b | derived | recorded vector: stdlib hashlib.pbkdf2_hmac('sha256', account, salt,
+    200000) computed 2026-12-08 with the literal salt and iteration count below."""
+    assert rp.ACCOUNT_DIGEST_SALT == b"hb-oracle-account-digest-salt-p1"
+    assert rp.ACCOUNT_DIGEST_ITERATIONS == 200_000
+    assert rp._account_digest("ZZ99 OTHER 0000 0002") == "p1-a98adacbe59f5a00d26beb92"
 
 
 def test_d_01c_the_digest_is_deterministic_and_differs_across_accounts() -> None:
@@ -91,9 +103,22 @@ def test_d_01c_the_digest_is_deterministic_and_differs_across_accounts() -> None
     assert rp._account_digest(ACCOUNT) not in _legacy_digests(ACCOUNT)
 
 
-def test_d_01e_the_digest_keeps_no_process_lifetime_cache_of_account_strings() -> None:
+def test_d_01e_the_digest_keeps_no_process_lifetime_cache_of_account_strings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """D-01e | property | #398 item 17 (Codex MINOR): not wrapped by functools.cache/lru_cache,
     which would retain every raw account string for the life of the process."""
+    real = rp.hashlib.pbkdf2_hmac
+    calls: list[bytes] = []
+
+    def counting(*args: Any, **kwargs: Any) -> bytes:  # noqa: ANN401
+        calls.append(args[1])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rp.hashlib, "pbkdf2_hmac", counting)
+    acct = "ZZ99 CACHE 0000 0003"
+    assert rp._account_digest(acct) == rp._account_digest(acct)
+    assert calls == [acct.encode()] * 2  # no cache: the key stretch ran on every call
     assert not hasattr(rp._account_digest, "cache_info")
     assert not hasattr(rp._account_digest, "cache_clear")
 
@@ -168,6 +193,7 @@ def test_d_02a_replay_refuses_a_record_whose_digest_it_does_not_recognise(
     """D-02a | owner-decision | #398 item 17 (OD pending): refuse, never skip, an unknown digest."""
     code, fake, record = _replay_with_record(tmp_path, monkeypatch, account)
     assert code != 0
+    assert fake.private_calls == []  # refused before any Kraken private call
     assert r5._live_adds(fake) == []
     assert record.exists()  # kept for the owner; the recorder never deletes what it cannot read
 
@@ -265,7 +291,10 @@ def test_d_03a_a_legacy_named_lock_held_by_an_old_checkout_blocks_the_recorder(
     fd = os.open(_lock_file(legacy), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         flock.flock(fd, flock.LOCK_EX | flock.LOCK_NB)  # the old checkout holds it
-        with pytest.raises(rp.LockError), rp.run_lock(ACCOUNT):
+        with (
+            pytest.raises(rp.LockError, match=re.escape(rp.LOCK_BUSY)),
+            rp.run_lock(ACCOUNT),
+        ):
             pass
     finally:
         os.close(fd)

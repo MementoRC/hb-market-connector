@@ -62,18 +62,6 @@ def _lock_file(digest: str) -> Path:
     return rp.state_dir() / f"{rp.ACCOUNT_LOCK_PREFIX}{digest}.lock"
 
 
-def _write_record(account: Any) -> Path:  # noqa: ANN401
-    directory = rp.state_dir()
-    rp._private_state_dir(directory)
-    path = directory / f"{rp.UNRESOLVED_PREFIX}{uuid.uuid4().hex}.json"
-    record: dict[str, Any] = {"version": rp.RECORD_VERSION, "pair": "XBTUSD"}
-    if account is not ...:
-        record["account"] = account
-    path.write_text(json.dumps(record), encoding="utf-8")
-    path.chmod(0o600)
-    return path
-
-
 # ---------------------------------------------------------------------------- A: the digest
 
 
@@ -103,6 +91,13 @@ def test_d_01c_the_digest_is_deterministic_and_differs_across_accounts() -> None
     assert rp._account_digest(ACCOUNT) not in _legacy_digests(ACCOUNT)
 
 
+def test_d_01e_the_digest_keeps_no_process_lifetime_cache_of_account_strings() -> None:
+    """D-01e | property | #398 item 17 (Codex MINOR): not wrapped by functools.cache/lru_cache,
+    which would retain every raw account string for the life of the process."""
+    assert not hasattr(rp._account_digest, "cache_info")
+    assert not hasattr(rp._account_digest, "cache_clear")
+
+
 def test_d_01d_the_account_lock_name_uses_the_versioned_digest() -> None:
     """D-01d | property | the lock namespace is versioned and is not any legacy name."""
     path = rp.account_lock_path(ACCOUNT)
@@ -114,13 +109,38 @@ def test_d_01d_the_account_lock_name_uses_the_versioned_digest() -> None:
 # ---------------------------------------------------------------------------- B: replay refusal
 
 
+def _template_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """A REAL replayable record (safe_after, cycles, orders, dust): the unresolved record that a
+    first run with a lost entry reply leaves behind. The sandbox is ready; the file is removed."""
+    _, partial = r5._first_run_with_an_unresolved_entry(tmp_path, monkeypatch)
+    (path,) = r5._unresolved_files()
+    record: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    assert record["account"] == rp._account_digest(ACCOUNT)
+    assert "safe_after" in record
+    path.unlink()
+    partial.unlink()  # the owner removed the partial fixture of the first run
+    return record
+
+
+def _write_copy(record: dict[str, Any], name: str, account: Any) -> Path:  # noqa: ANN401
+    path = rp.state_dir() / f"{rp.UNRESOLVED_PREFIX}{name}.json"
+    copy = dict(record)
+    if account is ...:
+        copy.pop("account", None)
+    else:
+        copy["account"] = account
+    path.write_text(json.dumps(copy), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
 def _replay_with_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     account: Any,  # noqa: ANN401
 ) -> tuple[int, Fake5, Path]:
-    base._sandbox(tmp_path, monkeypatch)
-    record = _write_record(account)
+    template = _template_record(tmp_path, monkeypatch)
+    record = _write_copy(template, uuid.uuid4().hex, account)
     fake = Fake5()
     return base._live_main(fake), fake, record
 
@@ -150,6 +170,58 @@ def test_d_02a_replay_refuses_a_record_whose_digest_it_does_not_recognise(
     assert code != 0
     assert r5._live_adds(fake) == []
     assert record.exists()  # kept for the owner; the recorder never deletes what it cannot read
+
+
+def _malformed_current_prefix() -> list[Any]:
+    version = getattr(rp, "ACCOUNT_DIGEST_VERSION", "p1")
+    good = f"{version}-" + "a" * 24
+    return [
+        pytest.param(f"{version}-" + "A" * 24, id="uppercase-hex"),
+        pytest.param(f"{version}-" + "a" * 23, id="too-short"),
+        pytest.param(f"{version}-" + "a" * 25, id="too-long"),
+        pytest.param(f"{version}-" + "g" * 24, id="non-hex"),
+        pytest.param(good + " ", id="trailing-space"),
+        pytest.param(good + "\n", id="trailing-newline"),
+    ]
+
+
+@pytest.mark.parametrize("account", _malformed_current_prefix())
+def test_d_02d_replay_refuses_a_p1_prefixed_digest_that_is_not_fully_well_formed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account: str,
+) -> None:
+    """D-02d | owner-decision | #398 item 17 (Codex BLOCKER): only ^p1-[0-9a-f]{24}$ is a
+    digest; a prefix match alone must not let a record pass as another account's."""
+    code, fake, record = _replay_with_record(tmp_path, monkeypatch, account)
+    assert code != 0
+    assert fake.private_calls == []
+    assert r5._live_adds(fake) == []
+    assert record.exists()
+
+
+@pytest.mark.parametrize("bad_sorts", ["after", "before"])
+@pytest.mark.parametrize("bad_kind", ["legacy-hmac-same-account", "malformed-p1"])
+def test_d_02e_replay_validates_every_record_before_it_acts_on_any(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_sorts: str, bad_kind: str
+) -> None:
+    """D-02e | owner-decision | #398 item 17 (Codex MAJOR): one valid same-account record and
+    one unrecognised record: refuse with zero private calls, delete nothing, send no order."""
+    template = _template_record(tmp_path, monkeypatch)
+    bad_account = (
+        _legacy_hmac(ACCOUNT)
+        if bad_kind == "legacy-hmac-same-account"
+        else f"{rp.ACCOUNT_DIGEST_VERSION}-" + "A" * 24
+    )
+    good_name, bad_name = ("m-good", "z-bad") if bad_sorts == "after" else ("z-good", "a-bad")
+    good = _write_copy(template, good_name, rp._account_digest(ACCOUNT))
+    bad = _write_copy(template, bad_name, bad_account)
+    assert (good.name < bad.name) == (bad_sorts == "after")
+    fake = Fake5()
+    assert base._live_main(fake) != 0
+    assert fake.private_calls == []  # no query, no CancelOrder, no AddOrder
+    assert good.exists()
+    assert bad.exists()
 
 
 def test_d_02b_guard_a_current_format_record_of_another_account_is_still_skipped(

@@ -1063,7 +1063,7 @@ def state_dir() -> Path:
 
 def account_lock_path(account: str) -> Path:
     """The lock file of one account id (the GetApiKeyInfo iban; the API key for the key lock)."""
-    digest = hashlib.sha256(account.encode()).hexdigest()[:24]
+    digest = _account_digest(account)
     return state_dir() / f"{ACCOUNT_LOCK_PREFIX}{digest}.lock"
 
 
@@ -2347,7 +2347,9 @@ def preflight_account(t: Any, credentials: list[str]) -> str:  # noqa: ANN401
 
 
 def _account_digest(account: str) -> str:
-    return hashlib.sha256(account.encode()).hexdigest()[:24]
+    # An identifier for lock/record file names, not a secret store: the keyed hash only keeps the
+    # raw account id (iban or API key) out of the path.
+    return hmac.new(b"hb-oracle-account-v1", account.encode(), hashlib.sha256).hexdigest()[:24]
 
 
 def unresolved_orders(run: Run) -> list[Json]:

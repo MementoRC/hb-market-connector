@@ -80,7 +80,7 @@ if TYPE_CHECKING:
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
 PRIVATE_DIR = FIXTURES_DIR / "private"
-TOOL_VERSION = "10.1"
+TOOL_VERSION = "10.2"
 LOCK_NAME = ".record_private.lock"
 JOURNAL_NAME = ".record.journal"  # record_public's index journal: every index writer repairs it
 UNRESOLVED_PREFIX = "unresolved-"
@@ -97,6 +97,7 @@ CLOSE_SETTLE_S = 2.0  # after the first released close, keep looking for sibling
 CLOSE_SETTLE_POLL_S = 1.0
 CLOSE_QUIET_POLLS = 2
 MAX_SETTLE_POLLS = 20
+MAX_FINAL_PASSES = 20  # pre-flatten ClosedOrders+OpenOrders passes (<= 60 ClosedOrders reads)
 CLOSED_PAGE_LIMIT = 200
 CHILD_LOOKUP_TRIES = 3
 REPLAY_PASSES = 5  # replay: open/closed re-reads until a cancel releases nothing new
@@ -568,6 +569,7 @@ class Cycle:
         self.children_unknown = (
             False  # the last read of the terminal children (ClosedOrders) failed
         )
+        self.children_unstable = False  # the pre-flatten passes never agreed
 
     def matches(self, order: Json) -> bool:
         return bool(order.get(self.key) == self.value)
@@ -846,9 +848,17 @@ def wait_released_closes(
         sleep(POLL_INTERVAL_S)
 
 
+def open_map(reply: Any) -> Json:  # noqa: ANN401
+    """The `open` dict of an OpenOrders reply; a reply without one is a failed read, not "none"."""
+    open_orders = reply.get("open") if isinstance(reply, dict) else None
+    if not isinstance(open_orders, dict):
+        raise RuntimeError("OpenOrders answered without an `open` dict")
+    return open_orders
+
+
 def _poll_closes(run: Run, cycle: Cycle, base: str) -> list[str]:
     """One OpenOrders snapshot (its own recorded step): the unsettled closes of this cycle."""
-    open_orders = run.call(run.name(f"{cycle.prefix}{base}"), "OpenOrders", {}).get("open", {})
+    open_orders = open_map(run.call(run.name(f"{cycle.prefix}{base}"), "OpenOrders", {}))
     found = [
         str(txid)
         for txid, order in open_orders.items()
@@ -908,18 +918,25 @@ def cancel_open_children(
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> None:
-    """Final OpenOrders check after the terminal children were read, before the flatten is sized.
+    """Read ClosedOrders and OpenOrders again and again until two consecutive passes agree.
 
-    A same-identity child open now is cancelled and read back (so it is counted); when children
-    keep turning up the flatten is not sent.
+    A pass reads the terminal children (fills refreshed), then OpenOrders; a child open now is
+    cancelled and read back (so it is counted) and that pass never agrees. Two passes agree when
+    they list the same children with the same fills. When that does not happen within
+    MAX_FINAL_PASSES the flatten is not sent and the advice says not to sell.
     """
-    for _ in range(MAX_SETTLE_POLLS):
+    previous: tuple[frozenset[str], frozenset[tuple[str, Decimal]]] | None = None
+    for _ in range(MAX_FINAL_PASSES):
+        _learn_closed_closes(run, cycle, strict=True, refresh=True)
         found = _poll_closes(run, cycle, "final_open_orders")
-        if not found:
-            return
         for close in found:
             cancel_released_close(run, cycle, close, sleep, clock)
-    raise RuntimeError("released closes keep turning up: the flatten is not sent")
+        current = (frozenset(cycle.closes), frozenset(cycle.close_fills.items()))
+        if not found and current == previous:
+            return
+        previous = None if found else current
+    cycle.children_unstable = True
+    raise RuntimeError("the children of the cycle keep changing: the flatten is not sent")
 
 
 def flatten_residual(
@@ -999,8 +1016,7 @@ def run_cycle(
         cancel_released_close(run, cycle, close, sleep, clock)
     settle_closes(run, cycle, sleep, clock)
     # A close can fill between two OpenOrders snapshots and then only be in ClosedOrders: read
-    # the terminal children of every entry too, and send no sell when that cannot be done.
-    _learn_closed_closes(run, cycle, strict=True)
+    # both lists until two passes agree, and send no sell when that cannot be done.
     cancel_open_children(run, cycle, sleep, clock)  # the last look, right before the flatten
     cycle.close_fill = sum(cycle.close_fills.values(), Decimal(0))
     flatten_residual(run, cycle, sleep, clock)
@@ -1056,6 +1072,11 @@ def _euid() -> int | None:
     return int(geteuid()) if geteuid is not None else None
 
 
+def _owned_by_us(path: Path) -> bool:
+    euid = _euid()
+    return euid is None or path.stat().st_uid == euid
+
+
 def _private_state_dir(directory: Path) -> None:
     """The state directory: a real directory of this user, mode 0700 (no symlink, no stranger).
 
@@ -1064,16 +1085,15 @@ def _private_state_dir(directory: Path) -> None:
     """
     if directory.parent.is_symlink():
         raise LockError(f"the state home {directory.parent} is a symlink; refusing")
-    new_dirs: list[Path] = []
-    probe = directory
-    while not probe.exists() and probe != probe.parent:
-        new_dirs.append(probe)
-        probe = probe.parent
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # a new entry is only durable once its parent is synced; the direct parent every time,
-        # so a failed sync of an earlier attempt is never skipped on the next one
-        for parent in dict.fromkeys([*(d.parent for d in reversed(new_dirs)), directory.parent]):
+        # a new entry is only durable once its parent is synced. An earlier attempt may have
+        # created any ancestor and failed to sync it, and nothing is persisted about that: so
+        # every ancestor of this user is synced every time (the first one of another user, which
+        # this tool cannot have created, ends the walk)
+        for parent in directory.parents:
+            if parent != directory.parent and not _owned_by_us(parent):
+                break
             _fsync_dir(parent)
         info = directory.lstat()
     except OSError as exc:
@@ -1431,7 +1451,7 @@ def in_scope(run: Run, order: Json) -> bool:
 def _scan(run: Run) -> list[str]:
     """Open orders of THIS run not yet settled: known refid, a cycle identity or its flatten id."""
     found: list[str] = []
-    for txid, order in run.t.private("OpenOrders", {}).get("open", {}).items():
+    for txid, order in open_map(run.t.private("OpenOrders", {})).items():
         if not is_txid(txid) or txid in run.settled or not in_scope(run, order):
             continue
         owner = _owner_of(run, order)
@@ -1505,7 +1525,9 @@ def _lookup_entries(run: Run, cycle: Cycle) -> Json:
     return _closed_search(run, params, is_entry)
 
 
-def _learn_closed_closes(run: Run, cycle: Cycle, strict: bool = False) -> None:
+def _learn_closed_closes(
+    run: Run, cycle: Cycle, strict: bool = False, refresh: bool = False
+) -> None:
     """Closes released by an entry that are already terminal are only in ClosedOrders.
 
     Each child is counted once, by txid (a cancelled close is listed there too). When `strict`
@@ -1526,7 +1548,7 @@ def _learn_closed_closes(run: Run, cycle: Cycle, strict: bool = False) -> None:
         run.track(txid, cycle)
         run.settled.add(txid)  # ClosedOrders lists terminal orders only
         cycle.closes.add(txid)
-        if txid in cycle.close_fills:
+        if txid in cycle.close_fills and not refresh:
             continue
         try:
             cycle.learn_close(txid, info, "terminal close")
@@ -1791,6 +1813,10 @@ def _flatten_advice(run: Run, cycle: Cycle) -> str:
     if not run.cleaned:
         return _unseen_orders_advice(
             cycle, "the cleanup could not confirm from OpenOrders that nothing else is open"
+        )
+    if cycle.children_unstable:
+        return _unseen_orders_advice(
+            cycle, "the children of this cycle kept changing between two reads before the flatten"
         )
     if cycle.children_unknown:
         return _unseen_orders_advice(
@@ -2458,6 +2484,7 @@ def _cycle_position(cycle: Json, orders: Json) -> Decimal | None:
     """
     identity, flattens = cycle["identity"], set(cycle["flatten"])
     entries = {t for t, o in orders.items() if _matches_identity(o, identity) and _side(o) == "buy"}
+    entries |= {t for t in cycle.get("entries", ()) if t in orders}  # named by the record itself
     held = Decimal(0)
     for txid, order in orders.items():
         owned = (
@@ -2538,7 +2565,7 @@ def _earlier_orders(
         for identity in identities:
             orders.update(closed_search(t, {k: str(v) for k, v in identity.items()}, mine))
         known |= set(orders)
-        opened = t.private("OpenOrders", {}).get("open", {})
+        opened = open_map(t.private("OpenOrders", {}))
         known |= {x for x, o in opened.items() if is_txid(x) and isinstance(o, dict) and mine(o)}
         fresh = [
             txid

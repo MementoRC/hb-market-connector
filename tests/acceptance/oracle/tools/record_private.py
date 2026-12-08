@@ -80,7 +80,7 @@ if TYPE_CHECKING:
 ORACLE_DIR = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ORACLE_DIR / "fixtures"
 PRIVATE_DIR = FIXTURES_DIR / "private"
-TOOL_VERSION = "10"
+TOOL_VERSION = "10.1"
 LOCK_NAME = ".record_private.lock"
 JOURNAL_NAME = ".record.journal"  # record_public's index journal: every index writer repairs it
 UNRESOLVED_PREFIX = "unresolved-"
@@ -99,6 +99,7 @@ CLOSE_QUIET_POLLS = 2
 MAX_SETTLE_POLLS = 20
 CLOSED_PAGE_LIMIT = 200
 CHILD_LOOKUP_TRIES = 3
+REPLAY_PASSES = 5  # replay: open/closed re-reads until a cancel releases nothing new
 NONCE_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{13,}(?!\d)")  # not the digits of a decimal number
 NONCE_DIGITS = 13
 USD_QUOTES = frozenset({"ZUSD", "USD"})
@@ -612,6 +613,7 @@ class Run:
         # epoch seconds in EXCHANGE time (public Time, set before the first order): orders opened
         # before it (less the clock skew tolerance) are not this run's
         self.started = time.time()
+        self.clock_offset = 0.0  # exchange time minus the host clock, measured with Time
         self.aliases = frozenset(plan.get("pair_aliases", ())) | {pair}  # one pair, every spelling
         self.journal: UnresolvedJournal | None = None  # made durable before every live AddOrder
         self.last_deadline = 0.0  # epoch seconds after which the last live AddOrder is void
@@ -685,8 +687,12 @@ class Run:
         return result
 
     def _deadline(self) -> str:
-        """now + ADD_DEADLINE_S as RFC3339 UTC (Kraken accepts now + 2 s .. now + 60 s)."""
-        moment = int(time.time()) + ADD_DEADLINE_S
+        """EXCHANGE now + ADD_DEADLINE_S as RFC3339 UTC (Kraken accepts now + 2 s .. now + 60 s).
+
+        The matching engine compares the deadline with its own clock: the host clock plus the
+        offset measured from Time.
+        """
+        moment = int(time.time() + self.clock_offset) + ADD_DEADLINE_S
         self.last_deadline = float(moment)
         return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -811,9 +817,13 @@ def is_child(run: Run, cycle: Cycle, order: Json) -> bool:
 
     On the run's pair (any spelling), opened inside the run window, and carrying the cycle's
     identity on a sell. Its refid never disqualifies it; an order that echoes no identity at all
-    is still linked to the cycle by the refid of one of its entries.
+    is still linked to the cycle by the refid of one of its entries. The cycle's own flatten is
+    never a child (its cl_ord_id; its txid is excluded where the txid is known), even when it
+    echoes the run's userref.
     """
     if not in_scope(run, order):
+        return False
+    if cycle.flatten_id is not None and order.get("cl_ord_id") == cycle.flatten_id:
         return False
     side = order["descr"].get("type")
     return bool((cycle.matches(order) and side == "sell") or order.get("refid") in cycle.entries)
@@ -842,7 +852,10 @@ def _poll_closes(run: Run, cycle: Cycle, base: str) -> list[str]:
     found = [
         str(txid)
         for txid, order in open_orders.items()
-        if is_txid(txid) and txid not in run.settled and is_child(run, cycle, order)
+        if is_txid(txid)
+        and txid not in run.settled
+        and txid not in cycle.flatten_txids
+        and is_child(run, cycle, order)
     ]
     for txid in found:
         run.track(txid, cycle)
@@ -887,6 +900,26 @@ def cancel_released_close(
     run.settled.add(close)
     cycle.learn_close(close, info, "released close")
     return cycle.close_fills[close]
+
+
+def cancel_open_children(
+    run: Run,
+    cycle: Cycle,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None:
+    """Final OpenOrders check after the terminal children were read, before the flatten is sized.
+
+    A same-identity child open now is cancelled and read back (so it is counted); when children
+    keep turning up the flatten is not sent.
+    """
+    for _ in range(MAX_SETTLE_POLLS):
+        found = _poll_closes(run, cycle, "final_open_orders")
+        if not found:
+            return
+        for close in found:
+            cancel_released_close(run, cycle, close, sleep, clock)
+    raise RuntimeError("released closes keep turning up: the flatten is not sent")
 
 
 def flatten_residual(
@@ -968,6 +1001,7 @@ def run_cycle(
     # A close can fill between two OpenOrders snapshots and then only be in ClosedOrders: read
     # the terminal children of every entry too, and send no sell when that cannot be done.
     _learn_closed_closes(run, cycle, strict=True)
+    cancel_open_children(run, cycle, sleep, clock)  # the last look, right before the flatten
     cycle.close_fill = sum(cycle.close_fills.values(), Decimal(0))
     flatten_residual(run, cycle, sleep, clock)
 
@@ -1030,8 +1064,17 @@ def _private_state_dir(directory: Path) -> None:
     """
     if directory.parent.is_symlink():
         raise LockError(f"the state home {directory.parent} is a symlink; refusing")
+    new_dirs: list[Path] = []
+    probe = directory
+    while not probe.exists() and probe != probe.parent:
+        new_dirs.append(probe)
+        probe = probe.parent
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # a new entry is only durable once its parent is synced; the direct parent every time,
+        # so a failed sync of an earlier attempt is never skipped on the next one
+        for parent in dict.fromkeys([*(d.parent for d in reversed(new_dirs)), directory.parent]):
+            _fsync_dir(parent)
         info = directory.lstat()
     except OSError as exc:
         raise LockError(f"cannot prepare the lock directory: {exc.strerror}") from None
@@ -1184,14 +1227,18 @@ def run_live(
 def exchange_now(transport: Any) -> float:  # noqa: ANN401
     """Kraken's clock in epoch seconds (public Time, `unixtime`; Q-KRK-TIME-001).
 
-    Order times (`opentm`) are exchange time, so the run start must be too. A reply without a
-    usable `unixtime` (never seen from Kraken) falls back to the local clock, as before v10.
+    Order times (`opentm`) and AddOrder deadlines are exchange time. A failed call or a reply
+    without a usable integer `unixtime` raises RefusedError: a live run has no local-clock
+    fallback.
     """
-    reply = transport.public("Time", {})
+    try:
+        reply = transport.public("Time", {})
+    except Exception as exc:  # noqa: BLE001
+        raise RefusedError(f"the Time call failed ({type(exc).__name__})") from None
     unixtime = reply.get("unixtime") if isinstance(reply, dict) else None
     if isinstance(unixtime, int) and not isinstance(unixtime, bool) and unixtime > 0:
         return float(unixtime)
-    return time.time()
+    raise RefusedError("the Time reply has no usable integer unixtime")
 
 
 def recheck_price(run: Run) -> None:
@@ -1227,6 +1274,7 @@ def _run_live(
     ok = False
     try:
         run.started = exchange_now(transport)  # before the first order, in the clock of its opentm
+        run.clock_offset = run.started - time.time()
         probe = entry_params(pair, plan, userref=True, cl_ord_id=True)
         probe["validate"] = "true"
         reply = run.call("probe_add_order", "AddOrder", probe, tolerate=exclusive_rejected)
@@ -1473,6 +1521,8 @@ def _learn_closed_closes(run: Run, cycle: Cycle, strict: bool = False) -> None:
         raise
     cycle.children_unknown = False
     for txid, info in children.items():
+        if txid in cycle.flatten_txids:
+            continue  # the run's own flatten, not a close
         run.track(txid, cycle)
         run.settled.add(txid)  # ClosedOrders lists terminal orders only
         cycle.closes.add(txid)
@@ -1717,8 +1767,8 @@ def _held_advice(run: Run, cycle: Cycle, entry_exec: Decimal) -> str:
     )
 
 
-def _children_unknown_advice(cycle: Cycle) -> str:
-    """ClosedOrders could not be read: an unseen child may have sold, so no amount is advised."""
+def _unseen_orders_advice(cycle: Cycle, why: str) -> str:
+    """Something unseen may have sold part of the position, so no amount is advised."""
     known = []
     if cycle.entry_exec is not None:
         known.append(f"the entry filled {fmt(cycle.entry_exec)}")
@@ -1730,16 +1780,22 @@ def _children_unknown_advice(cycle: Cycle) -> str:
             f"the flatten order (cl_ord_id {cycle.flatten_id}) executed {fmt(cycle.flatten_exec)}"
         )
     return (
-        "the terminal orders of this cycle could not be read back from ClosedOrders, so a close "
-        "or another child may already have sold part of the position. Known fills: "
-        f"{'; '.join(known) or 'none'}. Do not sell anything until ClosedOrders can be read and "
-        "the fills are added up in your Kraken account."
+        f"{why}, so a close or another child may already have sold part of the position or "
+        f"still sell it. Known fills: {'; '.join(known) or 'none'}. Do not sell anything until "
+        "the open and closed orders can be read and the fills are added up in your Kraken "
+        "account."
     )
 
 
 def _flatten_advice(run: Run, cycle: Cycle) -> str:
+    if not run.cleaned:
+        return _unseen_orders_advice(
+            cycle, "the cleanup could not confirm from OpenOrders that nothing else is open"
+        )
     if cycle.children_unknown:
-        return _children_unknown_advice(cycle)
+        return _unseen_orders_advice(
+            cycle, "the terminal orders of this cycle could not be read back from ClosedOrders"
+        )
     if cycle.flatten_id is not None:
         return _sent_flatten_advice(run, cycle)
     if cycle.entry_exec is not None:
@@ -2299,7 +2355,11 @@ def build_record(run: Run, account: str) -> Json:
     `started` is in exchange time (Run.started), like the opentm it is compared with.
     """
     cycles = [
-        {"identity": {c.key: c.value}, "flatten": [c.flatten_id] if c.flatten_id else []}
+        {
+            "identity": {c.key: c.value},
+            "flatten": [c.flatten_id] if c.flatten_id else [],
+            "entries": list(c.entries),  # acknowledged entry txids: replay must locate each
+        }
         for c in run.cycles.values()
         if c.sent
     ]
@@ -2471,16 +2531,29 @@ def _earlier_orders(
         )
 
     orders: Json = {}
-    for identity in identities:
-        orders.update(closed_search(t, {k: str(v) for k, v in identity.items()}, mine))
-    known = {i["txid"] for i in record["orders"] if is_txid(i.get("txid"))} | set(orders)
-    opened = t.private("OpenOrders", {}).get("open", {})
-    known |= {x for x, o in opened.items() if is_txid(x) and isinstance(o, dict) and mine(o)}
-    for txid, order in opened.items():
-        if not (is_txid(txid) and isinstance(order, dict)):
-            continue
-        if txid in known or order.get("refid") in known:
+    entries = {e for c in record["cycles"] for e in c.get("entries", ()) if is_txid(e)}
+    known = {i["txid"] for i in record["orders"] if is_txid(i.get("txid"))} | entries
+    for _ in range(REPLAY_PASSES):
+        # What a cancel releases (a close) can only be seen by reading both lists again.
+        for identity in identities:
+            orders.update(closed_search(t, {k: str(v) for k, v in identity.items()}, mine))
+        known |= set(orders)
+        opened = t.private("OpenOrders", {}).get("open", {})
+        known |= {x for x, o in opened.items() if is_txid(x) and isinstance(o, dict) and mine(o)}
+        fresh = [
+            txid
+            for txid, order in opened.items()
+            if is_txid(txid)
+            and isinstance(order, dict)
+            and txid not in orders
+            and (txid in known or order.get("refid") in known)
+        ]
+        if not fresh:
+            break
+        for txid in fresh:
             orders[txid] = _cancel_and_read(t, txid, sleep, clock)
+    else:
+        raise RefusedError("orders of an earlier run keep turning up open after the cancels")
     for txid in sorted(known - set(orders)):
         info = t.private("QueryOrders", {"txid": txid}).get(txid)
         orders[txid] = info if isinstance(info, dict) else {}
@@ -2499,7 +2572,9 @@ def _reconcile_record(
     flatten is accounted for and the residual is dust (below ordermin or costmin). Raises
     otherwise, and the record is kept.
     """
-    wait = float(record["safe_after"]) - time.time()
+    # safe_after is in EXCHANGE time (the deadline is compared with Kraken's clock): measure how
+    # far Kraken is from it now, never by the host clock
+    wait = float(record["safe_after"]) - exchange_now(t)
     if wait > 0:  # a queued AddOrder of that run may still land until its deadline
         sleep(wait)
     if not _record_settled(record, _earlier_orders(t, record, sleep, clock)):
@@ -2637,6 +2712,11 @@ def main(
         return 0
     if not (key and secret):
         print("KRAKEN_API_KEY and KRAKEN_API_SECRET must be set for --live.", file=sys.stderr)
+        return 2
+    try:
+        exchange_now(t)  # no private call without a usable exchange clock
+    except RefusedError as exc:
+        print(f"REFUSED: {exc}; nothing was sent", file=sys.stderr)
         return 2
     today = datetime.now(UTC).strftime("%Y-%m-%d")
     try:

@@ -163,6 +163,10 @@ class FakeKraken:
 
     def public(self, method: str, params: dict[str, str]) -> dict[str, Any]:
         self.public_calls.append(method)
+        if method == "Time":
+            # Round 6b (OD-044): a live run needs a usable integer `unixtime` (Q-KRK-TIME-002);
+            # this base fake used to answer Time with Ticker data, which the recorder ignored.
+            return {"unixtime": int(time.time()), "rfc1123": "Mon, 07 Dec 26 00:00:00 +0000"}
         if method == "AssetPairs":
             info = {**PAIR_INFO, "quote": self.o["quote"]}
             if self.o["quote"] is None:

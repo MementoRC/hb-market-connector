@@ -47,7 +47,6 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-import functools
 import hashlib
 import hmac
 import json
@@ -92,6 +91,8 @@ ACCOUNT_LOCK_PREFIX = "record-private-"
 ACCOUNT_DIGEST_VERSION = "p1"  # the digest format: lock and record names and the record field
 ACCOUNT_DIGEST_SALT = b"hb-oracle-account-digest-salt-p1"
 ACCOUNT_DIGEST_ITERATIONS = 200_000
+# a whole current-format digest only: \Z, not $, so a trailing newline never matches
+_ACCOUNT_DIGEST_RE = re.compile(rf"^{re.escape(ACCOUNT_DIGEST_VERSION)}-[0-9a-f]{{24}}\Z")
 LOCK_WAIT_S = 10.0
 MAX_CLEANUP_SCANS = 60
 CLEAN_SCANS_TO_STOP = 2
@@ -2368,14 +2369,19 @@ def preflight_account(t: Any, credentials: list[str]) -> str:  # noqa: ANN401
     return iban
 
 
-@functools.cache
 def _account_digest(account: str) -> str:
     # An identifier for lock/record file names, not a secret store: the stretched hash only keeps
-    # the raw account id (iban or API key) out of the path.
+    # the raw account id (iban or API key) out of the path. Deliberately not cached: a process
+    # lifetime cache would keep every raw account string in memory.
     stretched = hashlib.pbkdf2_hmac(
         "sha256", account.encode(), ACCOUNT_DIGEST_SALT, ACCOUNT_DIGEST_ITERATIONS
     )
     return f"{ACCOUNT_DIGEST_VERSION}-" + stretched.hex()[:24]
+
+
+def _is_current_digest(value: object) -> bool:
+    """True only for a whole string in the current digest format (no prefix-only match)."""
+    return isinstance(value, str) and _ACCOUNT_DIGEST_RE.match(value) is not None
 
 
 def _legacy_lock_digests(account: str) -> tuple[str, ...]:
@@ -2412,7 +2418,7 @@ def needs_record(run: Run) -> bool:
     return bool(unresolved_orders(run)) or any(c.sent and not c.flat for c in run.cycles.values())
 
 
-def build_record(run: Run, account: str) -> Json:
+def build_record(run: Run, digest: str) -> Json:
     """Everything the next live run needs to prove this run settled (no credentials).
 
     `orders` are the identities to look up (every cycle's userref or cl_ord_id, every flatten's
@@ -2435,7 +2441,7 @@ def build_record(run: Run, account: str) -> Json:
     ]
     return {
         "version": RECORD_VERSION,
-        "account": _account_digest(account),
+        "account": digest,
         "pair": run.pair,
         "aliases": sorted(run.aliases),
         "started": run.started,
@@ -2460,13 +2466,13 @@ class UnresolvedJournal:
     """
 
     def __init__(self, account: str) -> None:
-        self.account = account
+        self.digest = _account_digest(account)  # computed once; the raw account id is not kept
         self.path = state_dir() / f"{UNRESOLVED_PREFIX}{uuid.uuid4().hex}.json"
 
     def save(self, run: Run) -> None:
         directory = self.path.parent
         _private_state_dir(directory)
-        data = (json.dumps(build_record(run, self.account), sort_keys=True) + "\n").encode()
+        data = (json.dumps(build_record(run, self.digest), sort_keys=True) + "\n").encode()
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=".record.", suffix=".tmp")  # mode 0600
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -2660,25 +2666,36 @@ def reconcile_unresolved(
     not proven flat keeps the record and refuses.
     """
     digest = _account_digest(account)
+    # Phase 1: read and validate EVERY record before any private call, cancel or deletion.
+    ours: list[tuple[Path, Json]] = []
     for path in _unresolved_files():
         try:
             if path.is_symlink() or not path.is_file():
                 raise RefusedError("not a plain file")
             record = json.loads(path.read_text(encoding="utf-8"))
             owner = record.get("account")
-            if not (isinstance(owner, str) and owner.startswith(f"{ACCOUNT_DIGEST_VERSION}-")):
+            if not _is_current_digest(owner):
                 raise RefusedError("a record has no current-format account digest; keeping it")
-            if owner != digest:
-                continue  # another account's record: not ours to settle
+            if owner == digest:
+                ours.append((path, record))  # another account's record: not ours to settle
+        except Exception as exc:  # noqa: BLE001
+            return _unreconciled(path, exc)
+    # Phase 2: settle this account's records only.
+    for path, record in ours:
+        try:
             _reconcile_record(t, record, sleep, clock)
             path.unlink()
             _fsync_dir(path.parent)
         except Exception as exc:  # noqa: BLE001
-            return (
-                f"cannot reconcile the unresolved record {path.name} ({type(exc).__name__}); "
-                "check the open orders of this account by hand, then remove the record"
-            )
+            return _unreconciled(path, exc)
     return None
+
+
+def _unreconciled(path: Path, exc: Exception) -> str:
+    return (
+        f"cannot reconcile the unresolved record {path.name} ({type(exc).__name__}); "
+        "check the open orders of this account by hand, then remove the record"
+    )
 
 
 def _fixture_paths(today: str) -> list[Path]:

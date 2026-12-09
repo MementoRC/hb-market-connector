@@ -39,7 +39,7 @@ Row ids: S (specified), D (derived), P (property), O (owner-decision).
 - `quotes.toml`: quote ids (id, source, text, locator)
 - `fixtures/`, `fixtures/INDEX.toml`: recorded public responses
 - `conflicts.md`, `decisions.md`: registers
-- `MANIFEST.sha256`: sha256 and relative path of every file here except itself
+- `MANIFEST.sha256`: sha256 (of the git index blob) and repo-relative path of every tracked file here except itself
 
 ## Tools (stdlib only, run with `python -I`)
 
@@ -50,7 +50,7 @@ Network is used only by the two recorders; everything else is offline.
   (AssetPairs, Ticker, Depth). Refuses any `/0/private/` path; no auth headers.
   Pairs use the REST altname (`XBTUSD`), not the WebSocket wsname (`XBT/USD`).
   A response with a non-empty `error` array is a hard failure and nothing is stored.
-- `pixi run oracle-manifest`: regenerate `MANIFEST.sha256` (run after any intended change)
+- `pixi run oracle-manifest`: regenerate `MANIFEST.sha256` (run `git add` on any intended change first; it hashes index blobs, not the working tree)
 - `pixi run oracle-verify`: fail on any mismatch, missing or extra file
 
 ## What guards this store (and what does not)

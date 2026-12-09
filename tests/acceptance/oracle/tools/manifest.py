@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -118,7 +119,15 @@ def diff(expected: dict[str, str], actual: dict[str, str]) -> list[str]:
 def write() -> int:
     entries = compute()
     body = "".join(f"{digest}  {rel}\n" for rel, digest in entries.items())
-    (ORACLE_DIR / MANIFEST_NAME).write_text(body, encoding="utf-8", newline="\n")
+    target = ORACLE_DIR / MANIFEST_NAME
+    # Write a sibling temp file, then atomically replace, so an interrupted
+    # write can never leave a truncated manifest behind.
+    tmp = target.with_name(f"{MANIFEST_NAME}.tmp")
+    try:
+        tmp.write_text(body, encoding="utf-8", newline="\n")
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
     print(f"wrote {MANIFEST_NAME} ({len(entries)} files)")
     return 0
 

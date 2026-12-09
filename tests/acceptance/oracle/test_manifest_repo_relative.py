@@ -181,7 +181,7 @@ def test_manifest_equals_reference_generator(repo: Path) -> None:
     script = (
         f"git ls-files -z {PREFIX} | grep -zv '^{MANIFEST_REL}$' | "
         "while IFS= read -r -d '' f; do "
-        "printf '%s  %s\\n' \"$(git cat-file blob \":$f\" | sha256sum | cut -d' ' -f1)\" \"$f\"; "
+        'printf \'%s  %s\\n\' "$(git cat-file blob ":$f" | sha256sum | cut -d\' \' -f1)" "$f"; '
         "done"
     )
     ref = subprocess.run(

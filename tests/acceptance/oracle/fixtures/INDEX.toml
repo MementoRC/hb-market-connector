@@ -16,6 +16,17 @@ sha256 = "0695661e2d78c37fe86d98ecfd2820243c245c36163b4439b16dfc9007987b85"
 file = "fixtures/kraken-depth-XBTUSD-10.json"
 
 [[fixture]]
+name = "kraken-private-c001-c002-2026-12-05"
+url = "private:kraken-rest-private-c001-c002-2026-12-05"
+recorded_utc = "2026-12-05"
+sha256 = "e5c5bd2037cc15d0e44de8666793f75d8a01f01443dfebbd074ddfe30b5843d6"
+file = "fixtures/private/kraken_c001_c002_2026-12-05.json"
+source = "kraken private REST: AddOrder, QueryOrders, OpenOrders, CancelOrder"
+tool = "tools/record_private.py"
+tool_version = "3"
+tool_sha256 = "6453c3785722bba28fc2cbcd1d3b6e801758632ceb64bc9dd2fe1550b48fe3bb"
+
+[[fixture]]
 name = "kraken-ticker-XBTUSD"
 url = "https://api.kraken.com/0/public/Ticker?pair=XBTUSD"
 recorded_utc = "2026-12-03T23:07:47Z"

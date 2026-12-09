@@ -85,7 +85,32 @@ fixture loaders that assert the pinned hashes, plus a replaying REST double).
 - property (`test_rows_property.py`): P1 WS v1 book follows the documented update rule, P2 fill
   volumes and quote amounts match the fills, P3 status transitions follow the documented order model.
 
-P2 and P3 use hand-written QueryOrders / QueryTrades answers (there is no private fixture).
+- D4-D7 (OD-006, OD-007) use the owner-recorded private fixture
+  `fixtures/private/kraken_c001_c002_2026-12-05.json`, produced by `tools/record_private.py`
+  (`pixi run oracle-record-private`; dry run by default, `--live` places real orders, owner
+  keys only). It keeps only orders created by the run, with TXID-n placeholders and no
+  secrets or timestamps. It is indexed in `fixtures/INDEX.toml` (name
+  `kraken-private-c001-c002-2026-12-05`) by `record_private.py` itself: automatically after a
+  complete live run, or for an existing file with `--index-existing <fixture>`. The rows load
+  it by index name via `private_fixture()`; its sha256 is pinned in the rows and in
+  `MANIFEST.sha256`.
+- Private fixtures (convention, acknowledged by the owner 2026-12-06): a private fixture is
+  never re-recorded after the recorder is edited. Its provenance and its INDEX entry pin the
+  emitting tool by `tool_version` and `tool_sha256` (plus the commit), so the emitter can be
+  recovered from git history. This fixture was emitted by `record_private.py` v3 at commit
+  `6b7529dd` (tool_sha256 `6453c3785722...`); the repo's recorder is now a later version.
+  VERIFIED from git history on 2026-12-06: `git show
+  6b7529dd:tests/acceptance/oracle/tools/record_private.py | sha256sum` gives the full
+  `6453c3785722bba28fc2cbcd1d3b6e801758632ceb64bc9dd2fe1550b48fe3bb`.
+- Recorder safety: `userref` -17 is RESERVED for `record_private.py`; its cleanup cancels any
+  open order carrying that userref (to recover lost replies), so never use -17 elsewhere on
+  the recording account. Live runs are capped at `MAX_NOTIONAL_USD=10` and abort on a 2%
+  price drift check.
+- D7 scope (acknowledged): the connector has no conditional-close support in `place_order`, so
+  D7's connector half only pins that a `cl_ord_id` body carries no `close[...]` key; the live
+  fixture half carries the claim (OD-006).
+
+P2 and P3 use hand-written QueryOrders / QueryTrades answers (they do not use the private fixture).
 Fields used and their quotes: order `vol` Q-KRK-ORDER-VOL-001, `vol_exec` Q-KRK-ORDER-VOLEXEC-001,
 `trades` Q-KRK-ORDER-TRADES-001, `status` Q-KRK-ORDER-STATUS-001..005; trade `ordertxid`
 Q-KRK-TRADE-ORDERTXID-001, `price` Q-KRK-TRADE-PRICE-001, `cost` Q-KRK-TRADE-COST-001, `vol`

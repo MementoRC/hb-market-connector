@@ -65,6 +65,47 @@ def fixture(name: str, sha256: str) -> dict[str, Any]:
     return parsed
 
 
+def private_fixture(name: str, sha256: str) -> dict[str, Any]:
+    """Owner-recorded private fixture, resolved by ``name`` through fixtures/INDEX.toml.
+
+    The file must match the INDEX sha256 and the pinned ``sha256`` (also covered by
+    MANIFEST.sha256). Only a complete recording by tools/record_private.py is accepted.
+    """
+    index = tomllib.loads((ORACLE_DIR / "fixtures" / "INDEX.toml").read_text(encoding="utf-8"))
+    entry = next(e for e in index["fixture"] if e["name"] == name)
+    path = ORACLE_DIR / entry["file"]
+    assert _sha256(path) == sha256 == entry["sha256"], f"private fixture {name} hash mismatch"
+    parsed: dict[str, Any] = json.loads(path.read_bytes())
+    provenance = parsed["provenance"]
+    assert provenance["complete"] is True
+    # The emitting tool must be the one the INDEX entry pins (same version and hash).
+    assert str(provenance["tool"]).endswith(entry["tool"]), "fixture tool != INDEX tool"
+    assert str(provenance["tool"]).endswith("tools/record_private.py")
+    assert provenance["tool_version"] == entry["tool_version"], "tool_version != INDEX"
+    assert provenance["tool_sha256"] == entry["tool_sha256"], "tool_sha256 != INDEX"
+    assert isinstance(parsed["steps"], list)
+    assert parsed["steps"], "private fixture has no steps"
+    for step in parsed["steps"]:
+        assert isinstance(step, dict)
+        assert {"step", "endpoint", "request", "response"} <= set(step)
+    assert isinstance(parsed["findings"], dict)
+    return parsed
+
+
+def fixture_steps(parsed: dict[str, Any], step: str) -> list[dict[str, Any]]:
+    """ALL recorded steps named ``step`` or ``step_<n>`` (the recorder suffixes repeats)."""
+    pattern = re.compile(rf"^{re.escape(step)}(_\d+)?$")
+    found = [s for s in parsed["steps"] if pattern.match(s["step"])]
+    assert found, f"no step {step!r} in private fixture"
+    return found
+
+
+def fixture_step(parsed: dict[str, Any], step: str) -> dict[str, Any]:
+    """The single recorded step named exactly ``step`` of a private fixture."""
+    (found,) = [s for s in parsed["steps"] if s["step"] == step]
+    return found
+
+
 def spec_block(start_regex: str, end_regex: str) -> str:
     """The stored OpenAPI text from ``start_regex`` to the next ``end_regex`` match."""
     text = source_text(SPEC_SOURCE_ID)

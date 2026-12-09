@@ -1,0 +1,235 @@
+{
+  "findings": {
+    "C-001_cl_ord_id_cycle_released_close_refid_equals_entry_txid": null,
+    "C-001_released_close_cl_ord_id_equals_entry": null,
+    "C-001_released_close_cl_ord_id_present": null,
+    "C-001_released_close_inherits_userref": true,
+    "C-001_released_close_refid_equals_entry_txid": true,
+    "C-002_negative_userref_echoed_in_open_orders": true,
+    "a_flatten_confirmed": true,
+    "b_flatten_confirmed": null,
+    "cl_ord_id_rejected_on_conditional_close": true,
+    "entry_userref_echoed_in_query_orders": true,
+    "userref_and_cl_ord_id_mutually_exclusive": true
+  },
+  "provenance": {
+    "complete": true,
+    "endpoints": [
+      "AddOrder",
+      "CancelOrder",
+      "OpenOrders",
+      "QueryOrders"
+    ],
+    "pair": "XBTUSD",
+    "recorded_by": "owner",
+    "recorded_date": "2026-12-05",
+    "redaction": "txid/ordertxid replaced by TXID-n placeholders (relations kept); account data, fills, fees, trade ids, balances, IPs, nonces, signatures and all timestamps dropped (only the recording date is kept); only orders created by this run are kept; order info is a whitelist of fields.",
+    "tool": "tests/acceptance/oracle/tools/record_private.py",
+    "tool_sha256": "6453c3785722bba28fc2cbcd1d3b6e801758632ceb64bc9dd2fe1550b48fe3bb",
+    "tool_version": "3",
+    "userref": -17,
+    "volume": "0.00006000"
+  },
+  "steps": [
+    {
+      "endpoint": "AddOrder",
+      "request": {
+        "cl_ord_id": "fc5d6f11-b248-4fb1-ada3-ffea8f0b975f",
+        "close[ordertype]": "limit",
+        "close[price]": "63915.0",
+        "ordertype": "market",
+        "pair": "XBTUSD",
+        "type": "buy",
+        "userref": "-17",
+        "validate": "true",
+        "volume": "0.00006000"
+      },
+      "response": {
+        "error": [
+          "EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"
+        ],
+        "result": {
+          "descr": {},
+          "txid": []
+        }
+      },
+      "step": "probe_add_order"
+    },
+    {
+      "endpoint": "AddOrder",
+      "request": {
+        "close[ordertype]": "limit",
+        "close[price]": "63915.0",
+        "ordertype": "market",
+        "pair": "XBTUSD",
+        "type": "buy",
+        "userref": "-17",
+        "volume": "0.00006000"
+      },
+      "response": {
+        "error": [],
+        "result": {
+          "descr": {
+            "close": "close position @ limit 63915.0",
+            "order": "buy 0.00006 XBTUSD @ market"
+          },
+          "txid": [
+            "TXID-1"
+          ]
+        }
+      },
+      "step": "a_entry_add_order"
+    },
+    {
+      "endpoint": "QueryOrders",
+      "request": {
+        "txid": "TXID-1"
+      },
+      "response": {
+        "error": [],
+        "result": {
+          "TXID-1": {
+            "descr": {
+              "aclass": "forex",
+              "close": "close position @ limit 63915.0",
+              "leverage": "none",
+              "order": "buy 0.00006000 XBTUSD @ market",
+              "ordertype": "market",
+              "pair": "XBTUSD",
+              "price": "0",
+              "price2": "0",
+              "type": "buy"
+            },
+            "oflags": "fciq",
+            "reason": null,
+            "refid": null,
+            "status": "closed",
+            "userref": -17,
+            "vol": "0.00006000",
+            "vol_exec": "0.00006000"
+          }
+        }
+      },
+      "step": "a_entry_query_orders"
+    },
+    {
+      "endpoint": "OpenOrders",
+      "request": {},
+      "response": {
+        "error": [],
+        "result": {
+          "open": {
+            "TXID-2": {
+              "descr": {
+                "aclass": "forex",
+                "close": "",
+                "leverage": "none",
+                "order": "sell 0.00006000 XBTUSD @ limit 63915.0",
+                "ordertype": "limit",
+                "pair": "XBTUSD",
+                "price": "63915.0",
+                "price2": "0",
+                "type": "sell"
+              },
+              "oflags": "fcib",
+              "refid": "TXID-1",
+              "status": "open",
+              "userref": -17,
+              "vol": "0.00006000",
+              "vol_exec": "0.00000000"
+            }
+          }
+        }
+      },
+      "step": "a_poll_open_orders"
+    },
+    {
+      "endpoint": "CancelOrder",
+      "request": {
+        "txid": "TXID-2"
+      },
+      "response": {
+        "error": [],
+        "result": {
+          "count": 1
+        }
+      },
+      "step": "a_cancel_released_close"
+    },
+    {
+      "endpoint": "AddOrder",
+      "request": {
+        "ordertype": "market",
+        "pair": "XBTUSD",
+        "type": "sell",
+        "volume": "0.00006000"
+      },
+      "response": {
+        "error": [],
+        "result": {
+          "descr": {
+            "order": "sell 0.00006 XBTUSD @ market"
+          },
+          "txid": [
+            "TXID-3"
+          ]
+        }
+      },
+      "step": "a_flatten_market_sell"
+    },
+    {
+      "endpoint": "QueryOrders",
+      "request": {
+        "txid": "TXID-3"
+      },
+      "response": {
+        "error": [],
+        "result": {
+          "TXID-3": {
+            "descr": {
+              "aclass": "forex",
+              "close": "",
+              "leverage": "none",
+              "order": "sell 0.00006000 XBTUSD @ market",
+              "ordertype": "market",
+              "pair": "XBTUSD",
+              "price": "0",
+              "price2": "0",
+              "type": "sell"
+            },
+            "oflags": "fciq",
+            "reason": null,
+            "refid": null,
+            "status": "closed",
+            "userref": 0,
+            "vol": "0.00006000",
+            "vol_exec": "0.00006000"
+          }
+        }
+      },
+      "step": "a_flatten_query_orders"
+    },
+    {
+      "endpoint": "AddOrder",
+      "request": {
+        "cl_ord_id": "fc5d6f11-b248-4fb1-ada3-ffea8f0b975f",
+        "close[ordertype]": "limit",
+        "close[price]": "63915.0",
+        "ordertype": "market",
+        "pair": "XBTUSD",
+        "type": "buy",
+        "volume": "0.00006000"
+      },
+      "response": {
+        "error": [
+          "EOrder:cl_ord_id is not supported on conditional close"
+        ],
+        "result": {
+          "descr": {},
+          "txid": []
+        }
+      },
+      "step": "b_entry_add_order"
+    }
+  ]
+}

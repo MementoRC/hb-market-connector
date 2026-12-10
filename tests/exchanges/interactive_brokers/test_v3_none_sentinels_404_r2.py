@@ -119,7 +119,7 @@ def test_decimal_just_below_sentinel_survives_low_context_precision() -> None:
     with localcontext() as ctx:
         ctx.prec = 5
         assert decimal_or_none(_JUST_BELOW) == _JUST_BELOW
-        assert decimal_or_none(-_JUST_BELOW) == -_JUST_BELOW
+        assert decimal_or_none(_JUST_BELOW.copy_negate()) == _JUST_BELOW.copy_negate()
 
 
 def test_decimal_check_does_not_trip_inexact_trap() -> None:

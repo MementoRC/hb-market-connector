@@ -1053,8 +1053,13 @@ class IbGatewayTransport:
         try:
             event = _fill_event(fill, is_correction=last is not None, reconciled=reconciled)
         except ValueError:
-            # Incomplete execution: leave it unseen so a later complete copy is published.
-            logger.warning("dropping incomplete execution %s", exec_id)
+            # Left unseen, but ib_async 3.1 keeps the first payload per execId (wrapper.py
+            # 1409-1413), so only a new connection can deliver the complete copy.
+            logger.warning(
+                "dropping incomplete execution %s; a reconnect is needed to recover it "
+                "(ib_async keeps the first payload per execId)",
+                exec_id,
+            )
             return False
         self._remember(self._seen_fills, base, exec_id)
         self._event_bus.publish(FILL_TOPIC, event)
@@ -1307,13 +1312,14 @@ class IbGatewayTransport:
         )
         for fill in fills:
             self._observe_cum_qty(fill)
-        result = [
-            (
-                _fill_event(fill, is_correction=False, reconciled=False),
-                _fee_event(fill, _fill_report(fill), reconciled=False),
-            )
-            for fill in fills
-        ]
+        result: list[tuple[FillEvent, FeeEvent | None]] = []
+        for fill in fills:
+            try:
+                event = _fill_event(fill, is_correction=False, reconciled=False)
+            except ValueError:
+                logger.warning("skipping incomplete execution %s", fill.execution.execId)
+                continue
+            result.append((event, _fee_event(fill, _fill_report(fill), reconciled=False)))
         result.sort(key=lambda pair: pair[0].time)
         return result
 

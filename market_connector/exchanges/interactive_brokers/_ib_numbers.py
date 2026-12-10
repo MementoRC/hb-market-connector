@@ -35,7 +35,7 @@ def decimal_or_none(value: Any) -> Decimal | None:
     A ``Decimal`` (ib_async 3) is returned as-is, never round-tripped through float.
     """
     if isinstance(value, Decimal):
-        if not value.is_finite() or abs(value) >= _UNSET_STR_LIMIT:
+        if not value.is_finite() or value.copy_abs() >= _UNSET_STR_LIMIT:
             return None
         return value
     if value is None or value == UNSET_DOUBLE or math.isnan(value):

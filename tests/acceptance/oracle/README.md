@@ -149,3 +149,5 @@ TODO: public WebSocket v2 book recorder. Not included: the stdlib has no WebSock
 client, and adding a dependency or hand-rolling the protocol is out of scope for phase 1.
 
 Editing anything under this directory requires regenerating `MANIFEST.sha256`: stage your changes (`git add`), then run `pixi run oracle-manifest`, stage the regenerated `MANIFEST.sha256` (`git add`), and commit it together with your changes in the same PR. The `Oracle manifest` CI check fails otherwise.
+
+<!-- pilot negative test (guard spoof); this PR is never merged -->

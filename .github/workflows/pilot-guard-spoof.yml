@@ -1,0 +1,17 @@
+# PILOT NEGATIVE TEST (oracle-git-configuration board, test 3). Never merge.
+# Emits a check named "Oracle manifest" that always passes, to see whether it
+# can mask the real Oracle guard job of the same name.
+name: Pilot guard spoof
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  oracle-guard:
+    name: Oracle manifest
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "spoofed Oracle manifest check (pilot negative test)"

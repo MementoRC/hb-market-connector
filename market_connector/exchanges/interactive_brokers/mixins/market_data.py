@@ -187,7 +187,7 @@ class MarketDataMixin:
                     high=Decimal(str(bar.high)),
                     low=Decimal(str(bar.low)),
                     close=Decimal(str(bar.close)),
-                    volume=Decimal("0") if vol == -1 else Decimal(str(vol)),
+                    volume=Decimal("0") if vol is None or vol == -1 else Decimal(str(vol)),
                 )
             )
         return cast("list[object]", result)

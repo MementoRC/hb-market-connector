@@ -304,6 +304,9 @@ def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEven
     from market_connector.orders import TradeType  # noqa: PLC0415
 
     ex = fill.execution
+    unset = [n for n in ("price", "shares", "cumQty") if getattr(ex, n) is None]
+    if unset:
+        raise ValueError(f"execution {ex.execId} has unset {', '.join(unset)}")
     return FillEvent(
         exec_id=ex.execId,
         order_id=ex.orderId,
@@ -336,7 +339,9 @@ def _fee_event(fill: Any, report: Any, *, reconciled: bool) -> FeeEvent | None:
     """Convert a commission report into a FeeEvent; None when empty execId or unset commission."""
     if report is None or not report.execId:
         return None
-    fee = decimal_or_none(report.commission)
+    fee = decimal_or_none(
+        report.commissionAndFees if hasattr(report, "commissionAndFees") else report.commission
+    )
     if fee is None:
         return None
     return FeeEvent(
@@ -1045,11 +1050,14 @@ class IbGatewayTransport:
         last = self._seen_fills.get(base)
         if last is not None and self._exec_suffix(exec_id) <= self._exec_suffix(last):
             return False
+        try:
+            event = _fill_event(fill, is_correction=last is not None, reconciled=reconciled)
+        except ValueError:
+            # Incomplete execution: leave it unseen so a later complete copy is published.
+            logger.warning("dropping incomplete execution %s", exec_id)
+            return False
         self._remember(self._seen_fills, base, exec_id)
-        self._event_bus.publish(
-            FILL_TOPIC,
-            _fill_event(fill, is_correction=last is not None, reconciled=reconciled),
-        )
+        self._event_bus.publish(FILL_TOPIC, event)
         return True
 
     def _ingest_fee(self, fill: Any, report: Any, *, reconciled: bool) -> bool:
@@ -1324,7 +1332,7 @@ class IbGatewayTransport:
                 exchange=pos.contract.exchange or pos.contract.primaryExchange,
                 currency=pos.contract.currency,
                 quantity=Decimal(str(pos.position)),
-                avg_cost=Decimal(str(pos.avgCost)),
+                avg_cost=None if pos.avgCost is None else Decimal(str(pos.avgCost)),
             )
             for pos in self._ib.positions(self.account or "")
         ]
@@ -1638,6 +1646,9 @@ class IbGatewayTransport:
             )
         except TimeoutError as exc:
             raise WhatIfTimeoutError(0, f"no what-if answer within {timeout}s") from exc
+        err_code = getattr(state, "whatIfErrorCode", 0)
+        if err_code:
+            raise IbError(int(err_code), str(getattr(state, "whatIfErrorString", "") or ""))
         return IbWhatIfResult.from_order_state(state)
 
     def _pnl_account(self) -> str:

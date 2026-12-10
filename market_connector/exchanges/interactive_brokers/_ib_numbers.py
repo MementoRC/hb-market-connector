@@ -30,7 +30,14 @@ def decimal_from_str_or_none(value: Any) -> Decimal | None:
 
 
 def decimal_or_none(value: Any) -> Decimal | None:
-    """Convert an IB float; None when None, NaN or the unset sentinel. Zero is a real value."""
+    """Convert an IB number; None when None, NaN or the unset sentinel. Zero is a real value.
+
+    A ``Decimal`` (ib_async 3) is returned as-is, never round-tripped through float.
+    """
+    if isinstance(value, Decimal):
+        if not value.is_finite() or abs(value) >= _UNSET_STR_LIMIT:
+            return None
+        return value
     if value is None or value == UNSET_DOUBLE or math.isnan(value):
         return None
     return Decimal(repr(float(value)))

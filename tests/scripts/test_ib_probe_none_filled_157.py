@@ -91,7 +91,7 @@ def test_on_status_treats_none_filled_as_zero(
 
     live = asyncio.run(mod.place_and_track(NoneFilledFakeIB(), args, "DU1234567"))
 
-    assert live["last_filled"] == 0
+    assert live["last_filled"] is None  # unset stays distinguishable from 0
     assert live["lag_seen"] is False
     out = capsys.readouterr().out
     assert "orderStatus status=Cancelled" in out

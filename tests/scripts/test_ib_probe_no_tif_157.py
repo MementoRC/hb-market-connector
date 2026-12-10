@@ -189,7 +189,8 @@ def test_no_tif_run_reports_10349_and_final_status(
     _run_main(mod, monkeypatch, [*PLACE, "--no-tif"])
     lines = [ln for ln in capsys.readouterr().out.splitlines() if "10349" in ln]
     assert lines, "no line mentions 10349"
-    assert any("Cancelled" in ln and "received" in ln.lower() for ln in lines)
+    assert any("Cancelled" in ln and "error 10349 received;" in ln for ln in lines)
+    assert not any("not received" in ln for ln in lines)
 
 
 def test_summarize_tif_probe_received(mod: Any) -> None:
@@ -206,3 +207,9 @@ def test_summarize_tif_probe_not_received(mod: Any) -> None:
     assert "10349" in line
     assert "Filled" in line
     assert "not received" in line
+
+
+def test_summarize_tif_probe_empty_error_codes_not_received(mod: Any) -> None:
+    line = mod.summarize_tif_probe([], "Cancelled")
+    assert "error 10349 not received;" in line
+    assert "Cancelled" in line

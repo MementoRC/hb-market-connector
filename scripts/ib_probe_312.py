@@ -171,8 +171,9 @@ async def place_and_track(
             return
         e = fill.execution
         live["execs"].append(e)
-        live["max_cum"] = max(live["max_cum"], e.cumQty)
-        lag = (trade.orderStatus.filled or 0) < e.cumQty
+        cum_qty = float(e.cumQty) if e.cumQty is not None else 0.0  # ib_async 3: None = unset
+        live["max_cum"] = max(live["max_cum"], cum_qty)
+        lag = float(trade.orderStatus.filled or 0) < cum_qty
         if lag:
             live["lag_seen"] = True
         print(
@@ -185,8 +186,9 @@ async def place_and_track(
         if trade.order is not order:  # ignore other orders' events
             return
         s = trade.orderStatus
-        live["statuses"].append((s.status, s.filled, s.remaining))
-        filled = s.filled if s.filled is not None else 0  # ib_async 3.0: unset sentinel is None
+        filled = float(s.filled) if s.filled is not None else 0.0  # ib_async 3: unset is None
+        remaining = float(s.remaining) if s.remaining is not None else 0.0
+        live["statuses"].append((s.status, filled, remaining))
         live["last_filled"] = filled
         lag = filled < live["max_cum"]
         if lag:
@@ -325,7 +327,10 @@ def print_summary(
     f_targets = tagged(fills, m.fill_perm, m.fill_ref)
     q1_live = bool(execs) and all(e.orderRef == ref for e in execs)
     q1_req = any(m.fill_ref(f) for f in same_fills)
-    max_cum = max((f.execution.cumQty for f, _ in f_targets), default=None)
+    max_cum = max(
+        (f.execution.cumQty for f, _ in f_targets if f.execution.cumQty is not None),
+        default=None,
+    )
 
     print("\n=== SUMMARY ===")
     if TIMED_OUT:

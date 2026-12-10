@@ -176,7 +176,7 @@ async def test_flatten_net_with_unset_shares_does_not_raise(
 
     monkeypatch.setattr(mod, "place_and_track", fake_place)
     args = mod.parse_args([])
-    assert await mod.flatten_net(None, args, "DU1234567", [_trade(Decimal(3), None)]) is True
+    assert await mod.flatten_net(None, args, "DU1234567", [_trade(Decimal(3), None)]) is False
 
 
 async def test_flatten_net_fully_filled_decimal_offset_reports_complete(

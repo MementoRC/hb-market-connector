@@ -89,7 +89,7 @@ quality-ci = { features = ["py312", "ci", "coinbase", "interactive-brokers", "de
 coinbase = { features = ["py312", "coinbase", "dev"], solve-group = "default" }
 kraken = { features = ["py312", "kraken", "dev"], solve-group = "default" }
 interactive-brokers = { features = ["py312", "interactive-brokers", "dev"], solve-group = "default" }
-py312 = { features = ["py312", "coinbase", "dev"], solve-group = "py312" }
+py312 = { features = ["py312", "coinbase", "interactive-brokers", "dev"], solve-group = "py312" }
 
 [tool.pixi.tasks]
 kraken-symbol-audit = "python -m market_connector.exchanges.kraken.tools.symbol_audit"

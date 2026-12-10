@@ -183,6 +183,8 @@ async def place_and_track(
         e = fill.execution
         live["execs"].append(e)
         cum_qty = _dec(e.cumQty)
+        if cum_qty is None:
+            live["lag_unknown"] = True  # an execution whose cumQty cannot be compared
         max_cum = live["max_cum"]
         if cum_qty is not None and (max_cum is None or cum_qty > max_cum):
             live["max_cum"] = cum_qty
@@ -287,7 +289,7 @@ def q3_verdict(live: LiveState) -> str:
     if live["lag_seen"]:
         return "YES"
     if live["lag_unknown"]:
-        return "UNKNOWN (orderStatus.filled unset)"
+        return "UNKNOWN (orderStatus.filled or cumQty unset)"
     return "NO" if live["compared"] else "NOT COMPARABLE (no cumQty and filled to compare)"
 
 
@@ -598,6 +600,15 @@ def net_filled_qty(trades: Sequence[Trade]) -> Decimal:
     """Exact net filled quantity: BUY (BOT) positive, SELL (SLD) negative; unset shares skipped."""
     # IB execution corrections share the execId prefix (last dotted segment is the revision);
     # keep only the latest revision of each execution.
+    net = Decimal(0)
+    for e in _latest_executions(trades):
+        shares = _dec(e.shares)
+        if shares is not None:
+            net += shares if e.side == "BOT" else -shares
+    return net
+
+
+def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
     latest: dict[str, Any] = {}
     for trade in trades:
         for fill in trade.fills:
@@ -605,25 +616,33 @@ def net_filled_qty(trades: Sequence[Trade]) -> Decimal:
             eid = str(e.execId)
             key = eid.rsplit(".", 1)[0] if eid.count(".") >= 3 else eid
             latest[key] = e
-    net = Decimal(0)
-    for e in latest.values():
-        shares = _dec(e.shares)
-        if shares is not None:
-            net += shares if e.side == "BOT" else -shares
-    return net
+    return list(latest.values())
+
+
+def has_unknown_shares(trades: Sequence[Trade]) -> bool:
+    """True when any execution's share quantity is unset, so the net quantity is unreliable."""
+    return any(_dec(e.shares) is None for e in _latest_executions(trades))
 
 
 async def reconcile_fills(ib: IB, trades: Sequence[Trade]) -> None:
-    """Add executions that arrived late (not in trade.fills) via reqExecutions before netting."""
+    """Add late executions (not in trade.fills) via reqExecutions before netting.
+
+    A complete execution replaces an incomplete one (unset shares) with the same execId.
+    """
     fills = await bounded(ib.reqExecutionsAsync(), EXEC_RECONCILE)
     for trade in trades:
-        known = {f.execution.execId for f in trade.fills}
+        index = {f.execution.execId: i for i, f in enumerate(trade.fills)}
         for f in fills:
             e = f.execution
             same_order = e.orderId == trade.order.orderId and e.clientId == trade.order.clientId
-            if same_order and e.execId not in known:
+            if not same_order:
+                continue
+            pos = index.get(e.execId)
+            if pos is None:
                 trade.fills.append(f)
-                known.add(e.execId)
+                index[e.execId] = len(trade.fills) - 1
+            elif trade.fills[pos].execution.shares is None and e.shares is not None:
+                trade.fills[pos] = f
 
 
 async def flatten_net(
@@ -631,12 +650,17 @@ async def flatten_net(
 ) -> bool:
     """Offset the net filled quantity of `trades` with ONE DAY market order (none if net is 0).
 
-    Returns True when nothing needed offsetting or the offset order filled completely.
+    Returns True when nothing needed offsetting or the offset order filled completely, and
+    every share quantity was known. Unknown quantities mean exposure may remain: False.
     """
+    unknown = has_unknown_shares(trades)
+    if unknown:
+        print(f"[{ts()}] FLATTEN INCOMPLETE: an execution has unknown share quantity")
     net = net_filled_qty(trades)
     if net == 0:
-        print(f"[{ts()}] flatten skipped: net filled quantity is 0")
-        return True
+        if not unknown:
+            print(f"[{ts()}] flatten skipped: net filled quantity is 0")
+        return not unknown
     action = "SELL" if net > 0 else "BUY"
     sub = argparse.Namespace(**{**vars(args), "order_ref": FLATTEN_REF, "no_tif": False})
     try:
@@ -651,6 +675,7 @@ async def flatten_net(
     )
     filled = _dec(t.orderStatus.filled)
     complete = t.orderStatus.status == "Filled" and filled is not None and filled >= abs(net)
+    complete = complete and not unknown
     if not complete:
         print(f"[{ts()}] FLATTEN INCOMPLETE: exposure may remain open; check the account")
     return complete

@@ -14,11 +14,21 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from market_connector.exchanges.interactive_brokers._ib_numbers import (
+    decimal_or_none as _decimal_or_none,
+)
+
 _UNSET_DOUBLE = sys.float_info.max
 
 
-def _to_decimal(value: float | None) -> Decimal | None:
-    """Convert an IB float to an exact Decimal; None when unset (None/0/NaN/UNSET_DOUBLE)."""
+def _to_decimal(value: float | Decimal | None) -> Decimal | None:
+    """Convert an IB number to an exact Decimal; None when unset (None/0/NaN/UNSET_DOUBLE).
+
+    A ``Decimal`` (ib_async 3) is kept exact, never round-tripped through float.
+    """
+    if isinstance(value, Decimal):
+        exact = _decimal_or_none(value)
+        return None if exact is None or exact == 0 else exact
     if value is None or value == 0 or value == _UNSET_DOUBLE or math.isnan(value):
         return None
     return Decimal(repr(float(value)))

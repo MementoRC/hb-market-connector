@@ -609,8 +609,9 @@ def net_filled_qty(trades: Sequence[Trade]) -> Decimal:
 
 
 def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
-    """One execution per execId base: the highest revision wins.
+    """One execution per execId base: the highest numeric revision wins.
 
+    Only a numeric trailing revision groups executions; a non-numeric suffix is distinct.
     Within one revision a complete payload beats an incomplete one. A newer revision with unknown
     shares beats an older complete one, so a stale quantity is never netted; the unknown quantity
     is reported instead.
@@ -620,8 +621,12 @@ def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
         for fill in trade.fills:
             e = fill.execution
             eid = str(e.execId)
-            key, _, revision = eid.rpartition(".") if eid.count(".") >= 3 else (eid, "", "")
-            rank = (int(revision) if revision.isdigit() else 0, _dec(e.shares) is not None)
+            base, _, revision = eid.rpartition(".")
+            if eid.count(".") >= 3 and revision.isdigit():
+                key, revision_no = base, int(revision)
+            else:
+                key, revision_no = eid, 0
+            rank = (revision_no, _dec(e.shares) is not None)
             held = latest.get(key)
             if held is None or rank >= held[0]:
                 latest[key] = (rank, e)
@@ -631,6 +636,20 @@ def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
 def has_unknown_shares(trades: Sequence[Trade]) -> bool:
     """True when any execution's share quantity is unset, so the net quantity is unreliable."""
     return any(_dec(e.shares) is None for e in _latest_executions(trades))
+
+
+def _status_exceeds_executions(trade: Any) -> bool:
+    """True when orderStatus.filled is more than the reconciled executions cover (e.g. none)."""
+    status = getattr(trade, "orderStatus", None)
+    filled = _dec(getattr(status, "filled", None))
+    if filled is None:
+        return False
+    covered = Decimal(0)
+    for e in _latest_executions([trade]):
+        shares = _dec(e.shares)
+        if shares is not None:
+            covered += abs(shares)
+    return filled > covered
 
 
 async def reconcile_fills(ib: IB, trades: Sequence[Trade]) -> None:
@@ -664,11 +683,15 @@ async def flatten_net(
     """Offset the net filled quantity of `trades` with ONE DAY market order (none if net is 0).
 
     Returns True when nothing needed offsetting or the offset order filled completely, and
-    every share quantity was known. Unknown quantities mean exposure may remain: False.
+    every share quantity was known. Unknown quantities mean exposure may remain: False. A status
+    fill not covered by reconciled executions (e.g. a reconcile timeout) is unknown too.
     """
     unknown = has_unknown_shares(trades)
     if unknown:
         print(f"[{ts()}] FLATTEN INCOMPLETE: an execution has unknown share quantity")
+    if any(_status_exceeds_executions(t) for t in trades):
+        unknown = True
+        print(f"[{ts()}] FLATTEN INCOMPLETE: order status shows fills not reconciled to executions")
     net = net_filled_qty(trades)
     if net == 0:
         if not unknown:

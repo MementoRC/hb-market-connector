@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from data_type_primitives import OrderState
 
+from market_connector.exchanges.interactive_brokers._ib_numbers import size_or_none
 from market_connector.exchanges.interactive_brokers.exceptions import OpenOrdersSyncError
 from market_connector.exchanges.interactive_brokers.linked_order_codec import IbOrderRefLinkCodec
 from market_connector.exchanges.interactive_brokers.order_handle import (
@@ -43,12 +44,13 @@ def _snapshot(trade: Any, transport: Any) -> LegSnapshot:
     order, status = trade.order, trade.orderStatus
     ref = order.orderRef
     decoded = _CODEC.decode(ref) if ref else None
-    filled = Decimal(str(status.filled)) if status.filled is not None else Decimal(0)
+    # An unset filled or totalQuantity is unknown: it never makes the leg FILLED.
+    filled = size_or_none(status.filled) or Decimal(0)
     observed = transport.observed_cum_qty(order.permId, ref, order.orderId)
     if observed is not None and observed > filled:
         filled = observed
-    total = Decimal(str(getattr(order, "totalQuantity", 0) or 0))
-    if total > 0 and filled >= total:
+    total = size_or_none(getattr(order, "totalQuantity", None))
+    if total and filled >= total:
         state = OrderState.FILLED
     else:
         state = to_order_state(status.status, filled)

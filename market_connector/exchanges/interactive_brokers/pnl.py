@@ -17,13 +17,12 @@ from market_connector.exchanges.interactive_brokers._ib_numbers import (
 
 
 def _exact_position(value: Any) -> Decimal:
-    """Position quantity as an exact Decimal; None (not yet received) is zero.
+    """Position quantity as an exact Decimal; unset (not yet received) is zero.
 
     A ``Decimal`` (ib_async 3, fractional quantities) is returned as-is.
     """
-    if isinstance(value, Decimal):
-        return value
-    return Decimal(0) if value is None else Decimal(repr(float(value)))
+    position = _decimal_or_none(value)
+    return Decimal(0) if position is None else position
 
 
 @dataclass(frozen=True)

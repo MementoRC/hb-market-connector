@@ -8,6 +8,7 @@ import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
+from market_connector.exchanges.interactive_brokers._ib_numbers import decimal_or_none, size_or_none
 from market_connector.exchanges.interactive_brokers.mixins._targets import resolve_target
 
 if TYPE_CHECKING:
@@ -177,21 +178,25 @@ class MarketDataMixin:
             if ts is None:
                 logger.warning("Skipping IB bar with unparseable date: %r", bar.date)
                 continue
-            # ib_async 3.1 leaves an unset OHLC field as None; skip that bar, keep the rest.
-            if any(v is None for v in (bar.open, bar.high, bar.low, bar.close)):
+            # An unset or NaN OHLC field skips that bar only; the rest are kept.
+            open_, high, low, close = (
+                decimal_or_none(v) for v in (bar.open, bar.high, bar.low, bar.close)
+            )
+            if open_ is None or high is None or low is None or close is None:
                 logger.debug("Skipping IB bar with unset OHLC at %r", bar.date)
                 continue
-            vol = bar.volume
+            # An unset volume, or IB's -1 "no volume" marker, reads as 0.
+            volume = size_or_none(bar.volume) or Decimal("0")
             result.append(
                 CandleData(
                     trading_pair=label,
                     timestamp=ts,
                     interval=interval,
-                    open=Decimal(str(bar.open)),
-                    high=Decimal(str(bar.high)),
-                    low=Decimal(str(bar.low)),
-                    close=Decimal(str(bar.close)),
-                    volume=Decimal("0") if vol is None or vol == -1 else Decimal(str(vol)),
+                    open=open_,
+                    high=high,
+                    low=low,
+                    close=close,
+                    volume=volume,
                 )
             )
         return cast("list[object]", result)

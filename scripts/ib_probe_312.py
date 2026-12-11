@@ -609,10 +609,11 @@ def net_filled_qty(trades: Sequence[Trade]) -> Decimal:
 
 
 def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
-    """One execution per execId base: highest revision wins; a complete payload beats an incomplete one.
+    """One execution per execId base: the highest revision wins.
 
-    A newer revision with unknown shares beats an older complete one, so a stale quantity is never
-    netted; the unknown quantity is reported instead.
+    Within one revision a complete payload beats an incomplete one. A newer revision with unknown
+    shares beats an older complete one, so a stale quantity is never netted; the unknown quantity
+    is reported instead.
     """
     latest: dict[str, tuple[tuple[int, bool], Any]] = {}
     for trade in trades:

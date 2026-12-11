@@ -1323,7 +1323,8 @@ class IbGatewayTransport:
         )
         for fill in fills:
             self._observe_cum_qty(fill)
-        # Order by broker execution time: a cached live fill's ``fill.time`` is local receipt time.
+        # Order by broker execution time, then receipt time: a cached live fill's ``fill.time``
+        # is local receipt time and must not order it ahead of earlier broker executions.
         rows: list[tuple[datetime, FillEvent, FeeEvent | None]] = []
         for fill in fills:
             try:
@@ -1333,7 +1334,7 @@ class IbGatewayTransport:
                 continue
             fee = _fee_event(fill, _fill_report(fill), reconciled=False)
             rows.append((fill.execution.time, event, fee))
-        rows.sort(key=lambda row: row[0])
+        rows.sort(key=lambda row: (row[0], row[1].time))
         return [(event, fee) for _, event, fee in rows]
 
     async def get_positions(self) -> list[IbPosition]:

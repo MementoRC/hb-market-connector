@@ -11,7 +11,8 @@ UNSET_DOUBLE = sys.float_info.max
 UNSET_DECIMAL = Decimal(2**127 - 1)
 
 # Any magnitude at or above this is IB's "not provided" (UNSET_DOUBLE, UNSET_DECIMAL and the
-# finite ~1.7e38 sizes ib_async produces for unset depth and trade sizes). Real values are far below.
+# finite ~1.7e38 sizes ib_async produces for unset depth and trade sizes).
+# Real values are far below.
 _UNSET_CUTOFF = Decimal("1e38")
 
 

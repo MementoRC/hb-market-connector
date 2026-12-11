@@ -20,6 +20,15 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
+from market_connector.exchanges.interactive_brokers._exec_ids import (
+    effective_fill_time,
+    parse_exec_id,
+)
+from market_connector.exchanges.interactive_brokers._ib_numbers import (
+    decimal_or_none,
+    size_or_none,
+)
+
 if TYPE_CHECKING:
     # ib_async is imported lazily inside the functions that talk to IB, so the pure
     # helpers stay importable (and testable) where ib_async is not installed.
@@ -40,7 +49,7 @@ TIMED_OUT: list[str] = []
 
 def _dec(value: Any) -> Decimal | None:
     """Exact Decimal of an IB number (ib_async 3 Decimal or 2.x float); None when unset."""
-    return None if value is None else Decimal(str(value))
+    return decimal_or_none(value)
 
 
 class LiveState(TypedDict, total=False):
@@ -580,7 +589,8 @@ async def lookback_table(ib: Any, args: argparse.Namespace) -> list[dict[str, ob
         mark = len(TIMED_OUT)
         fills = await fetch_executions(ib, time_str)
         timed_out = _exec_label(time_str) in TIMED_OUT[mark:]
-        stamps = [f.time for f in fills if f.time is not None]
+        # Ages use Fill.time; an unset or epoch time is not a dated execution.
+        stamps = [s for f in fills if (s := effective_fill_time(None, f.time)) is not None]
         rows.append(_age_row(f"exec time={label}", stamps, now, len(fills), timed_out))
     return rows
 
@@ -602,10 +612,15 @@ def net_filled_qty(trades: Sequence[Trade]) -> Decimal:
     # keep only the latest revision of each execution.
     net = Decimal(0)
     for e in _latest_executions(trades):
-        shares = _dec(e.shares)
+        shares = size_or_none(e.shares)
         if shares is not None:
             net += shares if e.side == "BOT" else -shares
     return net
+
+
+def _exec_rank(e: Any) -> tuple[int, bool]:
+    """Revision of an execution, then whether its share quantity is known (complete)."""
+    return parse_exec_id(str(e.execId))[1], size_or_none(e.shares) is not None
 
 
 def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
@@ -620,35 +635,32 @@ def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
     for trade in trades:
         for fill in trade.fills:
             e = fill.execution
-            eid = str(e.execId)
-            base, _, revision = eid.rpartition(".")
-            if eid.count(".") >= 3 and revision.isdigit():
-                key, revision_no = base, int(revision)
-            else:
-                key, revision_no = eid, 0
-            rank = (revision_no, _dec(e.shares) is not None)
-            held = latest.get(key)
+            base = parse_exec_id(str(e.execId))[0]
+            rank = _exec_rank(e)
+            held = latest.get(base)
             if held is None or rank >= held[0]:
-                latest[key] = (rank, e)
+                latest[base] = (rank, e)
     return [e for _, e in latest.values()]
 
 
 def has_unknown_shares(trades: Sequence[Trade]) -> bool:
     """True when any execution's share quantity is unset, so the net quantity is unreliable."""
-    return any(_dec(e.shares) is None for e in _latest_executions(trades))
+    return any(size_or_none(e.shares) is None for e in _latest_executions(trades))
 
 
 def _status_exceeds_executions(trade: Any) -> bool:
-    """True when orderStatus.filled is more than the reconciled executions cover (e.g. none)."""
+    """True when the order's fill is not covered by known executions.
+
+    An unset orderStatus.filled is unknown, as is a Filled status with no known executions.
+    """
     status = getattr(trade, "orderStatus", None)
-    filled = _dec(getattr(status, "filled", None))
+    filled = decimal_or_none(getattr(status, "filled", None))
+    known = [e for e in _latest_executions([trade]) if size_or_none(e.shares) is not None]
     if filled is None:
-        return False
-    covered = Decimal(0)
-    for e in _latest_executions([trade]):
-        shares = _dec(e.shares)
-        if shares is not None:
-            covered += abs(shares)
+        return getattr(status, "status", "") == "Filled"
+    if getattr(status, "status", "") == "Filled" and not known:
+        return True
+    covered = sum((size_or_none(e.shares) or Decimal(0) for e in known), Decimal(0))
     return filled > covered
 
 
@@ -663,17 +675,18 @@ async def reconcile_fills(ib: IB, trades: Sequence[Trade]) -> None:
     """
     fills = await bounded(ib.reqExecutionsAsync(), EXEC_RECONCILE)
     for trade in trades:
-        index = {f.execution.execId: i for i, f in enumerate(trade.fills)}
+        index = {parse_exec_id(str(f.execution.execId))[0]: i for i, f in enumerate(trade.fills)}
         for f in fills:
             e = f.execution
             same_order = e.orderId == trade.order.orderId and e.clientId == trade.order.clientId
             if not same_order:
                 continue
-            pos = index.get(e.execId)
+            base = parse_exec_id(str(e.execId))[0]
+            pos = index.get(base)
             if pos is None:
                 trade.fills.append(f)
-                index[e.execId] = len(trade.fills) - 1
-            elif trade.fills[pos].execution.shares is None and e.shares is not None:
+                index[base] = len(trade.fills) - 1
+            elif _exec_rank(e) > _exec_rank(trade.fills[pos].execution):
                 trade.fills[pos] = f
 
 

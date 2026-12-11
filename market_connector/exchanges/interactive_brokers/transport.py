@@ -40,9 +40,15 @@ from data_type_primitives import TriggerKind, TriggerReference
 from market_connector.contracts.protocols import ResolvedContract
 from market_connector.exceptions import UnsupportedOrderError
 from market_connector.exchanges.interactive_brokers._error_router import _ErrorRouter
+from market_connector.exchanges.interactive_brokers._exec_ids import (
+    _IB_EPOCH,
+    effective_fill_time,
+    parse_exec_id,
+)
 from market_connector.exchanges.interactive_brokers._ib_numbers import (
     decimal_from_str_or_none,
     decimal_or_none,
+    size_or_none,
 )
 from market_connector.exchanges.interactive_brokers.exceptions import (
     ConnectionLostError,
@@ -233,9 +239,6 @@ _MAX_TRACKED_PERM_IDS = 4096
 # Depth rows requested per side (reqMktDepth numRows); the own book is truncated to this.
 _DEPTH_ROWS = 10
 
-# ib_async's default Execution.time when the broker supplies none (Unix epoch, UTC).
-_IB_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-
 # Market-data permission codes reported against a persistent stream's reqId (issue #75).
 # HARD: the stream can never produce data. SOFT: IB may still deliver partial data, so
 # only a waiter that times out fails (with the remembered code and text).
@@ -313,12 +316,17 @@ def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEven
     from market_connector.orders import TradeType  # noqa: PLC0415
 
     ex = fill.execution
-    # An unset quantity (None or IB's UNSET_DECIMAL sentinel) is unknown, never a size.
-    shares = decimal_or_none(ex.shares)
-    unset = [n for n in ("price", "cumQty") if getattr(ex, n) is None]
-    if shares is None or unset:
-        fields = ["shares"] if shares is None else []
-        raise ValueError(f"execution {ex.execId} has unset {', '.join(fields + unset)}")
+    # An unset or impossible quantity is unknown (never a size): the caller drops the fill.
+    shares = size_or_none(ex.shares)
+    price = decimal_or_none(ex.price)
+    cum_qty = decimal_or_none(ex.cumQty)
+    if shares is None or price is None or cum_qty is None:
+        unset = [
+            name
+            for name, value in (("shares", shares), ("price", price), ("cumQty", cum_qty))
+            if value is None
+        ]
+        raise ValueError(f"execution {ex.execId} has unset {', '.join(unset)}")
     return FillEvent(
         exec_id=ex.execId,
         order_id=ex.orderId,
@@ -326,10 +334,10 @@ def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEven
         con_id=fill.contract.conId,
         symbol=fill.contract.symbol,
         side=TradeType.BUY if ex.side == "BOT" else TradeType.SELL,
-        price=Decimal(str(ex.price)),
+        price=price,
         size=shares,
-        cum_qty=Decimal(str(ex.cumQty)),
-        time=fill.time,
+        cum_qty=cum_qty,
+        time=effective_fill_time(ex.time, fill.time) or datetime.now(UTC),
         account=ex.acctNumber,
         is_correction=is_correction,
         reconciled=reconciled,
@@ -994,10 +1002,9 @@ class IbGatewayTransport:
     def _observe_cum_qty(self, fill: Any) -> None:
         """Keep the highest ``Execution.cumQty`` per permId and per orderRef (#326)."""
         ex = fill.execution
-        cum_raw = getattr(ex, "cumQty", None)
-        if cum_raw is None:
+        cum = decimal_or_none(getattr(ex, "cumQty", None))
+        if cum is None:
             return
-        cum = Decimal(str(cum_raw))
         keys = []
         if getattr(ex, "permId", 0):
             keys.append(f"p:{ex.permId}")
@@ -1040,29 +1047,19 @@ class IbGatewayTransport:
         """IB.commissionReportEvent handler: publish the fee when it arrives."""
         self._ingest_fee(fill, report, reconciled=False)
 
-    @staticmethod
-    def _exec_suffix(exec_id: str) -> int:
-        """Parse the final dot-segment of exec_id as an int; return -1 if absent or non-numeric."""
-        _, _, suffix = exec_id.rpartition(".")
-        if not suffix:
-            return -1
-        try:
-            return int(suffix)
-        except ValueError:
-            return -1
-
     def _ingest_fill(self, fill: Any, *, reconciled: bool) -> bool:
         """Publish *fill* unless already seen; returns True when published.
 
-        IB re-sends executions. The identical full execId is dropped; the same
-        base with a different ``.NN`` suffix is a correction and is published
-        with ``is_correction=True``, but only if the suffix is strictly newer.
+        IB re-sends executions. Grouping and revisions come from :func:`parse_exec_id`:
+        an equal revision is a duplicate, a lower one is stale, a higher one is a
+        correction published with ``is_correction=True``. A non-numeric suffix is its
+        own group, so distinct ids never collapse into one.
         """
         self._observe_cum_qty(fill)
         exec_id: str = fill.execution.execId
-        base = exec_id.rpartition(".")[0] or exec_id
+        base, revision = parse_exec_id(exec_id)
         last = self._seen_fills.get(base)
-        if last is not None and self._exec_suffix(exec_id) <= self._exec_suffix(last):
+        if last is not None and revision <= parse_exec_id(last)[1]:
             return False
         try:
             event = _fill_event(fill, is_correction=last is not None, reconciled=reconciled)
@@ -1282,8 +1279,8 @@ class IbGatewayTransport:
                 continue
             if row.currency.upper() == wanted and row.tag in ("AvailableFunds", "TotalCashValue"):
                 by_tag[row.tag] = row.value
-        value = by_tag.get("AvailableFunds", by_tag.get("TotalCashValue"))
-        return Decimal(value) if value is not None else Decimal("0")
+        value = decimal_from_str_or_none(by_tag.get("AvailableFunds", by_tag.get("TotalCashValue")))
+        return value if value is not None else Decimal("0")
 
     async def get_account_summary(self, currency: str | None = None) -> IbAccountSummary:
         """Return NetLiquidation, GrossPositionValue and TotalCashValue in *currency*.
@@ -1327,43 +1324,51 @@ class IbGatewayTransport:
         )
         for fill in fills:
             self._observe_cum_qty(fill)
-        # Order by broker execution time, then receipt time: a cached live fill's ``fill.time``
-        # is local receipt time and must not order it ahead of earlier broker executions. An
-        # absent broker time (ib_async's Unix-epoch default) falls back to receipt time.
-        rows: list[tuple[datetime, FillEvent, FeeEvent | None]] = []
-        for fill in fills:
+        # Order by broker execution time, then receipt time (``fill.time``), then arrival. A cached
+        # live fill's receipt time is local and must not order it ahead of earlier executions. A
+        # time that is unset or the IB epoch is unknown and sorts after every dated execution.
+        rows: list[tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None]] = []
+        for index, fill in enumerate(fills):
             try:
                 event = _fill_event(fill, is_correction=False, reconciled=False)
             except ValueError:
                 logger.warning("skipping incomplete execution %s", fill.execution.execId)
                 continue
             fee = _fee_event(fill, _fill_report(fill), reconciled=False)
-            broker_time = fill.execution.time
-            if broker_time is None or broker_time <= _IB_EPOCH:
-                broker_time = fill.time
-            rows.append((broker_time, event, fee))
-        rows.sort(key=lambda row: (row[0], row[1].time))
-        return [(event, fee) for _, event, fee in rows]
+            receipt = effective_fill_time(fill.time, None) or _IB_EPOCH
+            rows.append(
+                (effective_fill_time(fill.execution.time, fill.time), receipt, index, event, fee)
+            )
+        rows.sort(key=lambda row: (row[0] is None, row[0] or _IB_EPOCH, row[1], row[2]))
+        return [(event, fee) for *_, event, fee in rows]
 
     async def get_positions(self) -> list[IbPosition]:
-        """Return the open positions of the resolved account (all managed accounts if unset)."""
+        """Return the open positions of the resolved account (all managed accounts if unset).
+
+        A position whose quantity IB did not report is skipped; an unset average cost is None.
+        """
         from market_connector.exchanges.interactive_brokers.positions import (  # noqa: PLC0415
             IbPosition,
         )
 
-        return [
-            IbPosition(
-                account=pos.account,
-                symbol=pos.contract.symbol,
-                sec_type=pos.contract.secType,
-                con_id=pos.contract.conId,
-                exchange=pos.contract.exchange or pos.contract.primaryExchange,
-                currency=pos.contract.currency,
-                quantity=Decimal(str(pos.position)),
-                avg_cost=None if pos.avgCost is None else Decimal(str(pos.avgCost)),
+        positions: list[IbPosition] = []
+        for pos in self._ib.positions(self.account or ""):
+            quantity = decimal_or_none(pos.position)
+            if quantity is None:
+                continue
+            positions.append(
+                IbPosition(
+                    account=pos.account,
+                    symbol=pos.contract.symbol,
+                    sec_type=pos.contract.secType,
+                    con_id=pos.contract.conId,
+                    exchange=pos.contract.exchange or pos.contract.primaryExchange,
+                    currency=pos.contract.currency,
+                    quantity=quantity,
+                    avg_cost=decimal_or_none(pos.avgCost),
+                )
             )
-            for pos in self._ib.positions(self.account or "")
-        ]
+        return positions
 
     async def request(self, method: str, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError(
@@ -2426,15 +2431,21 @@ class IbGatewayTransport:
         """Apply one IB depth row update (insert/update/delete) with IB's shifting rules."""
         book = stream.bids if tick.side == 1 else stream.asks
         pos = tick.position
+        if tick.operation == 2:
+            if 0 <= pos < len(book):
+                del book[pos]
+            return
+        price = decimal_or_none(tick.price)
+        size = size_or_none(tick.size)
+        if price is None or size is None:
+            # An unset price or size (IB "not provided") is an unknown level: skip the row.
+            return
         if tick.operation == 0:
             if 0 <= pos <= len(book):
-                book.insert(pos, (Decimal(str(tick.price)), Decimal(str(tick.size))))
+                book.insert(pos, (price, size))
                 del book[_DEPTH_ROWS:]
-        elif 0 <= pos < len(book):
-            if tick.operation == 1:
-                book[pos] = (Decimal(str(tick.price)), Decimal(str(tick.size)))
-            elif tick.operation == 2:
-                del book[pos]
+        elif tick.operation == 1 and 0 <= pos < len(book):
+            book[pos] = (price, size)
 
     def _clear_depth_books(self) -> None:
         """Empty every depth book (IB error 317: depth was reset)."""

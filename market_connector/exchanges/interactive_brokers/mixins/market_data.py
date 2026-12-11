@@ -177,6 +177,10 @@ class MarketDataMixin:
             if ts is None:
                 logger.warning("Skipping IB bar with unparseable date: %r", bar.date)
                 continue
+            # ib_async 3.1 leaves an unset OHLC field as None; skip that bar, keep the rest.
+            if any(v is None for v in (bar.open, bar.high, bar.low, bar.close)):
+                logger.debug("Skipping IB bar with unset OHLC at %r", bar.date)
+                continue
             vol = bar.volume
             result.append(
                 CandleData(

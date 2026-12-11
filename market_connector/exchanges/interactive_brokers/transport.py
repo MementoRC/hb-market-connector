@@ -94,6 +94,12 @@ def _stream_key(contract: Any) -> Hashable:
     return contract_id if contract_id else contract
 
 
+def _is_version_refusal(message: str) -> bool:
+    """True for an ib_async client/server version refusal (non-retryable)."""
+    lowered = message.lower()
+    return "version must be" in lowered or "is older than" in lowered
+
+
 def _is_retryable_connect_error(exc: BaseException) -> bool:
     """True for a connect timeout: builtin TimeoutError or ib_async's sync-request failure."""
     if isinstance(exc, TimeoutError):
@@ -872,7 +878,9 @@ class IbGatewayTransport:
                     "configured with READ_ONLY_API=yes. Disable READ_ONLY_API or connect "
                     "with IbConnectionSpec(readonly=True)."
                 ) from exc
-            refused = [m for m in last_message if "version must be" in m.lower()]
+            # ib_async 3.1 reports an old Gateway as "... is older than N ..."; older
+            # ib_async releases used "version must be". Both are non-retryable refusals.
+            refused = [m for m in last_message if _is_version_refusal(m)]
             if not refused:
                 raise
             refusal = refused[-1]
@@ -1122,6 +1130,9 @@ class IbGatewayTransport:
         fills = await self._ib.reqExecutionsAsync(
             ExecutionFilter(clientId=self._spec.client_id, acctCode=self._spec.account_id or "")
         )
+        # Known ib_async 3.1 limit (H5): ib_async emits no commissionReportEvent for fills seen
+        # only via reqExecutions. A late commission for such a fill updates ib_async's cache
+        # silently, so fee subscribers do not receive it.
         for fill in fills:
             self._ingest_fill(fill, reconciled=True)
             report = _fill_report(fill)
@@ -1312,16 +1323,18 @@ class IbGatewayTransport:
         )
         for fill in fills:
             self._observe_cum_qty(fill)
-        result: list[tuple[FillEvent, FeeEvent | None]] = []
+        # Order by broker execution time: a cached live fill's ``fill.time`` is local receipt time.
+        rows: list[tuple[datetime, FillEvent, FeeEvent | None]] = []
         for fill in fills:
             try:
                 event = _fill_event(fill, is_correction=False, reconciled=False)
             except ValueError:
                 logger.warning("skipping incomplete execution %s", fill.execution.execId)
                 continue
-            result.append((event, _fee_event(fill, _fill_report(fill), reconciled=False)))
-        result.sort(key=lambda pair: pair[0].time)
-        return result
+            fee = _fee_event(fill, _fill_report(fill), reconciled=False)
+            rows.append((fill.execution.time, event, fee))
+        rows.sort(key=lambda row: row[0])
+        return [(event, fee) for _, event, fee in rows]
 
     async def get_positions(self) -> list[IbPosition]:
         """Return the open positions of the resolved account (all managed accounts if unset)."""

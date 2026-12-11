@@ -609,14 +609,22 @@ def net_filled_qty(trades: Sequence[Trade]) -> Decimal:
 
 
 def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
-    latest: dict[str, Any] = {}
+    """One execution per execId base: highest revision wins; a complete payload beats an incomplete one.
+
+    A newer revision with unknown shares beats an older complete one, so a stale quantity is never
+    netted; the unknown quantity is reported instead.
+    """
+    latest: dict[str, tuple[tuple[int, bool], Any]] = {}
     for trade in trades:
         for fill in trade.fills:
             e = fill.execution
             eid = str(e.execId)
-            key = eid.rsplit(".", 1)[0] if eid.count(".") >= 3 else eid
-            latest[key] = e
-    return list(latest.values())
+            key, _, revision = eid.rpartition(".") if eid.count(".") >= 3 else (eid, "", "")
+            rank = (int(revision) if revision.isdigit() else 0, _dec(e.shares) is not None)
+            held = latest.get(key)
+            if held is None or rank >= held[0]:
+                latest[key] = (rank, e)
+    return [e for _, e in latest.values()]
 
 
 def has_unknown_shares(trades: Sequence[Trade]) -> bool:
@@ -628,6 +636,10 @@ async def reconcile_fills(ib: IB, trades: Sequence[Trade]) -> None:
     """Add late executions (not in trade.fills) via reqExecutions before netting.
 
     A complete execution replaces an incomplete one (unset shares) with the same execId.
+
+    Known ib_async 3.1 limit (H1): a same-connection replay returns the first cached payload per
+    execId, so a complete revision of an incomplete fill is only recoverable after reconnect.
+    Flatten reports that case explicitly as an unknown quantity (FLATTEN INCOMPLETE).
     """
     fills = await bounded(ib.reqExecutionsAsync(), EXEC_RECONCILE)
     for trade in trades:

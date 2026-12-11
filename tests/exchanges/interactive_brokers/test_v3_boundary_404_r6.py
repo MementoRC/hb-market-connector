@@ -325,6 +325,23 @@ async def test_trade_tick_with_unset_price_or_size_is_skipped(price: float, size
     assert [(e.price, e.amount) for e in received] == [(Decimal("150.5"), Decimal(10))]
 
 
+@pytest.mark.parametrize("tick_time", [None, EPOCH], ids=["none-time", "epoch-time"])
+async def test_trade_tick_without_broker_time_is_published_with_receipt_timestamp(
+    tick_time: dt.datetime | None,
+) -> None:
+    host = ConcreteSubscriptionsHost()
+    received: list[Any] = []
+    recent = dt.datetime(2026, 1, 1, tzinfo=dt.UTC).timestamp()
+    tick = SimpleNamespace(time=tick_time, price=150.5, size=10)
+
+    async with host.subscribe_trades("AAPL-USD", received.append):
+        ticker = host._transport._ticker  # noqa: SLF001
+        ticker.tickByTickAllLastEvent(tick)
+
+    assert len(received) == 1
+    assert received[0].timestamp > recent
+
+
 # --------------------------------------------------------------------------- B10
 
 

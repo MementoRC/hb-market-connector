@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from market_connector.exchanges.interactive_brokers._error_router import (
     INFORMATIONAL_ORDER_CODES,
 )
+from market_connector.exchanges.interactive_brokers._ib_numbers import decimal_or_none
 
 if TYPE_CHECKING:
     from ib_async import Trade
@@ -114,9 +115,9 @@ class OrderHandle:
         return str(self._trade.order.action)
 
     @property
-    def total_quantity(self) -> Decimal:
-        """Total order quantity."""
-        return Decimal(str(self._trade.order.totalQuantity))
+    def total_quantity(self) -> Decimal | None:
+        """Total order quantity; None when IB leaves it unset."""
+        return decimal_or_none(self._trade.order.totalQuantity)
 
     @property
     def perm_id(self) -> int | None:

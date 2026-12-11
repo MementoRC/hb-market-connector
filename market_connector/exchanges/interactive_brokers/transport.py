@@ -19,6 +19,7 @@ import contextlib
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -68,7 +69,6 @@ from market_connector.hb_compat.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Hashable, Sequence
-    from datetime import datetime
 
     from ib_async import Contract, Ticker
 
@@ -233,6 +233,9 @@ _MAX_TRACKED_PERM_IDS = 4096
 # Depth rows requested per side (reqMktDepth numRows); the own book is truncated to this.
 _DEPTH_ROWS = 10
 
+# ib_async's default Execution.time when the broker supplies none (Unix epoch, UTC).
+_IB_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
 # Market-data permission codes reported against a persistent stream's reqId (issue #75).
 # HARD: the stream can never produce data. SOFT: IB may still deliver partial data, so
 # only a waiter that times out fails (with the remembered code and text).
@@ -310,9 +313,12 @@ def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEven
     from market_connector.orders import TradeType  # noqa: PLC0415
 
     ex = fill.execution
-    unset = [n for n in ("price", "shares", "cumQty") if getattr(ex, n) is None]
-    if unset:
-        raise ValueError(f"execution {ex.execId} has unset {', '.join(unset)}")
+    # An unset quantity (None or IB's UNSET_DECIMAL sentinel) is unknown, never a size.
+    shares = decimal_or_none(ex.shares)
+    unset = [n for n in ("price", "cumQty") if getattr(ex, n) is None]
+    if shares is None or unset:
+        fields = ["shares"] if shares is None else []
+        raise ValueError(f"execution {ex.execId} has unset {', '.join(fields + unset)}")
     return FillEvent(
         exec_id=ex.execId,
         order_id=ex.orderId,
@@ -321,7 +327,7 @@ def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEven
         symbol=fill.contract.symbol,
         side=TradeType.BUY if ex.side == "BOT" else TradeType.SELL,
         price=Decimal(str(ex.price)),
-        size=Decimal(str(ex.shares)),
+        size=shares,
         cum_qty=Decimal(str(ex.cumQty)),
         time=fill.time,
         account=ex.acctNumber,
@@ -1310,21 +1316,20 @@ class IbGatewayTransport:
         commission. Does not publish to the fill/fee topics and does not
         affect live de-duplication.
         """
-        from datetime import timezone  # noqa: PLC0415
-
         from ib_async import ExecutionFilter  # noqa: PLC0415 — lazy, ib_async is optional
 
         if since.tzinfo is None or since.utcoffset() is None:
             raise ValueError("since must be timezone-aware (tz-aware datetime required)")
         self._require_connected()
-        stamp = since.astimezone(timezone.utc).strftime("%Y%m%d-%H:%M:%S")  # noqa: UP017
+        stamp = since.astimezone(UTC).strftime("%Y%m%d-%H:%M:%S")
         fills = await self._ib.reqExecutionsAsync(
             ExecutionFilter(clientId=self._spec.client_id, acctCode=self.account or "", time=stamp)
         )
         for fill in fills:
             self._observe_cum_qty(fill)
         # Order by broker execution time, then receipt time: a cached live fill's ``fill.time``
-        # is local receipt time and must not order it ahead of earlier broker executions.
+        # is local receipt time and must not order it ahead of earlier broker executions. An
+        # absent broker time (ib_async's Unix-epoch default) falls back to receipt time.
         rows: list[tuple[datetime, FillEvent, FeeEvent | None]] = []
         for fill in fills:
             try:
@@ -1333,7 +1338,10 @@ class IbGatewayTransport:
                 logger.warning("skipping incomplete execution %s", fill.execution.execId)
                 continue
             fee = _fee_event(fill, _fill_report(fill), reconciled=False)
-            rows.append((fill.execution.time, event, fee))
+            broker_time = fill.execution.time
+            if broker_time is None or broker_time <= _IB_EPOCH:
+                broker_time = fill.time
+            rows.append((broker_time, event, fee))
         rows.sort(key=lambda row: (row[0], row[1].time))
         return [(event, fee) for _, event, fee in rows]
 

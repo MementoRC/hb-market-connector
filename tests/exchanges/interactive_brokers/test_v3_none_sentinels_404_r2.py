@@ -5,7 +5,8 @@
   a dropped incomplete live fill), so the transport must say so at WARNING with the execId.
 * G4: a v3 historical bar with volume=None keeps the candle (volume 0, per CandleData's
   "0 if exchange reports no volume") and does not abort the request.
-* G5: decimal_or_none uses exact (copy_abs) semantics for a Decimal just below the sentinel.
+* G5: decimal_or_none keeps a Decimal just below the 1e38 cutoff exact (copy_abs semantics),
+  and reads a Decimal at the old UNSET_DOUBLE magnitude as unset (round 6).
 """
 
 from __future__ import annotations
@@ -112,7 +113,8 @@ async def test_historical_bar_with_unset_volume_is_kept() -> None:
 
 # --------------------------------------------------------------------------- G5
 
-_JUST_BELOW = Decimal("1.7976931348623156E+308")
+# Just below the 1e38 unset cutoff (round 6): 39 significant nines, far beyond prec=5.
+_JUST_BELOW = Decimal("9.999999999999999999999999999999999999999E+37")
 
 
 def test_decimal_just_below_sentinel_survives_low_context_precision() -> None:
@@ -127,3 +129,8 @@ def test_decimal_check_does_not_trip_inexact_trap() -> None:
         ctx.prec = 5
         ctx.traps[Inexact] = True
         assert decimal_or_none(_JUST_BELOW) == _JUST_BELOW
+
+
+def test_old_sentinel_magnitude_decimal_reads_as_unset() -> None:
+    # Round 6 cutoff: any Decimal with abs >= 1e38 is unset, including the old UNSET_DOUBLE repr.
+    assert decimal_or_none(Decimal("1.7976931348623156E+308")) is None

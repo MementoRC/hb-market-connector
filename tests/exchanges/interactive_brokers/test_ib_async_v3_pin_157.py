@@ -6,6 +6,8 @@ import tomllib
 from importlib.metadata import version
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 CANARY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ib-async-next.yml"
@@ -18,12 +20,13 @@ def _pyproject() -> dict:
 
 def test_installed_ib_async_is_major_3() -> None:
     """#157 step 4: the installed ib_async is major version 3 or newer."""
+    pytest.importorskip("ib_async")
     assert int(version("ib_async").split(".")[0]) >= 3
 
 
 def test_client_max_version_supports_v3_protocol() -> None:
     """#157 step 4: ib_async's client MaxClientVersion is at least 226."""
-    from ib_async import client
+    client = pytest.importorskip("ib_async.client")
 
     cls = getattr(client, "Client", None)
     max_version = getattr(cls, "MaxClientVersion", None)

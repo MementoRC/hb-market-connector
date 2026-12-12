@@ -24,4 +24,4 @@ class IbPosition:
     exchange: str
     currency: str
     quantity: Decimal
-    avg_cost: Decimal
+    avg_cost: Decimal | None  # None when IB reports it unset (never 0)

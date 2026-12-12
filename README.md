@@ -18,7 +18,7 @@ pip install hb-market-connector
 
 Run a pinned IB Gateway version (a pinned container tag or installer version) rather than whatever is latest. Upgrade only after running the gated live suites (the #59 matrix) against the new version.
 
-Each connect logs `server version N (ib_async max client version 178)`, so the negotiated version is visible in the logs. If Gateway refuses the client/server version pairing, the connect now fails fast with `IbVersionIncompatibleError` instead of retrying until a timeout (#142), and the reconnect supervisor stops with a `disconnected` state.
+Each connect logs `server version N (ib_async max client version N)`, where the maximum depends on the installed ib_async (3.x reports 226 or higher), so the negotiated version is visible in the logs. If Gateway refuses the client/server version pairing, the connect now fails fast with `IbVersionIncompatibleError` instead of retrying until a timeout (#142), and the reconnect supervisor stops with a `disconnected` state.
 
 ## Development
 

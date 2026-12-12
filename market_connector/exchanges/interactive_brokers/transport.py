@@ -19,6 +19,7 @@ import contextlib
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -39,9 +40,15 @@ from data_type_primitives import TriggerKind, TriggerReference
 from market_connector.contracts.protocols import ResolvedContract
 from market_connector.exceptions import UnsupportedOrderError
 from market_connector.exchanges.interactive_brokers._error_router import _ErrorRouter
+from market_connector.exchanges.interactive_brokers._exec_ids import (
+    _IB_EPOCH,
+    effective_fill_time,
+    parse_exec_id,
+)
 from market_connector.exchanges.interactive_brokers._ib_numbers import (
     decimal_from_str_or_none,
     decimal_or_none,
+    size_or_none,
 )
 from market_connector.exchanges.interactive_brokers.exceptions import (
     ConnectionLostError,
@@ -68,7 +75,6 @@ from market_connector.hb_compat.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Hashable, Sequence
-    from datetime import datetime
 
     from ib_async import Contract, Ticker
 
@@ -92,6 +98,12 @@ def _stream_key(contract: Any) -> Hashable:
     """Registry key for a contract: its stable IB id, not the (possibly unhashable) object."""
     contract_id: Hashable | None = getattr(contract, "contract_id", None)
     return contract_id if contract_id else contract
+
+
+def _is_version_refusal(message: str) -> bool:
+    """True for an ib_async client/server version refusal (non-retryable)."""
+    lowered = message.lower()
+    return "version must be" in lowered or "is older than" in lowered
 
 
 def _is_retryable_connect_error(exc: BaseException) -> bool:
@@ -304,6 +316,17 @@ def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEven
     from market_connector.orders import TradeType  # noqa: PLC0415
 
     ex = fill.execution
+    # An unset or impossible quantity is unknown (never a size): the caller drops the fill.
+    shares = size_or_none(ex.shares)
+    price = decimal_or_none(ex.price)
+    cum_qty = decimal_or_none(ex.cumQty)
+    if shares is None or price is None or cum_qty is None:
+        unset = [
+            name
+            for name, value in (("shares", shares), ("price", price), ("cumQty", cum_qty))
+            if value is None
+        ]
+        raise ValueError(f"execution {ex.execId} has unset {', '.join(unset)}")
     return FillEvent(
         exec_id=ex.execId,
         order_id=ex.orderId,
@@ -311,10 +334,10 @@ def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEven
         con_id=fill.contract.conId,
         symbol=fill.contract.symbol,
         side=TradeType.BUY if ex.side == "BOT" else TradeType.SELL,
-        price=Decimal(str(ex.price)),
-        size=Decimal(str(ex.shares)),
-        cum_qty=Decimal(str(ex.cumQty)),
-        time=fill.time,
+        price=price,
+        size=shares,
+        cum_qty=cum_qty,
+        time=effective_fill_time(ex.time, fill.time) or datetime.now(UTC),
         account=ex.acctNumber,
         is_correction=is_correction,
         reconciled=reconciled,
@@ -336,7 +359,9 @@ def _fee_event(fill: Any, report: Any, *, reconciled: bool) -> FeeEvent | None:
     """Convert a commission report into a FeeEvent; None when empty execId or unset commission."""
     if report is None or not report.execId:
         return None
-    fee = decimal_or_none(report.commission)
+    fee = decimal_or_none(
+        report.commissionAndFees if hasattr(report, "commissionAndFees") else report.commission
+    )
     if fee is None:
         return None
     return FeeEvent(
@@ -464,7 +489,10 @@ def _hb_to_ib_order(hb_order: HBOrder) -> Any:
 
     if hb_order.order_type == OrderType.MARKET:
         market = Order(action=action, orderType="MKT", totalQuantity=_exact(hb_order.amount))
-        # Explicit DAY: without it IB answers 10349 and ib_async locally cancels the trade.
+        # Explicit TIF is REQUIRED. Verified live 2026-12-03 (#157): with an empty TIF,
+        # ib_async 3.0 / server 226 gets error 10052 "Invalid time in force: Empty" and the
+        # order is rejected. On 2.1 / server 178 IB answered 10349 (preset DAY) and
+        # ib_async logged the trade as Cancelled although it filled.
         market.tif = str(hb_order.time_in_force)
         if hb_order.outside_rth:
             market.outsideRth = True
@@ -613,8 +641,9 @@ class _Stream:
     hook: Callable[[Any], None]
     ticker: Any = None
     waiters: list[asyncio.Future[None]] = field(default_factory=list)
-    bids: list[tuple[Decimal, Decimal]] = field(default_factory=list)
-    asks: list[tuple[Decimal, Decimal]] = field(default_factory=list)
+    # Rows mirror IB's positions; None is a placeholder for a level with unset price or size.
+    bids: list[tuple[Decimal, Decimal] | None] = field(default_factory=list)
+    asks: list[tuple[Decimal, Decimal] | None] = field(default_factory=list)
     refs: int = 0
     idle: asyncio.TimerHandle | None = None
     # Depth only: fail callbacks of the subscriptions sharing this stream.
@@ -629,6 +658,16 @@ class _Stream:
         for fut in self.waiters:
             if not fut.done():
                 fut.set_result(None)
+
+
+def _published_levels(
+    stream: _Stream,
+) -> tuple[list[tuple[Decimal, Decimal]], list[tuple[Decimal, Decimal]]]:
+    """The stream's bid and ask levels without unset-level placeholders."""
+    return (
+        [level for level in stream.bids if level is not None],
+        [level for level in stream.asks if level is not None],
+    )
 
 
 @dataclass
@@ -864,7 +903,9 @@ class IbGatewayTransport:
                     "configured with READ_ONLY_API=yes. Disable READ_ONLY_API or connect "
                     "with IbConnectionSpec(readonly=True)."
                 ) from exc
-            refused = [m for m in last_message if "version must be" in m.lower()]
+            # ib_async 3.1 reports an old Gateway as "... is older than N ..."; older
+            # ib_async releases used "version must be". Both are non-retryable refusals.
+            refused = [m for m in last_message if _is_version_refusal(m)]
             if not refused:
                 raise
             refusal = refused[-1]
@@ -972,10 +1013,9 @@ class IbGatewayTransport:
     def _observe_cum_qty(self, fill: Any) -> None:
         """Keep the highest ``Execution.cumQty`` per permId and per orderRef (#326)."""
         ex = fill.execution
-        cum_raw = getattr(ex, "cumQty", None)
-        if cum_raw is None:
+        cum = decimal_or_none(getattr(ex, "cumQty", None))
+        if cum is None:
             return
-        cum = Decimal(str(cum_raw))
         keys = []
         if getattr(ex, "permId", 0):
             keys.append(f"p:{ex.permId}")
@@ -1018,35 +1058,33 @@ class IbGatewayTransport:
         """IB.commissionReportEvent handler: publish the fee when it arrives."""
         self._ingest_fee(fill, report, reconciled=False)
 
-    @staticmethod
-    def _exec_suffix(exec_id: str) -> int:
-        """Parse the final dot-segment of exec_id as an int; return -1 if absent or non-numeric."""
-        _, _, suffix = exec_id.rpartition(".")
-        if not suffix:
-            return -1
-        try:
-            return int(suffix)
-        except ValueError:
-            return -1
-
     def _ingest_fill(self, fill: Any, *, reconciled: bool) -> bool:
         """Publish *fill* unless already seen; returns True when published.
 
-        IB re-sends executions. The identical full execId is dropped; the same
-        base with a different ``.NN`` suffix is a correction and is published
-        with ``is_correction=True``, but only if the suffix is strictly newer.
+        IB re-sends executions. Grouping and revisions come from :func:`parse_exec_id`:
+        an equal revision is a duplicate, a lower one is stale, a higher one is a
+        correction published with ``is_correction=True``. A non-numeric suffix is its
+        own group, so distinct ids never collapse into one.
         """
         self._observe_cum_qty(fill)
         exec_id: str = fill.execution.execId
-        base = exec_id.rpartition(".")[0] or exec_id
+        base, revision = parse_exec_id(exec_id)
         last = self._seen_fills.get(base)
-        if last is not None and self._exec_suffix(exec_id) <= self._exec_suffix(last):
+        if last is not None and revision <= parse_exec_id(last)[1]:
+            return False
+        try:
+            event = _fill_event(fill, is_correction=last is not None, reconciled=reconciled)
+        except ValueError:
+            # Left unseen, but ib_async 3.1 keeps the first payload per execId (wrapper.py
+            # 1409-1413), so only a new connection can deliver the complete copy.
+            logger.warning(
+                "dropping incomplete execution %s; a reconnect is needed to recover it "
+                "(ib_async keeps the first payload per execId)",
+                exec_id,
+            )
             return False
         self._remember(self._seen_fills, base, exec_id)
-        self._event_bus.publish(
-            FILL_TOPIC,
-            _fill_event(fill, is_correction=last is not None, reconciled=reconciled),
-        )
+        self._event_bus.publish(FILL_TOPIC, event)
         return True
 
     def _ingest_fee(self, fill: Any, report: Any, *, reconciled: bool) -> bool:
@@ -1106,6 +1144,9 @@ class IbGatewayTransport:
         fills = await self._ib.reqExecutionsAsync(
             ExecutionFilter(clientId=self._spec.client_id, acctCode=self._spec.account_id or "")
         )
+        # Known ib_async 3.1 limit (H5): ib_async emits no commissionReportEvent for fills seen
+        # only via reqExecutions. A late commission for such a fill updates ib_async's cache
+        # silently, so fee subscribers do not receive it.
         for fill in fills:
             self._ingest_fill(fill, reconciled=True)
             report = _fill_report(fill)
@@ -1249,8 +1290,8 @@ class IbGatewayTransport:
                 continue
             if row.currency.upper() == wanted and row.tag in ("AvailableFunds", "TotalCashValue"):
                 by_tag[row.tag] = row.value
-        value = by_tag.get("AvailableFunds", by_tag.get("TotalCashValue"))
-        return Decimal(value) if value is not None else Decimal("0")
+        value = decimal_from_str_or_none(by_tag.get("AvailableFunds", by_tag.get("TotalCashValue")))
+        return value if value is not None else Decimal("0")
 
     async def get_account_summary(self, currency: str | None = None) -> IbAccountSummary:
         """Return NetLiquidation, GrossPositionValue and TotalCashValue in *currency*.
@@ -1280,51 +1321,90 @@ class IbGatewayTransport:
         executions for roughly the last 7 days (current day only on some
         setups), so an earlier *since* returns fewer fills. The fee is None
         when the fill's commission report has not arrived yet or carries no
-        commission. Does not publish to the fill/fee topics and does not
+        commission. Revisions of one execution (see :func:`parse_exec_id`) collapse to the
+        highest revision (complete payload preferred at equal revision); a base whose winning
+        revision is incomplete is omitted. Does not publish to the fill/fee topics and does not
         affect live de-duplication.
         """
-        from datetime import timezone  # noqa: PLC0415
-
         from ib_async import ExecutionFilter  # noqa: PLC0415 — lazy, ib_async is optional
 
         if since.tzinfo is None or since.utcoffset() is None:
             raise ValueError("since must be timezone-aware (tz-aware datetime required)")
         self._require_connected()
-        stamp = since.astimezone(timezone.utc).strftime("%Y%m%d-%H:%M:%S")  # noqa: UP017
+        stamp = since.astimezone(UTC).strftime("%Y%m%d-%H:%M:%S")
         fills = await self._ib.reqExecutionsAsync(
             ExecutionFilter(clientId=self._spec.client_id, acctCode=self.account or "", time=stamp)
         )
         for fill in fills:
             self._observe_cum_qty(fill)
-        result = [
-            (
-                _fill_event(fill, is_correction=False, reconciled=False),
-                _fee_event(fill, _fill_report(fill), reconciled=False),
-            )
-            for fill in fills
+        # Order by broker execution time, then receipt time (``fill.time``), then arrival. A cached
+        # live fill's receipt time is local and must not order it ahead of earlier executions. A
+        # time that is unset or the IB epoch is unknown and sorts after every dated execution.
+        # One fill per execution base id, decided revision-first across ALL rows: the highest
+        # revision wins; at an equal revision the complete payload is preferred. If the winning
+        # revision is incomplete the base is omitted entirely (a superseded revision is never
+        # used as a fallback).
+        best: dict[
+            str,
+            tuple[int, tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None] | None],
         ]
-        result.sort(key=lambda pair: pair[0].time)
-        return result
+        best = {}
+        for index, fill in enumerate(fills):
+            base, revision = parse_exec_id(fill.execution.execId)
+            row: tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None] | None
+            try:
+                event = _fill_event(fill, is_correction=False, reconciled=False)
+            except ValueError:
+                logger.warning("incomplete execution %s", fill.execution.execId)
+                row = None
+            else:
+                fee = _fee_event(fill, _fill_report(fill), reconciled=False)
+                receipt = effective_fill_time(fill.time, None) or _IB_EPOCH
+                row = (
+                    effective_fill_time(fill.execution.time, fill.time),
+                    receipt,
+                    index,
+                    event,
+                    fee,
+                )
+            held = best.get(base)
+            if (
+                held is None
+                or revision > held[0]
+                or (revision == held[0] and held[1] is None and row is not None)
+            ):
+                best[base] = (revision, row)
+        rows = [row for _, row in best.values() if row is not None]
+        rows.sort(key=lambda row: (row[0] is None, row[0] or _IB_EPOCH, row[1], row[2]))
+        return [(event, fee) for *_, event, fee in rows]
 
     async def get_positions(self) -> list[IbPosition]:
-        """Return the open positions of the resolved account (all managed accounts if unset)."""
+        """Return the open positions of the resolved account (all managed accounts if unset).
+
+        A position whose quantity IB did not report is skipped; an unset average cost is None.
+        """
         from market_connector.exchanges.interactive_brokers.positions import (  # noqa: PLC0415
             IbPosition,
         )
 
-        return [
-            IbPosition(
-                account=pos.account,
-                symbol=pos.contract.symbol,
-                sec_type=pos.contract.secType,
-                con_id=pos.contract.conId,
-                exchange=pos.contract.exchange or pos.contract.primaryExchange,
-                currency=pos.contract.currency,
-                quantity=Decimal(str(pos.position)),
-                avg_cost=Decimal(str(pos.avgCost)),
+        positions: list[IbPosition] = []
+        for pos in self._ib.positions(self.account or ""):
+            quantity = decimal_or_none(pos.position)
+            if quantity is None:
+                continue
+            positions.append(
+                IbPosition(
+                    account=pos.account,
+                    symbol=pos.contract.symbol,
+                    sec_type=pos.contract.secType,
+                    con_id=pos.contract.conId,
+                    exchange=pos.contract.exchange or pos.contract.primaryExchange,
+                    currency=pos.contract.currency,
+                    quantity=quantity,
+                    avg_cost=decimal_or_none(pos.avgCost),
+                )
             )
-            for pos in self._ib.positions(self.account or "")
-        ]
+        return positions
 
     async def request(self, method: str, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError(
@@ -1635,6 +1715,9 @@ class IbGatewayTransport:
             )
         except TimeoutError as exc:
             raise WhatIfTimeoutError(0, f"no what-if answer within {timeout}s") from exc
+        err_code = getattr(state, "whatIfErrorCode", 0)
+        if err_code:
+            raise IbError(int(err_code), str(getattr(state, "whatIfErrorString", "") or ""))
         return IbWhatIfResult.from_order_state(state)
 
     def _pnl_account(self) -> str:
@@ -2374,25 +2457,42 @@ class IbGatewayTransport:
         for tick in list(getattr(ticker, "domTicks", None) or []):
             self._apply_depth_tick(stream, tick)
         stream.wake()
-        book = DepthBook(bids=tuple(stream.bids), asks=tuple(stream.asks))
+        bids, asks = _published_levels(stream)
+        book = DepthBook(bids=tuple(bids), asks=tuple(asks))
         for sub in list(self._subscriptions.values()):
             if sub.channel == "depth" and sub.contract == stream.contract:
                 sub.dispatch(book)
 
     @staticmethod
     def _apply_depth_tick(stream: _Stream, tick: Any) -> None:
-        """Apply one IB depth row update (insert/update/delete) with IB's shifting rules."""
+        """Apply one IB depth row update (insert/update/delete) with IB's shifting rules.
+
+        An update at position == row count appends (as ib_async ``DepthBook.apply``); further
+        beyond is dropped. Any insert/update at or past ``_DEPTH_ROWS`` is dropped.
+        """
         book = stream.bids if tick.side == 1 else stream.asks
         pos = tick.position
-        if tick.operation == 0:
-            if 0 <= pos <= len(book):
-                book.insert(pos, (Decimal(str(tick.price)), Decimal(str(tick.size))))
-                del book[_DEPTH_ROWS:]
-        elif 0 <= pos < len(book):
-            if tick.operation == 1:
-                book[pos] = (Decimal(str(tick.price)), Decimal(str(tick.size)))
-            elif tick.operation == 2:
+        if tick.operation == 2:
+            if 0 <= pos < len(book):
                 del book[pos]
+            return
+        price = decimal_or_none(tick.price)
+        size = size_or_none(tick.size)
+        # An unset price or size (IB "not provided") is an unknown level: it keeps its row slot as
+        # a None placeholder so later positions stay aligned, and is never published.
+        level = None if price is None or size is None else (price, size)
+        if not 0 <= pos < _DEPTH_ROWS:
+            return  # beyond the connector's row cap: dropped
+        if tick.operation == 0:
+            if pos <= len(book):
+                book.insert(pos, level)
+                del book[_DEPTH_ROWS:]
+        elif tick.operation == 1:
+            # Mirrors ib_async DepthBook.apply: an update at the end of the book appends.
+            if pos < len(book):
+                book[pos] = level
+            elif pos == len(book):
+                book.append(level)
 
     def _clear_depth_books(self) -> None:
         """Empty every depth book (IB error 317: depth was reset)."""
@@ -2483,8 +2583,9 @@ class IbGatewayTransport:
         stream = self._acquire_depth(contract)
 
         def ready() -> tuple[list, list] | None:
-            if stream.bids or stream.asks:
-                return list(stream.bids), list(stream.asks)
+            bids, asks = _published_levels(stream)
+            if bids or asks:
+                return bids, asks
             return None
 
         try:

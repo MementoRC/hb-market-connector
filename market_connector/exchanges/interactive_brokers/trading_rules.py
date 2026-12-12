@@ -8,20 +8,19 @@ expansion.
 
 from __future__ import annotations
 
-import math
-import sys
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-_UNSET_DOUBLE = sys.float_info.max
+from market_connector.exchanges.interactive_brokers._ib_numbers import (
+    decimal_or_none as _decimal_or_none,
+)
 
 
-def _to_decimal(value: float | None) -> Decimal | None:
-    """Convert an IB float to an exact Decimal; None when unset (None/0/NaN/UNSET_DOUBLE)."""
-    if value is None or value == 0 or value == _UNSET_DOUBLE or math.isnan(value):
-        return None
-    return Decimal(repr(float(value)))
+def _to_decimal(value: float | Decimal | None) -> Decimal | None:
+    """Convert an IB number to an exact Decimal; None when unset (see ``is_unset``) or zero."""
+    exact = _decimal_or_none(value)
+    return None if exact is None or exact == 0 else exact
 
 
 @dataclass(frozen=True)

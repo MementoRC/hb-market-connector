@@ -207,17 +207,34 @@ def _exec(exec_id: str, shares: Decimal | None) -> Any:
     return SimpleNamespace(execution=execution)
 
 
-def _probe_trade(status: str, *fills: Any, filled: Any = None) -> Any:
+def _probe_trade(
+    status: str,
+    *fills: Any,
+    filled: Any = None,
+    remaining: Any = None,
+    total: Any = Decimal(10),
+) -> Any:
     return SimpleNamespace(
-        order=SimpleNamespace(orderId=7, clientId=958),
-        orderStatus=SimpleNamespace(status=status, filled=filled),
+        order=SimpleNamespace(orderId=7, clientId=958, totalQuantity=total),
+        orderStatus=SimpleNamespace(status=status, filled=filled, remaining=remaining),
         fills=list(fills),
     )
 
 
 @pytest.mark.parametrize("status", ["Cancelled", "Inactive"])
-def test_unset_filled_with_no_executions_and_dead_order_is_flat(mod: Any, status: str) -> None:
-    assert mod._status_exceeds_executions(_probe_trade(status)) is False  # noqa: SLF001
+def test_unset_filled_dead_order_without_zero_fill_evidence_is_not_provably_flat(
+    mod: Any, status: str
+) -> None:
+    """Cancelled with unset filled and no executions may have partly filled."""
+    assert mod._status_exceeds_executions(_probe_trade(status)) is True  # noqa: SLF001
+
+
+@pytest.mark.parametrize("status", ["Cancelled", "Inactive"])
+def test_unset_filled_dead_order_with_remaining_equal_total_is_flat(mod: Any, status: str) -> None:
+    """Guard: remaining == totalQuantity (both set) is independent zero-fill evidence."""
+    trade = _probe_trade(status, remaining=Decimal(10), total=Decimal(10))
+
+    assert mod._status_exceeds_executions(trade) is False  # noqa: SLF001
 
 
 @pytest.mark.parametrize("status", ["Cancelled", "Inactive"])

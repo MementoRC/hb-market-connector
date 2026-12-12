@@ -11,17 +11,26 @@ No IB Gateway needed; IB is faked.
 
 from __future__ import annotations
 
+import asyncio
+import datetime as dt
 import importlib.util
 import sys
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from ._doubles import make_fill
+from market_connector.exchanges.interactive_brokers.exceptions import MarketDataTimeoutError
+from market_connector.exchanges.interactive_brokers.specs import IbConnectionSpec
+from market_connector.exchanges.interactive_brokers.transport import IbGatewayTransport
+
+from ._doubles import MockIb, make_fill
 from .test_v3_boundary_404_r6 import (
+    _IB_PATH,
+    ACCT,
     FILL_DAY,
     FINITE_UNSET_SIZE,
     UNSET_DOUBLE,
@@ -130,6 +139,150 @@ async def test_unset_update_removes_the_stale_level(unset_row: SimpleNamespace) 
     assert _levels(books[-1]) == [(Decimal("150"), Decimal(100))]
 
 
+# ib_async 3.1 ``DepthBook.apply`` (ib_async/depth.py): an UPDATE at ``position == len(rows)``
+# is "TWS's next row" and is APPENDED (``rows.append(...)``); only an update beyond that is
+# dropped. The connector's book mirrors IB's positions, so it must append too (a None
+# placeholder for an unset value), or every later position is misaligned.
+async def test_update_at_end_of_book_appends_a_valid_level() -> None:
+    books = await _publish(
+        [_row(0, 0, 150.0, 100.0)],
+        [_row(1, 1, 149.0, 50.0)],
+    )
+
+    assert _levels(books[-1]) == [(Decimal("150"), Decimal(100)), (Decimal("149"), Decimal(50))]
+
+
+async def test_update_at_end_of_empty_book_appends_a_valid_level() -> None:
+    books = await _publish([_row(1, 0, 150.0, 100.0)])
+
+    assert _levels(books[-1]) == [(Decimal("150"), Decimal(100))]
+
+
+@pytest.mark.parametrize(
+    "unset_row",
+    [
+        pytest.param(_row(1, 1, 149.0, FINITE_UNSET_SIZE), id="unset-size"),
+        pytest.param(_row(1, 1, UNSET_DOUBLE, 50.0), id="unset-price"),
+    ],
+)
+async def test_unset_update_at_end_keeps_a_placeholder_so_later_insert_stays_aligned(
+    unset_row: SimpleNamespace,
+) -> None:
+    """ib_async holds [r0, unset-row1] then appends r2 by insert at 2; the connector must agree."""
+    books = await _publish(
+        [_row(0, 0, 150.0, 100.0)],
+        [unset_row],
+        [_row(0, 2, 148.0, 30.0)],
+    )
+
+    assert _levels(books[-1]) == [(Decimal("150"), Decimal(100)), (Decimal("148"), Decimal(30))]
+
+
+async def test_update_beyond_end_of_book_is_still_dropped() -> None:
+    """Guard: ib_async drops an update more than one row past the end."""
+    books = await _publish(
+        [_row(0, 0, 150.0, 100.0)],
+        [_row(1, 2, 148.0, 30.0)],
+    )
+
+    assert _levels(books[-1]) == [(Decimal("150"), Decimal(100))]
+
+
+def _filled_book_with_placeholder_at(index: int) -> list[SimpleNamespace]:
+    """Ten rows, price 150-n and size 100+n, with the row at *index* an unset-size placeholder."""
+    return [
+        _row(0, n, 150.0 - n, FINITE_UNSET_SIZE if n == index else 100.0 + n) for n in range(10)
+    ]
+
+
+def _level(n: int) -> tuple[Decimal, Decimal]:
+    return (Decimal(150 - n), Decimal(100 + n))
+
+
+async def test_tail_truncation_drops_last_valid_row_and_keeps_inner_placeholder_aligned() -> None:
+    """Insert at the top of a full 10-row book: the last row falls off, the placeholder shifts."""
+    books = await _publish(
+        _filled_book_with_placeholder_at(3),
+        [_row(0, 0, 151.0, 99.0)],
+        [_row(1, 4, 146.5, 7.0)],  # row 4 is the shifted placeholder: must become a real level
+    )
+
+    assert _levels(books[-1]) == [
+        (Decimal("151"), Decimal(99)),
+        _level(0),
+        _level(1),
+        _level(2),
+        (Decimal("146.5"), Decimal(7)),
+        _level(4),
+        _level(5),
+        _level(6),
+        _level(7),
+        _level(8),
+    ]
+
+
+async def test_placeholder_pushed_off_the_tail_does_not_leak_or_hide_a_level() -> None:
+    books = await _publish(
+        _filled_book_with_placeholder_at(9),
+        [_row(0, 0, 151.0, 99.0)],
+    )
+
+    assert _levels(books[-1]) == [(Decimal("151"), Decimal(99)), *(_level(n) for n in range(9))]
+
+
+async def test_placeholder_inside_a_full_book_does_not_consume_a_published_slot() -> None:
+    books = await _publish(_filled_book_with_placeholder_at(3))
+
+    assert _levels(books[-1]) == [_level(n) for n in range(10) if n != 3]
+
+
+async def _snapshot(*batches: list[SimpleNamespace]) -> Any:
+    from ib_async import Contract  # noqa: PLC0415
+
+    ib = MockIb()
+    ib.managed_accounts = [ACCT]
+    with patch(_IB_PATH, return_value=ib):
+        transport = IbGatewayTransport(IbConnectionSpec(account_id=ACCT, market_data_timeout=0.2))
+    await transport.connect()
+    task = asyncio.ensure_future(
+        transport.depth_snapshot(Contract(conId=265598, symbol="AAPL", secType="STK"))
+    )
+    await asyncio.sleep(0)
+    ticker = ib._depth_ticker  # noqa: SLF001
+    for batch in batches:
+        ticker.domTicks = batch
+        ticker.updateEvent(ticker)
+    return await task
+
+
+async def test_depth_snapshot_is_not_ready_when_every_row_is_a_placeholder() -> None:
+    """Conservative: unset rows publish nothing, so there is no depth to return (timeout)."""
+    with pytest.raises(MarketDataTimeoutError):
+        await _snapshot(
+            [_row(0, 0, 149.0, FINITE_UNSET_SIZE), _row(0, 1, UNSET_DOUBLE, 50.0)],
+        )
+
+
+async def test_depth_snapshot_ready_once_a_real_level_follows_placeholders() -> None:
+    bids, asks = await _snapshot(
+        [_row(0, 0, 149.0, FINITE_UNSET_SIZE)],
+        [_row(0, 1, 148.0, 30.0)],
+    )
+
+    assert bids == [(Decimal("148"), Decimal(30))]
+    assert asks == []
+
+
+async def test_depth_snapshot_excludes_placeholders_from_content() -> None:
+    bids, _asks = await _snapshot(
+        _filled_book_with_placeholder_at(3),
+        [_row(0, 0, 151.0, 99.0)],
+    )
+
+    assert len(bids) == 9
+    assert (Decimal("147"), Decimal(103)) not in bids
+
+
 async def test_valid_depth_rows_still_apply_in_order() -> None:
     """Guard: the fix must not change fully valid insert/update/delete behaviour."""
     books = await _publish(
@@ -174,15 +327,57 @@ async def test_get_fills_equal_revision_duplicates_collapse_to_one_complete_fill
     assert await _fills(complete, make_fill(f"{BASE}.01", price=100.0)) == [f"{BASE}.01"]
 
 
-async def test_get_fills_distinct_bases_are_all_kept_in_stable_order() -> None:
-    """Guard: only revisions of the SAME base collapse."""
+_INCOMPLETE = [
+    pytest.param({"price": UNSET_DOUBLE}, id="unset-price"),
+    pytest.param({"shares": FINITE_UNSET_SIZE}, id="unset-size"),
+]
+
+
+@pytest.mark.parametrize("incomplete", _INCOMPLETE)
+@pytest.mark.parametrize("reverse", [False, True], ids=["ascending", "descending"])
+async def test_get_fills_omits_a_base_whose_highest_revision_is_incomplete(
+    incomplete: dict[str, float], reverse: bool
+) -> None:
+    """Never publish a superseded revision: complete .01 + incomplete .02 -> base omitted."""
+    rows = [make_fill(f"{BASE}.01", price=100.0), make_fill(f"{BASE}.02", **incomplete)]
+    if reverse:
+        rows.reverse()
+
+    assert await _fills(*rows) == []
+
+
+async def test_get_fills_incomplete_latest_revision_does_not_drop_other_bases() -> None:
     rows = [
-        make_fill(f"{OTHER_BASE}.01"),
-        make_fill(f"{BASE}.01"),
-        make_fill(f"{BASE}.02"),
+        make_fill(f"{BASE}.01", price=100.0),
+        make_fill(f"{BASE}.02", price=UNSET_DOUBLE),
+        make_fill(f"{OTHER_BASE}.01", price=100.0),
     ]
 
-    assert sorted(await _fills(*rows)) == sorted([f"{OTHER_BASE}.01", f"{BASE}.02"])
+    assert await _fills(*rows) == [f"{OTHER_BASE}.01"]
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["ascending", "descending"])
+async def test_get_fills_complete_revisions_pick_the_highest(reverse: bool) -> None:
+    rows = [make_fill(f"{BASE}.01", price=100.0), make_fill(f"{BASE}.02", price=101.0)]
+    if reverse:
+        rows.reverse()
+
+    assert await _fills(*rows) == [f"{BASE}.02"]
+
+
+async def test_get_fills_distinct_bases_are_all_kept_in_stable_order() -> None:
+    """Guard: only revisions of the SAME base collapse; output follows execution time."""
+    early = dt.datetime(2026, 1, 2, 9, 0, tzinfo=dt.UTC)
+    late = dt.datetime(2026, 1, 2, 10, 0, tzinfo=dt.UTC)
+    other = make_fill(f"{OTHER_BASE}.01")
+    other.execution.time = late
+    superseded = make_fill(f"{BASE}.01")
+    superseded.execution.time = late
+    winner = make_fill(f"{BASE}.02")
+    winner.execution.time = early
+
+    # Arrival order is other, superseded, winner; time order puts the winner first.
+    assert await _fills(other, superseded, winner) == [f"{BASE}.02", f"{OTHER_BASE}.01"]
 
 
 # --------------------------------------------------------------------------- M6

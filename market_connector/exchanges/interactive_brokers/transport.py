@@ -1322,7 +1322,8 @@ class IbGatewayTransport:
         setups), so an earlier *since* returns fewer fills. The fee is None
         when the fill's commission report has not arrived yet or carries no
         commission. Revisions of one execution (see :func:`parse_exec_id`) collapse to the
-        highest revision. Does not publish to the fill/fee topics and does not
+        highest revision (complete payload preferred at equal revision); a base whose winning
+        revision is incomplete is omitted. Does not publish to the fill/fee topics and does not
         affect live de-duplication.
         """
         from ib_async import ExecutionFilter  # noqa: PLC0415 — lazy, ib_async is optional
@@ -1339,34 +1340,41 @@ class IbGatewayTransport:
         # Order by broker execution time, then receipt time (``fill.time``), then arrival. A cached
         # live fill's receipt time is local and must not order it ahead of earlier executions. A
         # time that is unset or the IB epoch is unknown and sorts after every dated execution.
-        # One fill per execution base id: the highest revision wins. An incomplete payload is
-        # skipped above, so at an equal revision the complete one is kept.
+        # One fill per execution base id, decided revision-first across ALL rows: the highest
+        # revision wins; at an equal revision the complete payload is preferred. If the winning
+        # revision is incomplete the base is omitted entirely (a superseded revision is never
+        # used as a fallback).
         best: dict[
-            str, tuple[int, tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None]]
+            str,
+            tuple[int, tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None] | None],
         ]
         best = {}
         for index, fill in enumerate(fills):
+            base, revision = parse_exec_id(fill.execution.execId)
+            row: tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None] | None
             try:
                 event = _fill_event(fill, is_correction=False, reconciled=False)
             except ValueError:
-                logger.warning("skipping incomplete execution %s", fill.execution.execId)
-                continue
-            fee = _fee_event(fill, _fill_report(fill), reconciled=False)
-            receipt = effective_fill_time(fill.time, None) or _IB_EPOCH
-            base, revision = parse_exec_id(fill.execution.execId)
-            held = best.get(base)
-            if held is None or revision > held[0]:
-                best[base] = (
-                    revision,
-                    (
-                        effective_fill_time(fill.execution.time, fill.time),
-                        receipt,
-                        index,
-                        event,
-                        fee,
-                    ),
+                logger.warning("incomplete execution %s", fill.execution.execId)
+                row = None
+            else:
+                fee = _fee_event(fill, _fill_report(fill), reconciled=False)
+                receipt = effective_fill_time(fill.time, None) or _IB_EPOCH
+                row = (
+                    effective_fill_time(fill.execution.time, fill.time),
+                    receipt,
+                    index,
+                    event,
+                    fee,
                 )
-        rows = [row for _, row in best.values()]
+            held = best.get(base)
+            if (
+                held is None
+                or revision > held[0]
+                or (revision == held[0] and held[1] is None and row is not None)
+            ):
+                best[base] = (revision, row)
+        rows = [row for _, row in best.values() if row is not None]
         rows.sort(key=lambda row: (row[0] is None, row[0] or _IB_EPOCH, row[1], row[2]))
         return [(event, fee) for *_, event, fee in rows]
 
@@ -2457,7 +2465,11 @@ class IbGatewayTransport:
 
     @staticmethod
     def _apply_depth_tick(stream: _Stream, tick: Any) -> None:
-        """Apply one IB depth row update (insert/update/delete) with IB's shifting rules."""
+        """Apply one IB depth row update (insert/update/delete) with IB's shifting rules.
+
+        An update at position == row count appends (as ib_async ``DepthBook.apply``); further
+        beyond is dropped. Any insert/update at or past ``_DEPTH_ROWS`` is dropped.
+        """
         book = stream.bids if tick.side == 1 else stream.asks
         pos = tick.position
         if tick.operation == 2:
@@ -2469,12 +2481,18 @@ class IbGatewayTransport:
         # An unset price or size (IB "not provided") is an unknown level: it keeps its row slot as
         # a None placeholder so later positions stay aligned, and is never published.
         level = None if price is None or size is None else (price, size)
+        if not 0 <= pos < _DEPTH_ROWS:
+            return  # beyond the connector's row cap: dropped
         if tick.operation == 0:
-            if 0 <= pos <= len(book):
+            if pos <= len(book):
                 book.insert(pos, level)
                 del book[_DEPTH_ROWS:]
-        elif tick.operation == 1 and 0 <= pos < len(book):
-            book[pos] = level
+        elif tick.operation == 1:
+            # Mirrors ib_async DepthBook.apply: an update at the end of the book appends.
+            if pos < len(book):
+                book[pos] = level
+            elif pos == len(book):
+                book.append(level)
 
     def _clear_depth_books(self) -> None:
         """Empty every depth book (IB error 317: depth was reset)."""

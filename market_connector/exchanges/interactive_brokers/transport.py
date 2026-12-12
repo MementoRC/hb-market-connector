@@ -641,8 +641,9 @@ class _Stream:
     hook: Callable[[Any], None]
     ticker: Any = None
     waiters: list[asyncio.Future[None]] = field(default_factory=list)
-    bids: list[tuple[Decimal, Decimal]] = field(default_factory=list)
-    asks: list[tuple[Decimal, Decimal]] = field(default_factory=list)
+    # Rows mirror IB's positions; None is a placeholder for a level with unset price or size.
+    bids: list[tuple[Decimal, Decimal] | None] = field(default_factory=list)
+    asks: list[tuple[Decimal, Decimal] | None] = field(default_factory=list)
     refs: int = 0
     idle: asyncio.TimerHandle | None = None
     # Depth only: fail callbacks of the subscriptions sharing this stream.
@@ -657,6 +658,16 @@ class _Stream:
         for fut in self.waiters:
             if not fut.done():
                 fut.set_result(None)
+
+
+def _published_levels(
+    stream: _Stream,
+) -> tuple[list[tuple[Decimal, Decimal]], list[tuple[Decimal, Decimal]]]:
+    """The stream's bid and ask levels without unset-level placeholders."""
+    return (
+        [level for level in stream.bids if level is not None],
+        [level for level in stream.asks if level is not None],
+    )
 
 
 @dataclass
@@ -1310,7 +1321,8 @@ class IbGatewayTransport:
         executions for roughly the last 7 days (current day only on some
         setups), so an earlier *since* returns fewer fills. The fee is None
         when the fill's commission report has not arrived yet or carries no
-        commission. Does not publish to the fill/fee topics and does not
+        commission. Revisions of one execution (see :func:`parse_exec_id`) collapse to the
+        highest revision. Does not publish to the fill/fee topics and does not
         affect live de-duplication.
         """
         from ib_async import ExecutionFilter  # noqa: PLC0415 — lazy, ib_async is optional
@@ -1327,7 +1339,12 @@ class IbGatewayTransport:
         # Order by broker execution time, then receipt time (``fill.time``), then arrival. A cached
         # live fill's receipt time is local and must not order it ahead of earlier executions. A
         # time that is unset or the IB epoch is unknown and sorts after every dated execution.
-        rows: list[tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None]] = []
+        # One fill per execution base id: the highest revision wins. An incomplete payload is
+        # skipped above, so at an equal revision the complete one is kept.
+        best: dict[
+            str, tuple[int, tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None]]
+        ]
+        best = {}
         for index, fill in enumerate(fills):
             try:
                 event = _fill_event(fill, is_correction=False, reconciled=False)
@@ -1336,9 +1353,20 @@ class IbGatewayTransport:
                 continue
             fee = _fee_event(fill, _fill_report(fill), reconciled=False)
             receipt = effective_fill_time(fill.time, None) or _IB_EPOCH
-            rows.append(
-                (effective_fill_time(fill.execution.time, fill.time), receipt, index, event, fee)
-            )
+            base, revision = parse_exec_id(fill.execution.execId)
+            held = best.get(base)
+            if held is None or revision > held[0]:
+                best[base] = (
+                    revision,
+                    (
+                        effective_fill_time(fill.execution.time, fill.time),
+                        receipt,
+                        index,
+                        event,
+                        fee,
+                    ),
+                )
+        rows = [row for _, row in best.values()]
         rows.sort(key=lambda row: (row[0] is None, row[0] or _IB_EPOCH, row[1], row[2]))
         return [(event, fee) for *_, event, fee in rows]
 
@@ -2421,7 +2449,8 @@ class IbGatewayTransport:
         for tick in list(getattr(ticker, "domTicks", None) or []):
             self._apply_depth_tick(stream, tick)
         stream.wake()
-        book = DepthBook(bids=tuple(stream.bids), asks=tuple(stream.asks))
+        bids, asks = _published_levels(stream)
+        book = DepthBook(bids=tuple(bids), asks=tuple(asks))
         for sub in list(self._subscriptions.values()):
             if sub.channel == "depth" and sub.contract == stream.contract:
                 sub.dispatch(book)
@@ -2437,15 +2466,15 @@ class IbGatewayTransport:
             return
         price = decimal_or_none(tick.price)
         size = size_or_none(tick.size)
-        if price is None or size is None:
-            # An unset price or size (IB "not provided") is an unknown level: skip the row.
-            return
+        # An unset price or size (IB "not provided") is an unknown level: it keeps its row slot as
+        # a None placeholder so later positions stay aligned, and is never published.
+        level = None if price is None or size is None else (price, size)
         if tick.operation == 0:
             if 0 <= pos <= len(book):
-                book.insert(pos, (price, size))
+                book.insert(pos, level)
                 del book[_DEPTH_ROWS:]
         elif tick.operation == 1 and 0 <= pos < len(book):
-            book[pos] = (price, size)
+            book[pos] = level
 
     def _clear_depth_books(self) -> None:
         """Empty every depth book (IB error 317: depth was reset)."""
@@ -2536,8 +2565,9 @@ class IbGatewayTransport:
         stream = self._acquire_depth(contract)
 
         def ready() -> tuple[list, list] | None:
-            if stream.bids or stream.asks:
-                return list(stream.bids), list(stream.asks)
+            bids, asks = _published_levels(stream)
+            if bids or asks:
+                return bids, asks
             return None
 
         try:

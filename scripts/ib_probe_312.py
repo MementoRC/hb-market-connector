@@ -651,13 +651,21 @@ def has_unknown_shares(trades: Sequence[Trade]) -> bool:
 def _status_exceeds_executions(trade: Any) -> bool:
     """True when the order's fill is not covered by known executions.
 
-    An unset orderStatus.filled is unknown, as is a Filled status with no known executions.
+    An unset orderStatus.filled is unknown, so it is not provably flat. The one exception is a
+    Cancelled/Inactive order with no executions whose set remaining equals its set totalQuantity
+    (zero-fill evidence). A Filled status with no known executions is unknown too.
     """
     status = getattr(trade, "orderStatus", None)
+    if status is None:
+        return False  # no order status at all: nothing claims a fill
     filled = decimal_or_none(getattr(status, "filled", None))
     known = [e for e in _latest_executions([trade]) if size_or_none(e.shares) is not None]
     if filled is None:
-        return getattr(status, "status", "") == "Filled"
+        if getattr(status, "status", "") not in ("Cancelled", "Inactive") or trade.fills:
+            return True
+        remaining = decimal_or_none(getattr(status, "remaining", None))
+        total = decimal_or_none(getattr(getattr(trade, "order", None), "totalQuantity", None))
+        return remaining is None or total is None or remaining != total
     if getattr(status, "status", "") == "Filled" and not known:
         return True
     covered = sum((size_or_none(e.shares) or Decimal(0) for e in known), Decimal(0))

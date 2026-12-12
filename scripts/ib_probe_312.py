@@ -3,6 +3,7 @@
 Default is --read-only (places nothing). --place sends ONE small marketable order.
 --flatten (with --place) then offsets the net filled quantity of the orders placed in this run
 with ONE DAY market order (skipped if nothing filled).
+--no-tif (with --place) leaves order.tif unset and reports whether IB error 10349 arrives.
 """
 
 from __future__ import annotations
@@ -13,10 +14,20 @@ import contextlib
 import os
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
+
+from market_connector.exchanges.interactive_brokers._exec_ids import (
+    effective_fill_time,
+    parse_exec_id,
+)
+from market_connector.exchanges.interactive_brokers._ib_numbers import (
+    decimal_or_none,
+    size_or_none,
+)
 
 if TYPE_CHECKING:
     # ib_async is imported lazily inside the functions that talk to IB, so the pure
@@ -32,15 +43,23 @@ FillPred = Callable[["Fill"], bool]
 EXEC_SAME_CONN = "reqExecutions (same conn)"
 COMPLETED_AFTER = "reqCompletedOrders (after reconnect)"
 EXEC_AFTER = "reqExecutions (after reconnect)"
+EXEC_RECONCILE = "reqExecutions (reconcile before flatten)"
 TIMED_OUT: list[str] = []
+
+
+def _dec(value: Any) -> Decimal | None:
+    """Exact Decimal of an IB number (ib_async 3 Decimal or 2.x float); None when unset."""
+    return decimal_or_none(value)
 
 
 class LiveState(TypedDict, total=False):
     execs: list[Execution]
-    statuses: list[tuple[str, float, float]]
+    statuses: list[tuple[str, Decimal | None, Decimal | None]]  # None = unset, never 0
     lag_seen: bool
-    max_cum: float
-    last_filled: float
+    lag_unknown: bool  # orderStatus.filled was unset while a cumQty existed
+    compared: bool  # filled and cumQty were both known at least once
+    max_cum: Decimal | None
+    last_filled: Decimal | None
     trade: Trade
     order_id: int
     perm_id: int
@@ -137,7 +156,7 @@ async def place_and_track(
     account: str,
     observe_open: Callable[[Trade], Awaitable[None]] | None = None,
     action: str = "BUY",
-    quantity: float | None = None,
+    quantity: Decimal | float | None = None,
 ) -> LiveState:
     """Place one order and track it. `observe_open` runs while the order is still working."""
     from ib_async import MarketOrder  # noqa: PLC0415 - lazy, ib_async is optional
@@ -148,14 +167,23 @@ async def place_and_track(
     order = MarketOrder(action, args.qty if quantity is None else quantity)
     order.orderRef = args.order_ref
     order.account = account
-    order.tif = "DAY"
+    if not args.no_tif:
+        order.tif = "DAY"
+
+    error_codes: list[int] = []
+
+    def on_error(req_id: int, error_code: int, error_string: str, contract: Any) -> None:
+        if req_id == order.orderId:
+            error_codes.append(error_code)
 
     live: LiveState = {
         "execs": [],
         "statuses": [],
         "lag_seen": False,
-        "max_cum": 0.0,
-        "last_filled": 0.0,
+        "lag_unknown": False,
+        "compared": False,
+        "max_cum": None,
+        "last_filled": None,
     }
 
     def on_exec(trade: Trade, fill: Fill) -> None:
@@ -163,32 +191,36 @@ async def place_and_track(
             return
         e = fill.execution
         live["execs"].append(e)
-        live["max_cum"] = max(live["max_cum"], e.cumQty)
-        lag = trade.orderStatus.filled < e.cumQty
-        if lag:
-            live["lag_seen"] = True
+        cum_qty = _dec(e.cumQty)
+        if cum_qty is None:
+            live["lag_unknown"] = True  # an execution whose cumQty cannot be compared
+        max_cum = live["max_cum"]
+        if cum_qty is not None and (max_cum is None or cum_qty > max_cum):
+            live["max_cum"] = cum_qty
+        lag = _note_lag(live, _dec(trade.orderStatus.filled), cum_qty)
         print(
             f"[{ts()}] execDetails execId={e.execId} orderId={e.orderId} permId={e.permId} "
             f"orderRef={e.orderRef!r} cumQty={e.cumQty} shares={e.shares} price={e.price} "
-            f"| orderStatus.filled_now={trade.orderStatus.filled} lag={lag}"
+            f"| orderStatus.filled_now={trade.orderStatus.filled} lag={_lag_text(lag)}"
         )
 
     def on_status(trade: Trade) -> None:
         if trade.order is not order:  # ignore other orders' events
             return
         s = trade.orderStatus
-        live["statuses"].append((s.status, s.filled, s.remaining))
-        live["last_filled"] = s.filled
-        lag = s.filled < live["max_cum"]
-        if lag:
-            live["lag_seen"] = True
+        filled, remaining = _dec(s.filled), _dec(s.remaining)  # ib_async 3: unset is None
+        live["statuses"].append((s.status, filled, remaining))
+        live["last_filled"] = filled
+        lag = _note_lag(live, filled, live["max_cum"])
         print(
             f"[{ts()}] orderStatus status={s.status} filled={s.filled} "
-            f"remaining={s.remaining} lag_vs_cumQty={lag}"
+            f"remaining={s.remaining} lag_vs_cumQty={_lag_text(lag)}"
         )
 
     ib.execDetailsEvent += on_exec
     ib.orderStatusEvent += on_status
+    if args.no_tif:
+        ib.errorEvent += on_error
 
     trade = ib.placeOrder(contract, order)
     print(f"[{ts()}] placed orderId={trade.order.orderId} orderRef={args.order_ref!r}")
@@ -230,10 +262,50 @@ async def place_and_track(
     finally:
         ib.execDetailsEvent -= on_exec
         ib.orderStatusEvent -= on_status
+        if args.no_tif:
+            ib.errorEvent -= on_error
+    if args.no_tif:
+        print(f"[{ts()}] {summarize_tif_probe(error_codes, trade.orderStatus.status)}")
     live["trade"] = trade
     live["order_id"] = trade.order.orderId
     live["perm_id"] = trade.order.permId or (live["execs"][0].permId if live["execs"] else 0)
     return live
+
+
+def _note_lag(live: LiveState, filled: Decimal | None, cum: Decimal | None) -> bool | None:
+    """Compare orderStatus.filled with Execution.cumQty; None when filled is unset but cumQty known.
+
+    With no known cumQty there is nothing to compare, so no lag (and not "compared").
+    """
+    if cum is None:
+        return False
+    if filled is None:
+        live["lag_unknown"] = True
+        return None
+    live["compared"] = True
+    lag = filled < cum
+    if lag:
+        live["lag_seen"] = True
+    return lag
+
+
+def _lag_text(lag: bool | None) -> str:
+    return "unknown" if lag is None else str(lag)
+
+
+def q3_verdict(live: LiveState) -> str:
+    """YES if filled lagged cumQty; UNKNOWN/NOT COMPARABLE when unset values hide the answer."""
+    if live["lag_seen"]:
+        return "YES"
+    if live["lag_unknown"]:
+        return "UNKNOWN (orderStatus.filled or cumQty unset)"
+    return "NO" if live["compared"] else "NOT COMPARABLE (no cumQty and filled to compare)"
+
+
+def summarize_tif_probe(error_codes: Iterable[int], final_status: str) -> str:
+    """One line: whether IB error 10349 (TIF reset to DAY) arrived, and the final order status."""
+    got = "received" if 10349 in set(error_codes) else "not received"
+    return f"no-TIF probe: error 10349 {got}; final status={final_status}"
 
 
 def match(order_ref: str, perm_id: int) -> Matchers:
@@ -304,7 +376,10 @@ def print_summary(
     f_targets = tagged(fills, m.fill_perm, m.fill_ref)
     q1_live = bool(execs) and all(e.orderRef == ref for e in execs)
     q1_req = any(m.fill_ref(f) for f in same_fills)
-    max_cum = max((f.execution.cumQty for f, _ in f_targets), default=None)
+    max_cum = max(
+        (f.execution.cumQty for f, _ in f_targets if f.execution.cumQty is not None),
+        default=None,
+    )
 
     print("\n=== SUMMARY ===")
     if TIMED_OUT:
@@ -328,7 +403,7 @@ def print_summary(
     print(f"Q2 completed found by permId: {perm_verdict}")
     print(tally("completed orders", trades, m.trade_perm, m.trade_ref))
     print(tally("executions", fills, m.fill_perm, m.fill_ref))
-    print(f"Q3 open-order orderStatus.filled lagged Execution.cumQty: {verdict(live['lag_seen'])}")
+    print(f"Q3 open-order orderStatus.filled lagged Execution.cumQty: {q3_verdict(live)}")
     for t, tag in t_targets:
         o = t.order
         print(
@@ -514,7 +589,8 @@ async def lookback_table(ib: Any, args: argparse.Namespace) -> list[dict[str, ob
         mark = len(TIMED_OUT)
         fills = await fetch_executions(ib, time_str)
         timed_out = _exec_label(time_str) in TIMED_OUT[mark:]
-        stamps = [f.time for f in fills if f.time is not None]
+        # Ages use Fill.time; an unset or epoch time is not a dated execution.
+        stamps = [s for f in fills if (s := effective_fill_time(None, f.time)) is not None]
         rows.append(_age_row(f"exec time={label}", stamps, now, len(fills), timed_out))
     return rows
 
@@ -530,18 +606,96 @@ def _observed_ref(items: Sequence[Any], perm_id: int, order_of: Callable[[Any], 
 FLATTEN_REF = "mcl-probe-flatten"
 
 
-def net_filled_qty(trades: Sequence[Trade]) -> float:
-    """Net filled quantity over the trades' fills: BUY (BOT) positive, SELL (SLD) negative."""
+def net_filled_qty(trades: Sequence[Trade]) -> Decimal:
+    """Exact net filled quantity: BUY (BOT) positive, SELL (SLD) negative; unset shares skipped."""
     # IB execution corrections share the execId prefix (last dotted segment is the revision);
     # keep only the latest revision of each execution.
-    latest: dict[str, Any] = {}
+    net = Decimal(0)
+    for e in _latest_executions(trades):
+        shares = size_or_none(e.shares)
+        if shares is not None:
+            net += shares if e.side == "BOT" else -shares
+    return net
+
+
+def _exec_rank(e: Any) -> tuple[int, bool]:
+    """Revision of an execution, then whether its share quantity is known (complete)."""
+    return parse_exec_id(str(e.execId))[1], size_or_none(e.shares) is not None
+
+
+def _latest_executions(trades: Sequence[Trade]) -> list[Any]:
+    """One execution per execId base: the highest numeric revision wins.
+
+    Only a numeric trailing revision groups executions; a non-numeric suffix is distinct.
+    Within one revision a complete payload beats an incomplete one. A newer revision with unknown
+    shares beats an older complete one, so a stale quantity is never netted; the unknown quantity
+    is reported instead.
+    """
+    latest: dict[str, tuple[tuple[int, bool], Any]] = {}
     for trade in trades:
         for fill in trade.fills:
             e = fill.execution
-            eid = str(e.execId)
-            key = eid.rsplit(".", 1)[0] if eid.count(".") >= 3 else eid
-            latest[key] = e
-    return float(sum(e.shares if e.side == "BOT" else -e.shares for e in latest.values()))
+            base = parse_exec_id(str(e.execId))[0]
+            rank = _exec_rank(e)
+            held = latest.get(base)
+            if held is None or rank >= held[0]:
+                latest[base] = (rank, e)
+    return [e for _, e in latest.values()]
+
+
+def has_unknown_shares(trades: Sequence[Trade]) -> bool:
+    """True when any execution's share quantity is unset, so the net quantity is unreliable."""
+    return any(size_or_none(e.shares) is None for e in _latest_executions(trades))
+
+
+def _status_exceeds_executions(trade: Any) -> bool:
+    """True when the order's fill is not covered by known executions.
+
+    An unset orderStatus.filled is unknown, so it is not provably flat. The one exception is a
+    Cancelled/Inactive order with no executions whose set remaining equals its set totalQuantity
+    (zero-fill evidence). A Filled status with no known executions is unknown too.
+    """
+    status = getattr(trade, "orderStatus", None)
+    if status is None:
+        return False  # no order status at all: nothing claims a fill
+    filled = decimal_or_none(getattr(status, "filled", None))
+    known = [e for e in _latest_executions([trade]) if size_or_none(e.shares) is not None]
+    if filled is None:
+        if getattr(status, "status", "") not in ("Cancelled", "Inactive") or trade.fills:
+            return True
+        remaining = decimal_or_none(getattr(status, "remaining", None))
+        total = decimal_or_none(getattr(getattr(trade, "order", None), "totalQuantity", None))
+        return remaining is None or total is None or remaining != total
+    if getattr(status, "status", "") == "Filled" and not known:
+        return True
+    covered = sum((size_or_none(e.shares) or Decimal(0) for e in known), Decimal(0))
+    return filled > covered
+
+
+async def reconcile_fills(ib: IB, trades: Sequence[Trade]) -> None:
+    """Add late executions (not in trade.fills) via reqExecutions before netting.
+
+    A complete execution replaces an incomplete one (unset shares) with the same execId.
+
+    Known ib_async 3.1 limit (H1): a same-connection replay returns the first cached payload per
+    execId, so a complete revision of an incomplete fill is only recoverable after reconnect.
+    Flatten reports that case explicitly as an unknown quantity (FLATTEN INCOMPLETE).
+    """
+    fills = await bounded(ib.reqExecutionsAsync(), EXEC_RECONCILE)
+    for trade in trades:
+        index = {parse_exec_id(str(f.execution.execId))[0]: i for i, f in enumerate(trade.fills)}
+        for f in fills:
+            e = f.execution
+            same_order = e.orderId == trade.order.orderId and e.clientId == trade.order.clientId
+            if not same_order:
+                continue
+            base = parse_exec_id(str(e.execId))[0]
+            pos = index.get(base)
+            if pos is None:
+                trade.fills.append(f)
+                index[base] = len(trade.fills) - 1
+            elif _exec_rank(e) > _exec_rank(trade.fills[pos].execution):
+                trade.fills[pos] = f
 
 
 async def flatten_net(
@@ -549,14 +703,23 @@ async def flatten_net(
 ) -> bool:
     """Offset the net filled quantity of `trades` with ONE DAY market order (none if net is 0).
 
-    Returns True when nothing needed offsetting or the offset order filled completely.
+    Returns True when nothing needed offsetting or the offset order filled completely, and
+    every share quantity was known. Unknown quantities mean exposure may remain: False. A status
+    fill not covered by reconciled executions (e.g. a reconcile timeout) is unknown too.
     """
+    unknown = has_unknown_shares(trades)
+    if unknown:
+        print(f"[{ts()}] FLATTEN INCOMPLETE: an execution has unknown share quantity")
+    if any(_status_exceeds_executions(t) for t in trades):
+        unknown = True
+        print(f"[{ts()}] FLATTEN INCOMPLETE: order status shows fills not reconciled to executions")
     net = net_filled_qty(trades)
     if net == 0:
-        print(f"[{ts()}] flatten skipped: net filled quantity is 0")
-        return True
+        if not unknown:
+            print(f"[{ts()}] flatten skipped: net filled quantity is 0")
+        return not unknown
     action = "SELL" if net > 0 else "BUY"
-    sub = argparse.Namespace(**{**vars(args), "order_ref": FLATTEN_REF})
+    sub = argparse.Namespace(**{**vars(args), "order_ref": FLATTEN_REF, "no_tif": False})
     try:
         live = await place_and_track(ib, sub, account, action=action, quantity=abs(net))
     except TimeoutError:
@@ -567,7 +730,9 @@ async def flatten_net(
         f"[{ts()}] flatten result {action} {abs(net)} {args.symbol}: "
         f"status={t.orderStatus.status} filled={t.orderStatus.filled}"
     )
-    complete = t.orderStatus.status == "Filled" and t.orderStatus.filled >= abs(net)
+    filled = _dec(t.orderStatus.filled)
+    complete = t.orderStatus.status == "Filled" and filled is not None and filled >= abs(net)
+    complete = complete and not unknown
     if not complete:
         print(f"[{ts()}] FLATTEN INCOMPLETE: exposure may remain open; check the account")
     return complete
@@ -678,6 +843,7 @@ async def main_async(args: argparse.Namespace) -> int:
         finally:
             # Also runs when a later probe step raises, so filled probes are still offset.
             if args.flatten:
+                await reconcile_fills(ib, placed)
                 flat_ok = await flatten_net(ib, args, accounts[0], placed)
         print(render_table(await lookback_table(ib, args)))
         ib.disconnect()
@@ -690,6 +856,7 @@ async def main_async(args: argparse.Namespace) -> int:
     print(f"[{ts()}] live final: {fmt_trade(trade)}")
     flat_ok = True
     if args.flatten:
+        await reconcile_fills(ib, [trade])
         flat_ok = await flatten_net(ib, args, accounts[0], [trade])
     perm_id = live["perm_id"]
     m = match(args.order_ref, perm_id)
@@ -752,7 +919,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="after placing, offset the net filled qty with ONE DAY market order (needs --place)",
     )
+    p.add_argument(
+        "--no-tif",
+        action="store_true",
+        help="leave order.tif unset and report whether IB error 10349 arrives (needs --place)",
+    )
     args = p.parse_args(argv)
+    if args.no_tif and not args.place:
+        p.error("--no-tif places an order: requires --place")
     if args.flatten and not args.place:
         p.error("--flatten places an order: requires --place")
     if args.probe_tags and not (args.place and args.yes):

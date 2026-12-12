@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from market_connector.exchanges.interactive_brokers._error_router import (
     INFORMATIONAL_ORDER_CODES,
 )
+from market_connector.exchanges.interactive_brokers._ib_numbers import decimal_or_none, size_or_none
 
 if TYPE_CHECKING:
     from ib_async import Trade
@@ -114,9 +115,9 @@ class OrderHandle:
         return str(self._trade.order.action)
 
     @property
-    def total_quantity(self) -> Decimal:
-        """Total order quantity."""
-        return Decimal(str(self._trade.order.totalQuantity))
+    def total_quantity(self) -> Decimal | None:
+        """Total order quantity; None when IB leaves it unset."""
+        return decimal_or_none(self._trade.order.totalQuantity)
 
     @property
     def perm_id(self) -> int | None:
@@ -143,19 +144,20 @@ class OrderHandle:
                 base_state = _TRADE_STATUS_MAP[effective]
             except KeyError as exc:
                 raise ValueError(f"Unknown IB order status: {raw}") from exc
-        raw_filled = trade.orderStatus.filled  # None when unset (ib_async 3.0 default)
-        filled = Decimal(0) if raw_filled is None else Decimal(str(raw_filled))
+        # An unset filled (None or IB's sentinel) is unknown: 0, and it never promotes the state.
+        filled = size_or_none(trade.orderStatus.filled) or Decimal(0)
         # promote to PARTIALLY_FILLED if fills present but base state is SUBMITTED
         if base_state is IBOrderState.SUBMITTED and filled > 0:
             base_state = IBOrderState.PARTIALLY_FILLED
-        avg_px = trade.orderStatus.avgFillPrice
+        # An unset or NaN average price reads as None; so does a zero (no fills yet).
+        avg_fill_price = decimal_or_none(trade.orderStatus.avgFillPrice) or None
         client_id = trade.order.clientId
         return cls(
             order_id=trade.order.permId if trade.order.permId else trade.order.orderId,
             status=base_state,
             raw_status=raw,
             filled_qty=filled,
-            avg_fill_price=Decimal(str(avg_px)) if avg_px else None,
+            avg_fill_price=avg_fill_price,
             _trade=trade,
             client_id=client_id,
             owned=own_client_id is None or client_id == own_client_id,

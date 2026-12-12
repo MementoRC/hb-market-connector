@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
-from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from market_connector.exchanges.interactive_brokers._exec_ids import effective_fill_time
+from market_connector.exchanges.interactive_brokers._ib_numbers import decimal_or_none, size_or_none
 from market_connector.exchanges.interactive_brokers.mixins._targets import resolve_target
 from market_connector.exchanges.interactive_brokers.transport import _native
 from market_connector.hb_compat.logging import get_logger
@@ -119,8 +121,15 @@ class SubscriptionsMixin:
 
         def _on_tick(tick: object) -> None:
             try:
-                # ib_async TickByTickAllLast: time (datetime), price, size, exchange, conditions
-                tick_ns = int(tick.time.timestamp() * 1e9)  # type: ignore[attr-defined]
+                # ib_async TickByTickAllLast: time (datetime), price, size, exchange, conditions.
+                # An unset price or size skips the tick; an unset or epoch time takes receipt time.
+                price = decimal_or_none(tick.price)  # type: ignore[attr-defined]
+                amount = size_or_none(tick.size)  # type: ignore[attr-defined]
+                if price is None or amount is None:
+                    return
+                broker_time = effective_fill_time(tick.time, None)  # type: ignore[attr-defined]
+                timestamp = time.time() if broker_time is None else broker_time.timestamp()
+                tick_ns = int(timestamp * 1e9)
                 trade_id = _synthetic_trade_id(self._tick_counter, _native(contract).conId, tick_ns)
                 # Late import to avoid circular dep.
                 from market_connector.primitives import TradeEvent, TradeType  # noqa: PLC0415
@@ -130,10 +139,10 @@ class SubscriptionsMixin:
                     TradeEvent(
                         trading_pair=label,
                         exchange_trade_id=trade_id,
-                        price=Decimal(str(tick.price)),  # type: ignore[attr-defined]
-                        amount=Decimal(str(tick.size)),  # type: ignore[attr-defined]
+                        price=price,
+                        amount=amount,
                         side=TradeType.BUY,
-                        timestamp=tick.time.timestamp(),  # type: ignore[attr-defined]
+                        timestamp=timestamp,
                     )
                 )
             except Exception:

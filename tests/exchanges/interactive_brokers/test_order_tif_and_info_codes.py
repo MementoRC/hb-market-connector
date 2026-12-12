@@ -1,6 +1,8 @@
 """Acceptance tests for issue #71: explicit order TIF and informational IB order codes.
 
-IB answers a MKT order without TIF with informational error 10349 ("Order TIF was
+An explicit TIF is required: on ib_async 3.0 / server 226 an empty TIF is rejected with
+error 10052 ("Invalid time in force: Empty"). On ib_async 2.1 / server 178, IB instead
+answered a MKT order without TIF with informational error 10349 ("Order TIF was
 set to DAY based on order preset."). ib_async does not treat 10349 as a warning, so
 it locally flips the Trade to status "Cancelled" (permId 0, a TradeLogEntry with
 errorCode=10349) even though IB goes on to fill the order. These tests pin:

@@ -311,6 +311,33 @@ class IbAccountSummary:
     total_cash_value: Decimal | None
 
 
+_ABSENT: Any = object()
+
+
+def _tick_has_unset_number(tick: Any) -> bool:
+    """True when a trade tick's price or size is unset, NaN (or a negative size) or None.
+
+    Applies the subscribe_trades mixin's own rule (``decimal_or_none`` for the price,
+    ``size_or_none`` for the size). A field that is absent or not a plain number (an opaque
+    test double) is not judged, so such ticks pass through.
+    """
+    for name, convert in (("price", decimal_or_none), ("size", size_or_none)):
+        value = getattr(tick, name, _ABSENT)
+        plain = value is None or isinstance(value, int | float | Decimal)
+        if plain and convert(value) is None:
+            return True
+    return False
+
+
+def _has_negative_cum_qty(fill: Any) -> bool:
+    """True when the execution carries a negative ``cumQty`` (a corrupt row, #406).
+
+    An unset cumQty is not negative; it is handled by the incomplete-row path.
+    """
+    cum = decimal_or_none(getattr(fill.execution, "cumQty", None))
+    return cum is not None and cum < 0
+
+
 def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEvent:
     """Convert an ib_async Fill into a FillEvent (shared by the live path and get_fills)."""
     from market_connector.orders import TradeType  # noqa: PLC0415
@@ -1064,8 +1091,12 @@ class IbGatewayTransport:
         IB re-sends executions. Grouping and revisions come from :func:`parse_exec_id`:
         an equal revision is a duplicate, a lower one is stale, a higher one is a
         correction published with ``is_correction=True``. A non-numeric suffix is its
-        own group, so distinct ids never collapse into one.
+        own group, so distinct ids never collapse into one. An execution with a negative
+        cumQty is dropped before it is observed or marked seen.
         """
+        if _has_negative_cum_qty(fill):
+            logger.warning("dropping execution %s with negative cumQty", fill.execution.execId)
+            return False
         self._observe_cum_qty(fill)
         exec_id: str = fill.execution.execId
         base, revision = parse_exec_id(exec_id)
@@ -1323,8 +1354,8 @@ class IbGatewayTransport:
         when the fill's commission report has not arrived yet or carries no
         commission. Revisions of one execution (see :func:`parse_exec_id`) collapse to the
         highest revision (complete payload preferred at equal revision); a base whose winning
-        revision is incomplete is omitted. Does not publish to the fill/fee topics and does not
-        affect live de-duplication.
+        revision is incomplete is omitted. A row with a negative cumQty is dropped. Does not
+        publish to the fill/fee topics and does not affect live de-duplication.
         """
         from ib_async import ExecutionFilter  # noqa: PLC0415 — lazy, ib_async is optional
 
@@ -1335,6 +1366,8 @@ class IbGatewayTransport:
         fills = await self._ib.reqExecutionsAsync(
             ExecutionFilter(clientId=self._spec.client_id, acctCode=self.account or "", time=stamp)
         )
+        # A row with a negative cumQty is corrupt: dropped before it is observed or returned.
+        fills = [f for f in fills if not _has_negative_cum_qty(f)]
         for fill in fills:
             self._observe_cum_qty(fill)
         # Order by broker execution time, then receipt time (``fill.time``), then arrival. A cached
@@ -2120,7 +2153,11 @@ class IbGatewayTransport:
 
         def _dispatch_trades(t: Ticker) -> None:
             # ib_async appends each batch to ticker.tickByTicks, then fires updateEvent.
+            # Same rule as the subscribe_trades mixin: a tick with an unset or NaN price or an
+            # unset, NaN or negative size is skipped, so subscribers never see IB's sentinels.
             for tick in list(t.tickByTicks):
+                if _tick_has_unset_number(tick):
+                    continue
                 self._event_bus.publish(event_key, tick)
 
         active = _ActiveSubscription(

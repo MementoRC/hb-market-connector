@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -345,8 +346,19 @@ def _is_no_last_trade(tick: Any, contract: Any, close: Any) -> bool:
         return False
     if getattr(contract, "secType", None) not in {"IND", ""}:
         return True
-    close_value = decimal_or_none(close) if isinstance(close, int | float | Decimal) else None
-    return close_value is not None and close_value > 0
+    return _is_positive_ib_price(close)
+
+
+def _is_positive_ib_price(value: Any) -> bool:
+    """``IBDefaults.isPrice(value) and value > 0`` (ib_async objects.py ~1001).
+
+    isPrice is an instance method of a configurable IBDefaults, and ib_async is an optional
+    import here, so its rule is mirrored: a finite int or float (not bool, Decimal, None,
+    NaN or inf) that is not -1.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return math.isfinite(value) and value != -1 and value > 0
 
 
 def _has_negative_cum_qty(fill: Any) -> bool:
@@ -1344,8 +1356,11 @@ class IbGatewayTransport:
                 continue
             if row.currency.upper() == wanted and row.tag in ("AvailableFunds", "TotalCashValue"):
                 by_tag[row.tag] = row.value
-        value = decimal_from_str_or_none(by_tag.get("AvailableFunds", by_tag.get("TotalCashValue")))
-        return value if value is not None else Decimal("0")
+        for tag in ("AvailableFunds", "TotalCashValue"):
+            value = decimal_from_str_or_none(by_tag.get(tag))
+            if value is not None:
+                return value
+        return Decimal("0")
 
     async def get_account_summary(self, currency: str | None = None) -> IbAccountSummary:
         """Return NetLiquidation, GrossPositionValue and TotalCashValue in *currency*.
@@ -2176,14 +2191,22 @@ class IbGatewayTransport:
         def _dispatch_depth(book: DepthBook) -> None:
             self._event_bus.publish(event_key, book)
 
+        last_close: list[Any] = [_ABSENT]  # ticker.close as of the previous update
+
         def _dispatch_trades(t: Ticker) -> None:
             # ib_async appends each batch to ticker.tickByTicks, then fires updateEvent.
             # A tick with an unset, NaN or None price or size, or a negative size, is skipped,
             # as is ib_async's no-last-trade marker exactly as wrapper._isNoLastTrade defines
             # it (price -1, size 0, with the secType/close condition). Zero-size ticks with a
             # real price (e.g. index values) pass.
+            # The wrapper judges each tick against ticker.close as it was when the tick was
+            # received (wrapper.py tickByTickAllLast ~1957 and _isNoLastTrade ~1844), and
+            # already replaces a marker with an empty price. The close seen by a batch's ticks
+            # is therefore the one known BEFORE this update, not the batch's final close.
             tick_contract = getattr(t, "contract", None) or contract
-            close = getattr(t, "close", None)
+            current_close = getattr(t, "close", None)
+            close = current_close if last_close[0] is _ABSENT else last_close[0]
+            last_close[0] = current_close
             for tick in list(t.tickByTicks):
                 if _tick_has_unset_number(tick) or _is_no_last_trade(tick, tick_contract, close):
                     continue

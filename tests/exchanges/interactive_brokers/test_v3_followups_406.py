@@ -91,19 +91,17 @@ def _number_is_unset(value: Any) -> bool:
     return value is not None and _ib_numbers.is_unset(value)
 
 
-async def _direct_trade_ticks(*ticks: SimpleNamespace) -> list[Any]:
+async def _direct_trade_ticks(*ticks: SimpleNamespace, sec_type: str = "STK") -> list[Any]:
     """Subscribe to "trades" on the transport itself and push *ticks* as one update."""
     from ib_async import Contract  # noqa: PLC0415
 
     transport, ib = _make()
     await transport.connect()
     received: list[Any] = []
-    handle = transport.subscribe(
-        "trades",
-        Contract(conId=265598, symbol="AAPL", secType="STK", exchange="SMART"),
-        received.append,
-    )
+    contract = Contract(conId=265598, symbol="AAPL", secType=sec_type, exchange="SMART")
+    handle = transport.subscribe("trades", contract, received.append)
     ticker = ib._tick_ticker  # noqa: SLF001
+    ticker.contract = contract
     ticker.tickByTicks = list(ticks)
     ticker.updateEvent(ticker)
     handle.close()
@@ -134,6 +132,29 @@ async def test_direct_trade_subscriber_never_receives_the_no_last_trade_marker()
 
     assert [(Decimal(str(t.price)), Decimal(str(t.size))) for t in received] == [
         (Decimal("150.5"), Decimal(10))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sec_type", "price", "size"),
+    [
+        pytest.param("IND", 123.0, 0.0, id="ind-index-value"),
+        pytest.param("STK", 50.0, 0.0, id="stk-zero-size-real-price"),
+        pytest.param("STK", -2.0, 0.0, id="stk-negative-price-not-marker"),
+        pytest.param("IND", -1.0, 0.0, id="ind-minus-one-no-close"),
+    ],
+)
+async def test_direct_trade_subscriber_receives_zero_size_ticks_that_are_not_the_marker(
+    sec_type: str, price: float, size: float
+) -> None:
+    """ib_async wrapper.py ``_isNoLastTrade`` (~1828): a tick is the marker only when
+    price == -1 and size == 0, and then (a) for any secType outside {"IND", ""} always, or
+    (b) for IND/unknown only once a close above 0 is known. A tick-by-tick subscription has
+    no close, so IND (-1, 0) is delivered. Any other zero-size tick is a real tick."""
+    received = await _direct_trade_ticks(_tick(price, size), sec_type=sec_type)
+
+    assert [(Decimal(str(t.price)), Decimal(str(t.size))) for t in received] == [
+        (Decimal(str(price)), Decimal(str(size)))
     ]
 
 
@@ -203,19 +224,20 @@ async def test_negative_cum_qty_then_valid_row_with_the_same_exec_id_is_accepted
     ib.execDetailsEvent(None, make_fill(LIVE_ID, cum_qty=-5))
     ib.execDetailsEvent(None, make_fill(LIVE_ID, cum_qty=10))
 
-    assert [f.exec_id for f in fills] == [LIVE_ID]
+    assert [(f.exec_id, f.cum_qty) for f in fills] == [(LIVE_ID, Decimal(10))]
     assert transport.observed_cum_qty(PERM_ID, None) == Decimal(10)
 
 
-async def test_get_fills_returns_the_valid_row_after_a_negative_one_for_the_same_exec_id() -> None:
-    transport, ib = _make()
-    await transport.connect()
-    ib.execDetailsEvent(None, make_fill(LIVE_ID, cum_qty=-5))
-    ib.executions_result = [make_fill(LIVE_ID, cum_qty=10)]
+@pytest.mark.parametrize("invalid_first", [True, False], ids=["invalid-first", "valid-first"])
+async def test_get_fills_returns_the_valid_row_when_a_negative_one_shares_its_exec_id(
+    invalid_first: bool,
+) -> None:
+    bad = make_fill(LIVE_ID, cum_qty=-5)
+    good = make_fill(LIVE_ID, cum_qty=10)
 
-    result = await transport.get_fills(FILL_DAY)
+    fills = await _fill_rows(*([bad, good] if invalid_first else [good, bad]))
 
-    assert [fill.exec_id for fill, _fee in result] == [LIVE_ID]
+    assert [(f.exec_id, f.cum_qty) for f in fills] == [(LIVE_ID, Decimal(10))]
 
 
 @pytest.mark.parametrize("invalid_first", [True, False], ids=["invalid-first", "valid-first"])

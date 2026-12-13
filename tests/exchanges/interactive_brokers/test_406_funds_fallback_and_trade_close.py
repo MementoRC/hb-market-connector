@@ -429,11 +429,11 @@ async def test_resubscribe_after_a_full_reconnect_also_starts_without_a_close() 
 # --------------------------------------------------------------------------- hook state
 
 
-def _l1_marker(stream: _Stream) -> None:
-    """One L1 last-price tick (tickType 4) carrying IB's no-last-trade marker (-1, 0)."""
+def _l1_marker(stream: _Stream, price: float = -1.0, size: float = 0.0) -> None:
+    """One L1 last-price tick (tickType 4); by default IB's no-last-trade marker (-1, 0)."""
     wrapper = stream.ib.wrapper
     wrapper.tcpDataArrived()
-    wrapper.priceSizeTick(stream.ib.tick_req_id, 4, -1.0, 0.0)
+    wrapper.priceSizeTick(stream.ib.tick_req_id, 4, price, size)
     wrapper.tcpDataProcessed()
 
 
@@ -451,11 +451,14 @@ async def test_repeated_l1_markers_do_not_accumulate_references_to_the_ticker() 
     assert sys.getrefcount(ticker) == baseline
 
 
-async def _refs_to_a_ticker_after_reset(markers: int) -> int:
-    """References still held to a ticker after a wrapper reset and a fresh subscription."""
+async def _refs_to_a_ticker_after_reset(*, markers: bool) -> int:
+    """References still held to a ticker after a wrapper reset and a fresh subscription.
+
+    Both runs send the same L1 traffic (same updates, same tcpDataProcessed cycles, so the
+    same refs held by ib_async/eventkit); only whether the ticks are markers differs."""
     stream = await _open(sec_type="STK")
-    for _ in range(markers):
-        _l1_marker(stream)
+    for _ in range(10):
+        _l1_marker(stream, *((-1.0, 0.0) if markers else (100.0, 1.0)))
     old = stream.ticker
 
     stream.ib.drop_connection()  # connectionClosed(): the wrapper and registry reset
@@ -466,10 +469,10 @@ async def _refs_to_a_ticker_after_reset(markers: int) -> int:
 
 
 async def test_a_wrapper_reset_leaves_no_extra_references_to_the_old_ticker() -> None:
-    """Compared with a stream that never saw an L1 marker, the old ticker is held no longer."""
-    control = await _refs_to_a_ticker_after_reset(0)
+    """Compared with the same traffic of non-marker ticks, the old ticker is held no longer."""
+    control = await _refs_to_a_ticker_after_reset(markers=False)
 
-    assert await _refs_to_a_ticker_after_reset(10) == control
+    assert await _refs_to_a_ticker_after_reset(markers=True) == control
 
 
 # --------------------------------------------------------------------------- shared ticks

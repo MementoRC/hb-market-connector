@@ -402,13 +402,16 @@ def test_unset_min_tick_sentinel_is_treated_as_unset() -> None:
 
 @pytest.mark.parametrize("value", ["", "abc", repr(UNSET_DOUBLE)])
 async def test_get_balance_with_unparseable_value_falls_back_to_zero(value: str) -> None:
+    # #406 M5 intentionally changed this: an unparseable AvailableFunds now falls back to the
+    # same currency's TotalCashValue instead of 0 (0 only when that is unparseable too).
     transport, ib = _make()
     await transport.connect()
     ib.account_value_rows = [
-        SimpleNamespace(account=ACCT, currency="USD", tag="AvailableFunds", value=value)
+        SimpleNamespace(account=ACCT, currency="USD", tag="AvailableFunds", value=value),
+        SimpleNamespace(account=ACCT, currency="USD", tag="TotalCashValue", value="1500.25"),
     ]
 
-    assert await transport.get_balance("USD") == Decimal(0)
+    assert await transport.get_balance("USD") == Decimal("1500.25")
 
 
 # --------------------------------------------------------------------------- B13

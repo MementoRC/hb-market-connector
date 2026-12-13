@@ -315,23 +315,38 @@ _ABSENT: Any = object()
 
 
 def _tick_has_unset_number(tick: Any) -> bool:
-    """True when a trade tick's price or size is unset, NaN, None, or the size is negative or 0.
+    """True when a trade tick's price or size is unset, NaN, None, or the size is negative.
 
     Applies the subscribe_trades mixin's own rule (``decimal_or_none`` for the price,
-    ``size_or_none`` for the size), plus a zero size: that covers ib_async's no-last-trade
-    marker (price -1, size 0; wrapper ``_isNoLastTrade``). Negative prices are NOT rejected
-    (negative-price futures and spreads are legitimate). A field that is absent or not a
-    plain number (an opaque test double) is not judged, so such ticks pass through.
+    ``size_or_none`` for the size). A zero size and negative prices are NOT rejected here
+    (see ``_is_no_last_trade``). A field that is absent or not a plain number (an opaque
+    test double) is not judged, so such ticks pass through.
     """
     for name, convert in (("price", decimal_or_none), ("size", size_or_none)):
         value = getattr(tick, name, _ABSENT)
         plain = value is None or isinstance(value, int | float | Decimal)
-        if not plain:
-            continue
-        converted = convert(value)
-        if converted is None or (name == "size" and converted == 0):
+        if plain and convert(value) is None:
             return True
     return False
+
+
+def _is_no_last_trade(tick: Any, contract: Any, close: Any) -> bool:
+    """Mirror of ib_async ``wrapper._isNoLastTrade`` (~1828-1845).
+
+    A tick is IBKR's no-last-trade marker only when price == -1 and size == 0, and then
+    either the contract's secType is not in {"IND", ""}, or a real close above 0 is known.
+    Anything else (zero-size index values, zero-size ticks with a real price, negative
+    prices) is a real tick. ``close`` is read defensively: absent, NaN or unset is no close.
+    """
+    price, size = getattr(tick, "price", None), getattr(tick, "size", None)
+    if not (isinstance(price, int | float | Decimal) and isinstance(size, int | float | Decimal)):
+        return False
+    if price != -1 or size != 0:
+        return False
+    if getattr(contract, "secType", None) not in {"IND", ""}:
+        return True
+    close_value = decimal_or_none(close) if isinstance(close, int | float | Decimal) else None
+    return close_value is not None and close_value > 0
 
 
 def _has_negative_cum_qty(fill: Any) -> bool:
@@ -2163,11 +2178,14 @@ class IbGatewayTransport:
 
         def _dispatch_trades(t: Ticker) -> None:
             # ib_async appends each batch to ticker.tickByTicks, then fires updateEvent.
-            # Same rule as the subscribe_trades mixin: a tick with an unset or NaN price or an
-            # unset, NaN, negative or zero size is skipped, so subscribers never see IB's
-            # sentinels (including the no-last-trade marker, price -1 / size 0).
+            # A tick with an unset, NaN or None price or size, or a negative size, is skipped,
+            # as is ib_async's no-last-trade marker exactly as wrapper._isNoLastTrade defines
+            # it (price -1, size 0, with the secType/close condition). Zero-size ticks with a
+            # real price (e.g. index values) pass.
+            tick_contract = getattr(t, "contract", None) or contract
+            close = getattr(t, "close", None)
             for tick in list(t.tickByTicks):
-                if _tick_has_unset_number(tick):
+                if _tick_has_unset_number(tick) or _is_no_last_trade(tick, tick_contract, close):
                     continue
                 self._event_bus.publish(event_key, tick)
 

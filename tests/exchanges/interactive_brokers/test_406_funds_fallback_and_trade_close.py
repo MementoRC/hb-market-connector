@@ -210,7 +210,7 @@ class _WireIb(MockIb):
         ticker) and then ``reset()``s the wrapper and its registry."""
         self.wrapper.connectionClosed()
 
-    def cancelTickByTickData(self, contract: Any, tickType: str) -> None:  # noqa: N802
+    def cancelTickByTickData(self, contract: Any, tickType: str) -> None:  # noqa: N802, N803
         """Mirror of ib_async.IB.cancelTickByTickData: closing the last stream ends the ticker."""
         self._cancel_tick_by_tick_calls.append((contract, tickType))
         sub = self.wrapper.subscriptions.find_market_data_for_contract(contract, tickType)
@@ -434,7 +434,7 @@ async def test_index_minus_one_tick_after_an_unset_double_close_is_what_the_wrap
     assert stream.delivered == [2]
 
 
-async def test_index_minus_one_tick_before_an_unset_double_close_in_the_batch_is_delivered() -> None:
+async def test_index_minus_one_tick_before_an_unset_double_close_is_delivered() -> None:
     """The tick is received before the close (even an unset one): real, per the wrapper."""
     stream = await _open()
 

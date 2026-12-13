@@ -376,8 +376,9 @@ def print_summary(
     f_targets = tagged(fills, m.fill_perm, m.fill_ref)
     q1_live = bool(execs) and all(e.orderRef == ref for e in execs)
     q1_req = any(m.fill_ref(f) for f in same_fills)
+    # Unset sentinels and NaN are not quantities: _dec maps them to None, so max() never sees them.
     max_cum = max(
-        (f.execution.cumQty for f, _ in f_targets if f.execution.cumQty is not None),
+        (c for f, _ in f_targets if (c := _dec(f.execution.cumQty)) is not None),
         default=None,
     )
 
@@ -577,7 +578,8 @@ async def lookback_table(ib: Any, args: argparse.Namespace) -> list[dict[str, ob
     """Look-back depth: completed orders by apiOnly and executions by ExecutionFilter.time.
 
     Completed orders carry no broker timestamp in ib_async (Trade.log is local and empty for
-    them), so only their count is reported; ages are reported for executions (Fill.time).
+    them), so only their count is reported; ages are reported for executions (Execution.time,
+    else Fill.time).
     """
     now = datetime.now(UTC)
     rows: list[dict[str, object]] = []
@@ -589,8 +591,18 @@ async def lookback_table(ib: Any, args: argparse.Namespace) -> list[dict[str, ob
         mark = len(TIMED_OUT)
         fills = await fetch_executions(ib, time_str)
         timed_out = _exec_label(time_str) in TIMED_OUT[mark:]
-        # Ages use Fill.time; an unset or epoch time is not a dated execution.
-        stamps = [s for f in fills if (s := effective_fill_time(None, f.time)) is not None]
+        # Ages use the broker execution time (Execution.time), falling back to Fill.time (receipt
+        # time); an unset or epoch time is not a dated execution.
+        stamps = [
+            s
+            for f in fills
+            if (
+                s := effective_fill_time(
+                    getattr(getattr(f, "execution", None), "time", None), f.time
+                )
+            )
+            is not None
+        ]
         rows.append(_age_row(f"exec time={label}", stamps, now, len(fills), timed_out))
     return rows
 

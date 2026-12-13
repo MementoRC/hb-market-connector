@@ -178,6 +178,10 @@ class MarketDataMixin:
             if ts is None:
                 logger.warning("Skipping IB bar with unparseable date: %r", bar.date)
                 continue
+            if ts == 0:
+                # IB's epoch (1970-01-01) is its "no date" placeholder: never publish it.
+                logger.debug("Skipping IB bar dated at the epoch")
+                continue
             # An unset or NaN OHLC field skips that bar only; the rest are kept.
             open_, high, low, close = (
                 decimal_or_none(v) for v in (bar.open, bar.high, bar.low, bar.close)

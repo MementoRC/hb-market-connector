@@ -311,6 +311,53 @@ class IbAccountSummary:
     total_cash_value: Decimal | None
 
 
+_ABSENT: Any = object()
+
+
+def _tick_has_unset_number(tick: Any) -> bool:
+    """True when a trade tick's price or size is unset, NaN, None, or the size is negative.
+
+    Applies the subscribe_trades mixin's own rule (``decimal_or_none`` for the price,
+    ``size_or_none`` for the size). A zero size and negative prices are NOT rejected here
+    (see ``_is_no_last_trade``). A field that is absent or not a plain number (an opaque
+    test double) is not judged, so such ticks pass through.
+    """
+    for name, convert in (("price", decimal_or_none), ("size", size_or_none)):
+        value = getattr(tick, name, _ABSENT)
+        plain = value is None or isinstance(value, int | float | Decimal)
+        if plain and convert(value) is None:
+            return True
+    return False
+
+
+def _is_no_last_trade(tick: Any, contract: Any, close: Any) -> bool:
+    """Mirror of ib_async ``wrapper._isNoLastTrade`` (~1828-1845).
+
+    A tick is IBKR's no-last-trade marker only when price == -1 and size == 0, and then
+    either the contract's secType is not in {"IND", ""}, or a real close above 0 is known.
+    Anything else (zero-size index values, zero-size ticks with a real price, negative
+    prices) is a real tick. ``close`` is read defensively: absent, NaN or unset is no close.
+    """
+    price, size = getattr(tick, "price", None), getattr(tick, "size", None)
+    if not (isinstance(price, int | float | Decimal) and isinstance(size, int | float | Decimal)):
+        return False
+    if price != -1 or size != 0:
+        return False
+    if getattr(contract, "secType", None) not in {"IND", ""}:
+        return True
+    close_value = decimal_or_none(close) if isinstance(close, int | float | Decimal) else None
+    return close_value is not None and close_value > 0
+
+
+def _has_negative_cum_qty(fill: Any) -> bool:
+    """True when the execution carries a negative ``cumQty`` (a corrupt row, #406).
+
+    An unset cumQty is not negative; it is handled by the incomplete-row path.
+    """
+    cum = decimal_or_none(getattr(fill.execution, "cumQty", None))
+    return cum is not None and cum < 0
+
+
 def _fill_event(fill: Any, *, is_correction: bool, reconciled: bool) -> FillEvent:
     """Convert an ib_async Fill into a FillEvent (shared by the live path and get_fills)."""
     from market_connector.orders import TradeType  # noqa: PLC0415
@@ -1064,8 +1111,12 @@ class IbGatewayTransport:
         IB re-sends executions. Grouping and revisions come from :func:`parse_exec_id`:
         an equal revision is a duplicate, a lower one is stale, a higher one is a
         correction published with ``is_correction=True``. A non-numeric suffix is its
-        own group, so distinct ids never collapse into one.
+        own group, so distinct ids never collapse into one. An execution with a negative
+        cumQty is dropped before it is observed or marked seen.
         """
+        if _has_negative_cum_qty(fill):
+            logger.warning("dropping execution %s with negative cumQty", fill.execution.execId)
+            return False
         self._observe_cum_qty(fill)
         exec_id: str = fill.execution.execId
         base, revision = parse_exec_id(exec_id)
@@ -1088,9 +1139,12 @@ class IbGatewayTransport:
         return True
 
     def _ingest_fee(self, fill: Any, report: Any, *, reconciled: bool) -> bool:
-        """Publish the fee in *report* unless its execId is empty, unset or already seen."""
+        """Publish the fee in *report* unless its execId is empty, unset or already seen.
+
+        The fee of a fill dropped as invalid (negative cumQty) is not published.
+        """
         exec_id: str = report.execId
-        if not exec_id or exec_id in self._seen_fees:
+        if not exec_id or exec_id in self._seen_fees or _has_negative_cum_qty(fill):
             return False
         event = _fee_event(fill, report, reconciled=reconciled)
         if event is None:
@@ -1323,8 +1377,8 @@ class IbGatewayTransport:
         when the fill's commission report has not arrived yet or carries no
         commission. Revisions of one execution (see :func:`parse_exec_id`) collapse to the
         highest revision (complete payload preferred at equal revision); a base whose winning
-        revision is incomplete is omitted. Does not publish to the fill/fee topics and does not
-        affect live de-duplication.
+        revision is incomplete or has a negative cumQty (invalid) is omitted. Does not
+        publish to the fill/fee topics and does not affect live de-duplication.
         """
         from ib_async import ExecutionFilter  # noqa: PLC0415 — lazy, ib_async is optional
 
@@ -1335,15 +1389,17 @@ class IbGatewayTransport:
         fills = await self._ib.reqExecutionsAsync(
             ExecutionFilter(clientId=self._spec.client_id, acctCode=self.account or "", time=stamp)
         )
+        # A negative-cumQty row is corrupt: never observed; invalid in the dedup below.
         for fill in fills:
-            self._observe_cum_qty(fill)
+            if not _has_negative_cum_qty(fill):
+                self._observe_cum_qty(fill)
         # Order by broker execution time, then receipt time (``fill.time``), then arrival. A cached
         # live fill's receipt time is local and must not order it ahead of earlier executions. A
         # time that is unset or the IB epoch is unknown and sorts after every dated execution.
         # One fill per execution base id, decided revision-first across ALL rows: the highest
         # revision wins; at an equal revision the complete payload is preferred. If the winning
-        # revision is incomplete the base is omitted entirely (a superseded revision is never
-        # used as a fallback).
+        # revision is invalid (incomplete or negative cumQty) the base is omitted entirely (a
+        # superseded revision is never used as a fallback).
         best: dict[
             str,
             tuple[int, tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None] | None],
@@ -1353,9 +1409,11 @@ class IbGatewayTransport:
             base, revision = parse_exec_id(fill.execution.execId)
             row: tuple[datetime | None, datetime, int, FillEvent, FeeEvent | None] | None
             try:
+                if _has_negative_cum_qty(fill):
+                    raise ValueError("negative cumQty")  # noqa: TRY301
                 event = _fill_event(fill, is_correction=False, reconciled=False)
             except ValueError:
-                logger.warning("incomplete execution %s", fill.execution.execId)
+                logger.warning("invalid execution %s", fill.execution.execId)
                 row = None
             else:
                 fee = _fee_event(fill, _fill_report(fill), reconciled=False)
@@ -2120,7 +2178,15 @@ class IbGatewayTransport:
 
         def _dispatch_trades(t: Ticker) -> None:
             # ib_async appends each batch to ticker.tickByTicks, then fires updateEvent.
+            # A tick with an unset, NaN or None price or size, or a negative size, is skipped,
+            # as is ib_async's no-last-trade marker exactly as wrapper._isNoLastTrade defines
+            # it (price -1, size 0, with the secType/close condition). Zero-size ticks with a
+            # real price (e.g. index values) pass.
+            tick_contract = getattr(t, "contract", None) or contract
+            close = getattr(t, "close", None)
             for tick in list(t.tickByTicks):
+                if _tick_has_unset_number(tick) or _is_no_last_trade(tick, tick_contract, close):
+                    continue
                 self._event_bus.publish(event_key, tick)
 
         active = _ActiveSubscription(

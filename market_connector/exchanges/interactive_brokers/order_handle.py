@@ -149,8 +149,11 @@ class OrderHandle:
         # promote to PARTIALLY_FILLED if fills present but base state is SUBMITTED
         if base_state is IBOrderState.SUBMITTED and filled > 0:
             base_state = IBOrderState.PARTIALLY_FILLED
-        # An unset or NaN average price reads as None; so does a zero (no fills yet).
-        avg_fill_price = decimal_or_none(trade.orderStatus.avgFillPrice) or None
+        # An unset or NaN average price reads as None. A zero is None with nothing filled (IB's
+        # pre-fill 0.0) but a real Decimal(0) once something has filled.
+        avg_fill_price = decimal_or_none(trade.orderStatus.avgFillPrice)
+        if avg_fill_price == 0 and filled == 0:
+            avg_fill_price = None
         client_id = trade.order.clientId
         return cls(
             order_id=trade.order.permId if trade.order.permId else trade.order.orderId,

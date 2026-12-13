@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import math
 import uuid
 from collections import OrderedDict
@@ -331,34 +332,40 @@ def _tick_has_unset_number(tick: Any) -> bool:
     return False
 
 
-def _is_no_last_trade(tick: Any, contract: Any, close: Any) -> bool:
-    """Mirror of ib_async ``wrapper._isNoLastTrade`` (~1828-1845).
+def _install_no_last_trade_hook(wrapper: Any) -> None:
+    """Make ib_async's per-tick no-last-trade decision visible to the trade dispatcher.
 
-    A tick is IBKR's no-last-trade marker only when price == -1 and size == 0, and then
-    either the contract's secType is not in {"IND", ""}, or a real close above 0 is known.
-    Anything else (zero-size index values, zero-size ticks with a real price, negative
-    prices) is a real tick. ``close`` is read defensively: absent, NaN or unset is no close.
+    ``Wrapper.tickByTickAllLast`` judges each tick against ``ticker.close`` AT RECEIPT
+    (``_isNoLastTrade``) and stores a marker as ``defaults.emptyPrice`` / ``emptySize``
+    (-1 / 0), value-identical to a real index (-1, 0) tick. This hook re-marks exactly
+    those ticks with NaN price and size, which ``_tick_has_unset_number`` drops, so the
+    dispatcher never has to re-derive the wrapper's decision. Idempotent; a wrapper
+    without these members is left alone.
     """
-    price, size = getattr(tick, "price", None), getattr(tick, "size", None)
-    if not (isinstance(price, int | float | Decimal) and isinstance(size, int | float | Decimal)):
-        return False
-    if price != -1 or size != 0:
-        return False
-    if getattr(contract, "secType", None) not in {"IND", ""}:
-        return True
-    return _is_positive_ib_price(close)
+    judge = getattr(wrapper, "_isNoLastTrade", None)
+    on_tick = getattr(wrapper, "tickByTickAllLast", None)
+    if judge is None or on_tick is None or getattr(wrapper, "_hb_no_last_trade_hook", False):
+        return
+    marked: list[Any] = []
 
+    def _judge(ticker: Any, price: float, size: float) -> bool:
+        verdict = bool(judge(ticker, price, size))
+        if verdict:
+            marked.append(ticker)
+        return verdict
 
-def _is_positive_ib_price(value: Any) -> bool:
-    """``IBDefaults.isPrice(value) and value > 0`` (ib_async objects.py ~1001).
+    def _tick_by_tick_all_last(*args: Any, **kwargs: Any) -> None:
+        marked.clear()
+        on_tick(*args, **kwargs)
+        if not marked:
+            return
+        ticks = marked[0].tickByTicks
+        if ticks:
+            ticks[-1] = dataclasses.replace(ticks[-1], price=math.nan, size=math.nan)
 
-    isPrice is an instance method of a configurable IBDefaults, and ib_async is an optional
-    import here, so its rule is mirrored: a finite int or float (not bool, Decimal, None,
-    NaN or inf) that is not -1.
-    """
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return False
-    return math.isfinite(value) and value != -1 and value > 0
+    wrapper._isNoLastTrade = _judge  # noqa: SLF001
+    wrapper.tickByTickAllLast = _tick_by_tick_all_last
+    wrapper._hb_no_last_trade_hook = True  # noqa: SLF001
 
 
 def _has_negative_cum_qty(fill: Any) -> bool:
@@ -767,6 +774,9 @@ class IbGatewayTransport:
             )
         self._spec = spec
         self._ib = IB()
+        # Only an IB whose ``wrapper`` exposes ib_async's per-tick no-last-trade decision is
+        # hooked; the transport always builds its own IB, so this covers every real path.
+        _install_no_last_trade_hook(getattr(self._ib, "wrapper", None))
         # Resolved on connect: the configured account, else the single managed one.
         self._account: str | None = spec.account_id
         # Negotiated at every (re)connect; kept across disconnects.
@@ -1353,6 +1363,8 @@ class IbGatewayTransport:
         by_tag: dict[str, str] = {}
         for row in rows:
             if self.account is not None and row.account != self.account:
+                continue
+            if getattr(row, "modelCode", ""):
                 continue
             if row.currency.upper() == wanted and row.tag in ("AvailableFunds", "TotalCashValue"):
                 by_tag[row.tag] = row.value
@@ -2191,24 +2203,23 @@ class IbGatewayTransport:
         def _dispatch_depth(book: DepthBook) -> None:
             self._event_bus.publish(event_key, book)
 
-        last_close: list[Any] = [_ABSENT]  # ticker.close as of the previous update
-
         def _dispatch_trades(t: Ticker) -> None:
             # ib_async appends each batch to ticker.tickByTicks, then fires updateEvent.
-            # A tick with an unset, NaN or None price or size, or a negative size, is skipped,
-            # as is ib_async's no-last-trade marker exactly as wrapper._isNoLastTrade defines
-            # it (price -1, size 0, with the secType/close condition). Zero-size ticks with a
-            # real price (e.g. index values) pass.
-            # The wrapper judges each tick against ticker.close as it was when the tick was
-            # received (wrapper.py tickByTickAllLast ~1957 and _isNoLastTrade ~1844), and
-            # already replaces a marker with an empty price. The close seen by a batch's ticks
-            # is therefore the one known BEFORE this update, not the batch's final close.
+            # A tick with an unset, NaN or None price or size, or a negative size, is skipped.
+            # ib_async's no-last-trade markers arrive as NaN (see _install_no_last_trade_hook),
+            # so exactly the ticks the wrapper treats as real are published. Zero-size ticks
+            # with a real price (e.g. index values) pass.
+            # A tradable contract's (-1, 0) tick is always the marker (no close needed to
+            # tell), which also covers a ticker whose wrapper is not hooked.
             tick_contract = getattr(t, "contract", None) or contract
-            current_close = getattr(t, "close", None)
-            close = current_close if last_close[0] is _ABSENT else last_close[0]
-            last_close[0] = current_close
+            tradable = getattr(tick_contract, "secType", None) not in {"IND", ""}
             for tick in list(t.tickByTicks):
-                if _tick_has_unset_number(tick) or _is_no_last_trade(tick, tick_contract, close):
+                if _tick_has_unset_number(tick):
+                    continue
+                if tradable and (getattr(tick, "price", None), getattr(tick, "size", None)) == (
+                    -1,
+                    0,
+                ):
                     continue
                 self._event_bus.publish(event_key, tick)
 

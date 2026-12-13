@@ -25,7 +25,7 @@ import pytest
 from market_connector.exchanges.interactive_brokers import _ib_numbers
 from market_connector.exchanges.interactive_brokers.order_handle import OrderHandle
 
-from ._doubles import make_fill
+from ._doubles import make_commission_report, make_fill
 from .test_market_data_mixin import ConcreteMarketDataHost, FakeResolver, FakeTransport
 from .test_v3_boundary_404_r6 import (
     FILL_DAY,
@@ -126,6 +126,17 @@ async def test_direct_trade_subscriber_never_receives_an_unset_price_or_size(
     assert not [t for t in received if _number_is_unset(t.price) or _number_is_unset(t.size)]
 
 
+async def test_direct_trade_subscriber_never_receives_the_no_last_trade_marker() -> None:
+    """ib_async wrapper.py ``_isNoLastTrade`` (~1828): IBKR's marker for no last trade is a
+    price of -1 with a size of 0 (a tick-by-tick AllLast tick, ``tickByTickAllLast`` ~1934).
+    It is a finite pair, so the unset checks alone do not catch it."""
+    received = await _direct_trade_ticks(_tick(-1.0, 0.0), _tick(150.5, 10.0))
+
+    assert [(Decimal(str(t.price)), Decimal(str(t.size))) for t in received] == [
+        (Decimal("150.5"), Decimal(10))
+    ]
+
+
 async def test_direct_trade_subscriber_still_receives_a_valid_tick() -> None:
     """Guard: normalising unset values must not swallow valid ticks."""
     received = await _direct_trade_ticks(_tick(UNSET_DOUBLE, 10.0), _tick(150.5, 10.0))
@@ -180,6 +191,110 @@ async def test_get_fills_negative_cum_qty_is_not_observed() -> None:
     await transport.get_fills(FILL_DAY)
 
     assert transport.observed_cum_qty(PERM_ID, None) is None
+
+
+async def test_negative_cum_qty_then_valid_row_with_the_same_exec_id_is_accepted() -> None:
+    """Guard/RED probe: a rejected row must not mark its execId seen."""
+    transport, ib = _make()
+    fills: list[Any] = []
+    transport.subscribe_fills(fills.append)
+    await transport.connect()
+
+    ib.execDetailsEvent(None, make_fill(LIVE_ID, cum_qty=-5))
+    ib.execDetailsEvent(None, make_fill(LIVE_ID, cum_qty=10))
+
+    assert [f.exec_id for f in fills] == [LIVE_ID]
+    assert transport.observed_cum_qty(PERM_ID, None) == Decimal(10)
+
+
+async def test_get_fills_returns_the_valid_row_after_a_negative_one_for_the_same_exec_id() -> None:
+    transport, ib = _make()
+    await transport.connect()
+    ib.execDetailsEvent(None, make_fill(LIVE_ID, cum_qty=-5))
+    ib.executions_result = [make_fill(LIVE_ID, cum_qty=10)]
+
+    result = await transport.get_fills(FILL_DAY)
+
+    assert [fill.exec_id for fill, _fee in result] == [LIVE_ID]
+
+
+@pytest.mark.parametrize("invalid_first", [True, False], ids=["invalid-first", "valid-first"])
+async def test_get_fills_omits_a_base_whose_highest_revision_has_negative_cum_qty(
+    invalid_first: bool,
+) -> None:
+    """Revision-first dedup: a negative-cumQty latest revision is invalid, so the base is
+    omitted; the superseded lower revision is never published."""
+    low = make_fill(f"{BASE}.01", cum_qty=10)
+    high = make_fill(f"{BASE}.02", cum_qty=-5)
+    other = make_fill(HIST_ID)
+    rows = [high, low, other] if invalid_first else [low, high, other]
+
+    fills = await _fill_rows(*rows)
+
+    assert [f.exec_id for f in fills] == [HIST_ID]
+
+
+async def test_get_fills_keeps_a_valid_higher_revision_over_a_negative_lower_one() -> None:
+    """Guard: only the highest revision decides; an invalid lower revision is irrelevant."""
+    fills = await _fill_rows(
+        make_fill(f"{BASE}.01", cum_qty=-5), make_fill(f"{BASE}.02", cum_qty=10)
+    )
+
+    assert [f.exec_id for f in fills] == [f"{BASE}.02"]
+
+
+async def test_live_commission_for_a_dropped_negative_cum_qty_fill_is_not_published() -> None:
+    transport, ib = _make()
+    fees: list[Any] = []
+    transport.subscribe_fees(fees.append)
+    await transport.connect()
+    bad = make_fill(LIVE_ID, cum_qty=-5)
+
+    ib.execDetailsEvent(None, bad)
+    ib.commissionReportEvent(None, bad, make_commission_report(LIVE_ID))
+
+    assert fees == []
+
+
+async def test_live_commission_for_a_valid_fill_is_still_published() -> None:
+    """Guard: suppressing dropped-fill fees must not swallow valid ones."""
+    transport, ib = _make()
+    fees: list[Any] = []
+    transport.subscribe_fees(fees.append)
+    await transport.connect()
+    good = make_fill(LIVE_ID, cum_qty=10)
+
+    ib.execDetailsEvent(None, good)
+    ib.commissionReportEvent(None, good, make_commission_report(LIVE_ID))
+
+    assert [f.exec_id for f in fees] == [LIVE_ID]
+
+
+async def test_reconcile_commission_for_a_dropped_negative_cum_qty_fill_is_not_published() -> None:
+    transport, ib = _make()
+    fees: list[Any] = []
+    transport.subscribe_fees(fees.append)
+    await transport.connect()
+    ib.executions_result = [
+        make_fill(LIVE_ID, cum_qty=-5, report=make_commission_report(LIVE_ID)),
+    ]
+
+    await transport._reconcile_executions()  # noqa: SLF001
+
+    assert fees == []
+
+
+async def test_reconcile_commission_for_a_valid_fill_is_still_published() -> None:
+    """Guard: the reconnect path still publishes a valid fill's commission."""
+    transport, ib = _make()
+    fees: list[Any] = []
+    transport.subscribe_fees(fees.append)
+    await transport.connect()
+    ib.executions_result = [make_fill(LIVE_ID, cum_qty=10, report=make_commission_report(LIVE_ID))]
+
+    await transport._reconcile_executions()  # noqa: SLF001
+
+    assert [f.exec_id for f in fees] == [LIVE_ID]
 
 
 # --------------------------------------------------------------------------- L4
@@ -240,11 +355,7 @@ def test_unset_numeric_string_still_reads_as_none(text: str) -> None:
 
 def test_invalid_numeric_string_is_never_a_number() -> None:
     assert _ib_numbers.decimal_from_str_or_none("abc") is None
-    try:
-        parsed = _ib_numbers.decimal_or_none("abc")
-    except (ValueError, ArithmeticError):
-        return
-    assert parsed is None
+    assert _ib_numbers.decimal_or_none("abc") is None
 
 
 # --------------------------------------------------------------------------- L6

@@ -27,6 +27,7 @@ No IB Gateway needed; IB is faked around a real wrapper.
 
 from __future__ import annotations
 
+import gc
 import sys
 from decimal import Decimal
 from types import SimpleNamespace
@@ -400,16 +401,107 @@ async def test_marker_after_resubscribe_is_dropped_once_the_new_close_is_known()
 
 
 async def test_resubscribe_after_a_full_reconnect_also_starts_without_a_close() -> None:
+    """Through the transport's real path: ib_async resets its wrapper (connectionClosed) and
+    fires disconnectedEvent; the supervisor reconnects and re-requests the streams."""
     stream = await _open()
-    stream.batch(("close", 100.0))
+    transport = stream.transport
 
+    async def no_wait(_delay: float) -> None:
+        return None
+
+    transport._sleep = no_wait
+    stream.batch(("close", 100.0))
     old_ticker = stream.ticker
-    stream.ib.drop_connection()  # the old streams no longer exist; the wrapper starts over
-    stream.transport.resubscribe_all(cancel_old=False)
+
+    stream.ib.wrapper.connectionClosed()  # what ib_async does when the socket goes
+    stream.ib.simulate_drop()  # ... then fires disconnectedEvent
+    assert transport._supervisor is not None
+    await transport._supervisor
 
     assert stream.ticker is not old_ticker
+    assert stream.ticker.close is None or stream.ticker.close != 100.0
+    stream.batch(("trade", 1, -1.0, 0.0), ("close", 100.0))  # real: no close known yet
+    stream.batch(("trade", 2, -1.0, 0.0), ("trade", 3, 150.5, 10.0))  # marker: close known
+
+    assert stream.delivered == [1, 3]
+
+
+# --------------------------------------------------------------------------- hook state
+
+
+def _l1_marker(stream: _Stream) -> None:
+    """One L1 last-price tick (tickType 4) carrying IB's no-last-trade marker (-1, 0)."""
+    wrapper = stream.ib.wrapper
+    wrapper.tcpDataArrived()
+    wrapper.priceSizeTick(stream.ib.tick_req_id, 4, -1.0, 0.0)
+    wrapper.tcpDataProcessed()
+
+
+async def test_repeated_l1_markers_do_not_accumulate_references_to_the_ticker() -> None:
+    """Only a tick-by-tick trade used to clear the hook's bookkeeping, so L1 markers on a
+    long-lived ticker piled up. Whatever the transport keeps must stay bounded."""
+    stream = await _open(sec_type="STK")
+    ticker = stream.ticker
+    _l1_marker(stream)
+    baseline = sys.getrefcount(ticker)
+
+    for _ in range(1000):
+        _l1_marker(stream)
+
+    assert sys.getrefcount(ticker) == baseline
+
+
+async def _refs_to_a_ticker_after_reset(markers: int) -> int:
+    """References still held to a ticker after a wrapper reset and a fresh subscription."""
+    stream = await _open(sec_type="STK")
+    for _ in range(markers):
+        _l1_marker(stream)
+    old = stream.ticker
+
+    stream.ib.drop_connection()  # connectionClosed(): the wrapper and registry reset
+    stream.transport.resubscribe_all(cancel_old=False)  # new ticker; the old one is unused
+    gc.collect()
+
+    return sys.getrefcount(old)
+
+
+async def test_a_wrapper_reset_leaves_no_extra_references_to_the_old_ticker() -> None:
+    """Compared with a stream that never saw an L1 marker, the old ticker is held no longer."""
+    control = await _refs_to_a_ticker_after_reset(0)
+
+    assert await _refs_to_a_ticker_after_reset(10) == control
+
+
+# --------------------------------------------------------------------------- shared ticks
+
+
+async def test_other_ticker_consumers_see_the_tick_exactly_as_ib_async_produced_it() -> None:
+    """An independent listener on the same ticker's updateEvent reads ticker.tickByTicks: it
+    must see the marker as (-1, 0), not NaN, while transport subscribers never get it."""
+    stream = await _open(sec_type="STK")
+    seen: list[list[tuple[float, float]]] = []
+
+    def other_consumer(ticker: Any) -> None:
+        seen.append([(t.price, t.size) for t in ticker.tickByTicks])
+
+    stream.ticker.updateEvent += other_consumer
+
+    stream.batch(("trade", 1, -1.0, 0.0), ("trade", 2, 150.5, 10.0))
+
+    assert seen == [[(-1.0, 0.0), (150.5, 10.0)]]
+    assert stream.delivered == [2]
+
+
+async def test_real_index_minus_one_tick_is_unchanged_for_all_consumers() -> None:
+    stream = await _open()
+    seen: list[list[tuple[float, float]]] = []
+    stream.ticker.updateEvent += lambda ticker: seen.append(
+        [(t.price, t.size) for t in ticker.tickByTicks]
+    )
+
     stream.batch(("trade", 1, -1.0, 0.0))
 
+    assert seen == [[(-1.0, 0.0)]]
     assert stream.delivered == [1]
 
 

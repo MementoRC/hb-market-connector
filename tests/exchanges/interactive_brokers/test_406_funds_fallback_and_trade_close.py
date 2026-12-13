@@ -204,6 +204,12 @@ class _WireIb(MockIb):
         self.tick_req_id = req_id
         return ticker
 
+    def drop_connection(self) -> None:
+        """What ib_async does when the socket goes: Client calls ``wrapper.connectionClosed()``
+        (client.py ~327/538), which closes every subscription without a cancel (ending its
+        ticker) and then ``reset()``s the wrapper and its registry."""
+        self.wrapper.connectionClosed()
+
     def cancelTickByTickData(self, contract: Any, tickType: str) -> None:  # noqa: N802
         """Mirror of ib_async.IB.cancelTickByTickData: closing the last stream ends the ticker."""
         self._cancel_tick_by_tick_calls.append((contract, tickType))
@@ -397,7 +403,11 @@ async def test_resubscribe_after_a_full_reconnect_also_starts_without_a_close() 
     stream = await _open()
     stream.batch(("close", 100.0))
 
+    old_ticker = stream.ticker
+    stream.ib.drop_connection()  # the old streams no longer exist; the wrapper starts over
     stream.transport.resubscribe_all(cancel_old=False)
+
+    assert stream.ticker is not old_ticker
     stream.batch(("trade", 1, -1.0, 0.0))
 
     assert stream.delivered == [1]

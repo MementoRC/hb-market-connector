@@ -336,17 +336,19 @@ def _install_no_last_trade_hook(wrapper: Any) -> None:
     ``Wrapper.tickByTickAllLast`` judges each tick against ``ticker.close`` AT RECEIPT
     (``_isNoLastTrade``) and stores a marker as ``defaults.emptyPrice`` / ``emptySize``
     (-1 / 0), value-identical to a real index (-1, 0) tick. This hook records exactly
-    the ``id`` of each such tick-by-tick trade in ``wrapper._hb_no_last_trade_ids`` (plain
-    ints, no object references; nothing of ib_async's is mutated). The set is emptied when
-    the next network batch starts (when ib_async replaces ``tickByTicks``), and on reset or
-    connectionClosed, so it is bounded by one batch. L1 ``_isNoLastTrade`` calls leave no
+    the tick OBJECT of each such tick-by-tick trade, per ticker, in
+    ``wrapper._hb_no_last_trade_markers`` (compared with ``is``, never ``id()``; nothing of
+    ib_async's is mutated). Only dynamically looked-up wrapper members are hooked
+    (tickByTickAllLast, reset, connectionClosed), never callbacks Client caches at
+    construction. The dispatcher consumes a ticker's markers after each update, and
+    unsubscribe, reset and connectionClosed clear them. L1 ``_isNoLastTrade`` calls leave no
     state. Idempotent;
     a wrapper missing these members is left alone with one warning (the stateless rule
     in the dispatcher still applies).
     """
     if wrapper is None or getattr(wrapper, "_hb_no_last_trade_hook", False):
         return
-    names = ("_isNoLastTrade", "tickByTickAllLast", "tcpDataArrived", "reset", "connectionClosed")
+    names = ("_isNoLastTrade", "tickByTickAllLast", "reset", "connectionClosed")
     originals: dict[str, Any] = {name: getattr(wrapper, name, None) for name in names}
     missing = [name for name, fn in originals.items() if fn is None]
     if missing:
@@ -360,7 +362,7 @@ def _install_no_last_trade_hook(wrapper: Any) -> None:
         return
     judge = originals["_isNoLastTrade"]
     on_tick = originals["tickByTickAllLast"]
-    ids: set[int] = set()
+    entries: list[tuple[Any, list[Any]]] = []  # (ticker, its marker tick objects)
     in_trade: list[Any] = []  # one-slot capture, only filled during tickByTickAllLast
 
     def _judge(ticker: Any, price: float, size: float) -> bool:
@@ -375,7 +377,7 @@ def _install_no_last_trade_hook(wrapper: Any) -> None:
             on_tick(*args, **kwargs)
             ticker = in_trade[0]
             if ticker is not None and ticker.tickByTicks:
-                ids.add(id(ticker.tickByTicks[-1]))
+                _capture_marker(entries, ticker)
         finally:
             in_trade.clear()
 
@@ -383,17 +385,48 @@ def _install_no_last_trade_hook(wrapper: Any) -> None:
         original = originals[name]
 
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            ids.clear()
+            entries.clear()
             return original(*args, **kwargs)
 
         return _wrapped
 
     wrapper._isNoLastTrade = _judge  # noqa: SLF001
     wrapper.tickByTickAllLast = _tick_by_tick_all_last
-    for name in ("tcpDataArrived", "reset", "connectionClosed"):
+    for name in ("reset", "connectionClosed"):
         setattr(wrapper, name, _clearing(name))
-    wrapper._hb_no_last_trade_ids = ids  # noqa: SLF001
+    wrapper._hb_no_last_trade_markers = entries  # noqa: SLF001
     wrapper._hb_no_last_trade_hook = True  # noqa: SLF001
+
+
+def _capture_marker(entries: list[tuple[Any, list[Any]]], ticker: Any) -> None:
+    """Remember the newest tick of *ticker* as a no-last-trade marker (the object, not an id).
+
+    Markers of that ticker no longer in its current ``tickByTicks`` are dropped first, so
+    state stays bounded by one batch even if nothing ever consumes it.
+    """
+    current = ticker.tickByTicks
+    for held, markers in entries:
+        if held is ticker:
+            markers[:] = [m for m in markers if any(m is c for c in current)]
+            markers.append(current[-1])
+            return
+    entries.append((ticker, [current[-1]]))
+
+
+def _markers_of(wrapper: Any, ticker: Any) -> list[Any]:
+    """The captured marker tick objects of *ticker* (empty when none or no hook)."""
+    entries: list[tuple[Any, list[Any]]] = getattr(wrapper, "_hb_no_last_trade_markers", [])
+    for held, markers in entries:
+        if held is ticker:
+            return markers
+    return []
+
+
+def _discard_markers(wrapper: Any, ticker: Any) -> None:
+    """Forget every captured marker of *ticker* (end of a dispatch, or unsubscribe)."""
+    entries = getattr(wrapper, "_hb_no_last_trade_markers", None)
+    if entries:
+        entries[:] = [(held, m) for held, m in entries if held is not ticker]
 
 
 def _has_negative_cum_qty(fill: Any) -> bool:
@@ -2241,9 +2274,9 @@ class IbGatewayTransport:
             # tell), which also covers a ticker whose wrapper is not hooked.
             tick_contract = getattr(t, "contract", None) or contract
             tradable = getattr(tick_contract, "secType", None) not in {"IND", ""}
-            marker_ids = getattr(getattr(self._ib, "wrapper", None), "_hb_no_last_trade_ids", ())
+            markers = _markers_of(getattr(self._ib, "wrapper", None), t)
             for tick in list(t.tickByTicks):
-                if id(tick) in marker_ids or _tick_has_unset_number(tick):
+                if any(tick is m for m in markers) or _tick_has_unset_number(tick):
                     continue
                 if tradable and (getattr(tick, "price", None), getattr(tick, "size", None)) == (
                     -1,
@@ -2324,6 +2357,8 @@ class IbGatewayTransport:
         for sub in list(self._subscriptions.values()):
             if sub.channel == "trades" and _stream_key(sub.contract) == key:
                 sub.dispatch(ticker)
+        # Every subscriber has now seen this batch: the captured markers are spent.
+        _discard_markers(getattr(self._ib, "wrapper", None), ticker)
 
     def _request_trades(self, stream: _Stream) -> None:
         """Send the IB tick-by-tick request for a trades *stream*, hook its ticker and reqId."""
@@ -2341,6 +2376,7 @@ class IbGatewayTransport:
     def _unhook_trades(self, stream: _Stream) -> None:
         """Detach the stream's hook and forget its reqId, if hooked."""
         if stream.ticker is not None:
+            _discard_markers(getattr(self._ib, "wrapper", None), stream.ticker)
             stream.ticker.updateEvent -= stream.hook
             stream.ticker = None
         if stream.req_id is not None:

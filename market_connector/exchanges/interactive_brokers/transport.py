@@ -1342,10 +1342,15 @@ class IbGatewayTransport:
         for row in rows:
             if self.account is not None and row.account != self.account:
                 continue
+            if getattr(row, "modelCode", ""):
+                continue
             if row.currency.upper() == wanted and row.tag in ("AvailableFunds", "TotalCashValue"):
                 by_tag[row.tag] = row.value
-        value = decimal_from_str_or_none(by_tag.get("AvailableFunds", by_tag.get("TotalCashValue")))
-        return value if value is not None else Decimal("0")
+        for tag in ("AvailableFunds", "TotalCashValue"):
+            value = decimal_from_str_or_none(by_tag.get(tag))
+            if value is not None:
+                return value
+        return Decimal("0")
 
     async def get_account_summary(self, currency: str | None = None) -> IbAccountSummary:
         """Return NetLiquidation, GrossPositionValue and TotalCashValue in *currency*.

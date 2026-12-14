@@ -27,9 +27,20 @@ class _FakeWrapper:
             raise RuntimeError("boom")
         return self.no_last
 
-    def tickByTickAllLast(self, req_id: int, *args: Any) -> None:  # noqa: N802
-        self.calls.append((req_id, *args))
-        if self._get_ticker(req_id) is not None:
+    def tickByTickAllLast(  # noqa: N802
+        self,
+        reqId: int,  # noqa: N803
+        tickType: int,  # noqa: N803
+        time: int,
+        price: float,
+        size: float,
+        tickAttribLast: Any = None,  # noqa: N803
+        exchange: str = "",
+        specialConditions: str = "",  # noqa: N803
+    ) -> None:
+        args = (tickType, time, price, size, tickAttribLast, exchange, specialConditions)
+        self.calls.append((reqId, *args))
+        if self._get_ticker(reqId) is not None:
             self.ticker.tickByTicks.append(args)
 
 
@@ -62,7 +73,35 @@ def test_records_verdict_per_tick_and_delegates_unchanged() -> None:
     wrapper.tickByTickAllLast(7, *_ARGS)
 
     assert wrapper.calls == [(7, *_ARGS), (7, *_ARGS)]
-    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == [True, False]
+    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {0: True, 1: False}
+
+
+def test_verdict_is_keyed_by_the_real_index_when_other_entries_interleave() -> None:
+    wrapper, store = _setup()
+    wrapper.ticker.tickByTicks.append("midpoint")  # appended by a different callback
+    wrapper.no_last = True
+    wrapper.tickByTickAllLast(7, *_ARGS)
+
+    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {1: True}
+
+
+def test_keyword_call_is_delegated_once_unchanged_and_recorded() -> None:
+    wrapper, store = _setup()
+    wrapper.no_last = True
+
+    wrapper.tickByTickAllLast(reqId=7, tickType=1, time=123, price=-1.0, size=0)
+
+    assert wrapper.calls == [(7, 1, 123, -1.0, 0, None, "", "")]
+    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {0: True}
+
+
+def test_mixed_positional_and_keyword_call_is_recorded() -> None:
+    wrapper, store = _setup()
+
+    wrapper.tickByTickAllLast(7, 1, 123, price=-1.0, size=0)
+
+    assert wrapper.calls == [(7, 1, 123, -1.0, 0, None, "", "")]
+    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {0: False}
 
 
 def test_new_batch_list_resets_verdicts() -> None:
@@ -71,7 +110,7 @@ def test_new_batch_list_resets_verdicts() -> None:
     wrapper.ticker.tickByTicks = []
     wrapper.tickByTickAllLast(7, *_ARGS)
 
-    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == [False]
+    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {0: False}
 
 
 def test_original_called_once_even_if_bookkeeping_raises() -> None:
@@ -81,7 +120,7 @@ def test_original_called_once_even_if_bookkeeping_raises() -> None:
     wrapper.tickByTickAllLast(7, *_ARGS)
 
     assert wrapper.calls == [(7, *_ARGS)]
-    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == []
+    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {}
 
 
 def test_unknown_req_id_records_nothing_and_does_not_crash() -> None:
@@ -90,7 +129,7 @@ def test_unknown_req_id_records_nothing_and_does_not_crash() -> None:
     wrapper.tickByTickAllLast(99, *_ARGS)
 
     assert wrapper.calls == [(99, *_ARGS)]
-    assert store.verdicts_for(99, wrapper.ticker.tickByTicks) == []
+    assert store.verdicts_for(99, wrapper.ticker.tickByTicks) == {}
 
 
 def test_untracked_req_id_records_nothing() -> None:
@@ -99,7 +138,7 @@ def test_untracked_req_id_records_nothing() -> None:
     wrapper.tickByTickAllLast(7, *_ARGS)
 
     assert len(wrapper.calls) == 1
-    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == []
+    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {}
 
 
 def test_discard_forgets_the_entry() -> None:
@@ -108,7 +147,7 @@ def test_discard_forgets_the_entry() -> None:
 
     store.discard(7)
 
-    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == []
+    assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {}
 
 
 async def test_misaligned_verdicts_fall_back_to_the_mirror(
@@ -143,4 +182,4 @@ async def test_misaligned_verdicts_fall_back_to_the_mirror(
         stream.hook(ticker)
 
     assert received == [ticks[1]]
-    assert "misaligned" in caplog.text
+    assert "no recorded trade verdict" in caplog.text

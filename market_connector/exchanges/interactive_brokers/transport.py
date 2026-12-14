@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -349,33 +350,37 @@ def _is_no_last_trade(tick: Any, contract: Any, close: Any) -> bool:
     return close_value is not None and close_value > 0
 
 
-class _TradeVerdicts:
-    """Per-reqId record of ib_async's own no-last-trade verdict for each tick-by-tick tick.
+_NON_TRADE_TICK_TYPES = frozenset({"TickByTickMidPoint", "TickByTickBidAsk"})
 
-    ib_async judges ``_isNoLastTrade`` per tick at ARRIVAL (against ``ticker.close`` then); the
-    verdict list of a reqId stays aligned with the ``ticker.tickByTicks`` list it was built for.
+
+class _TradeVerdicts:
+    """Per-reqId record of ib_async's own no-last-trade verdict for each AllLast tick.
+
+    ib_async judges ``_isNoLastTrade`` per tick at ARRIVAL (against ``ticker.close`` then). Each
+    verdict is keyed by the index at which the tick sits in the ``ticker.tickByTicks`` list it
+    was appended to, so non-AllLast entries in the same list cannot shift the alignment.
     Readers only read; entries are dropped when the stream is unhooked.
     """
 
     def __init__(self, tracked: Callable[[int], bool]) -> None:
         self._tracked = tracked
-        self._entries: dict[int, tuple[list[Any], list[bool]]] = {}
+        self._entries: dict[int, tuple[list[Any], dict[int, bool]]] = {}
 
     def is_tracked(self, req_id: int) -> bool:
         return self._tracked(req_id)
 
-    def begin(self, req_id: int, ticks: list[Any]) -> list[bool]:
-        """Verdict list for *ticks* (the batch list in place right now), reset if it is new."""
+    def begin(self, req_id: int, ticks: list[Any]) -> dict[int, bool]:
+        """Verdicts (index -> is-marker) for *ticks* (the list in place now), reset if new."""
         entry = self._entries.get(req_id)
         if entry is None or entry[0] is not ticks or not ticks:
-            entry = (ticks, [])
+            entry = (ticks, {})
             self._entries[req_id] = entry
         return entry[1]
 
-    def verdicts_for(self, req_id: int | None, ticks: list[Any]) -> list[bool]:
-        """The verdicts recorded for exactly this *ticks* list, else an empty list."""
+    def verdicts_for(self, req_id: int | None, ticks: list[Any]) -> dict[int, bool]:
+        """The verdicts recorded for exactly this *ticks* list, else an empty dict."""
         entry = self._entries.get(req_id) if req_id is not None else None
-        return entry[1] if entry is not None and entry[0] is ticks else []
+        return entry[1] if entry is not None and entry[0] is ticks else {}
 
     def discard(self, req_id: int) -> None:
         self._entries.pop(req_id, None)
@@ -391,26 +396,35 @@ def _install_trade_verdict_hook(wrapper: Any, store: _TradeVerdicts) -> None:
     if getattr(current, "_hb_store", None) is store:
         return
     original = getattr(current, "_hb_original", current)
+    try:
+        signature: inspect.Signature | None = inspect.signature(original)
+    except (TypeError, ValueError):
+        signature = None
 
-    def hooked(req_id: int, *args: Any) -> Any:
+    def hooked(*args: Any, **kwargs: Any) -> Any:
         ticks: list[Any] | None = None
         verdict = False
         before = 0
+        req_id: Any = None
         try:
+            # ``BoundArguments.args`` is the call normalized to positional order, so a keyword
+            # call (``reqId=..., price=...``) resolves the same as a positional one.
+            bound = signature.bind(*args, **kwargs).args if signature is not None else args
+            req_id = bound[0]
             ticker = wrapper._get_ticker(req_id) if store.is_tracked(req_id) else None  # noqa: SLF001
             if ticker is not None:
                 ticks = ticker.tickByTicks
                 before = len(ticks)
-                verdict = bool(wrapper._isNoLastTrade(ticker, args[2], args[3]))  # noqa: SLF001
+                verdict = bool(wrapper._isNoLastTrade(ticker, bound[3], bound[4]))  # noqa: SLF001
                 store.begin(req_id, ticks)
         except Exception:
             ticks = None
             logger.debug("trade verdict bookkeeping failed for reqId %s", req_id, exc_info=True)
-        result = original(req_id, *args)
+        result = original(*args, **kwargs)
         if ticks is not None:
             try:
                 if ticks is wrapper._get_ticker(req_id).tickByTicks and len(ticks) == before + 1:  # noqa: SLF001
-                    store.begin(req_id, ticks).append(verdict)
+                    store.begin(req_id, ticks)[before] = verdict
             except Exception:
                 logger.debug("trade verdict record failed for reqId %s", req_id, exc_info=True)
         return result
@@ -2272,19 +2286,16 @@ class IbGatewayTransport:
             verdicts = self._trade_verdicts.verdicts_for(
                 stream.verdict_id if stream is not None else None, t.tickByTicks
             )
-            if len(verdicts) != len(ticks):
-                logger.debug(
-                    "trade verdicts misaligned (%d for %d ticks)", len(verdicts), len(ticks)
-                )
             tick_contract = getattr(t, "contract", None) or contract
             close = getattr(t, "close", None)
             for i, tick in enumerate(ticks):
-                is_marker = (
-                    verdicts[i]
-                    if i < len(verdicts)
-                    else _is_no_last_trade(tick, tick_contract, close)
-                )
-                if is_marker or _tick_has_unset_number(tick):
+                if type(tick).__name__ in _NON_TRADE_TICK_TYPES:
+                    continue  # MidPoint / BidAsk entries are not trades
+                verdict = verdicts.get(i)
+                if verdict is None:
+                    logger.debug("no recorded trade verdict for tick index %d", i)
+                    verdict = _is_no_last_trade(tick, tick_contract, close)
+                if verdict or _tick_has_unset_number(tick):
                     continue
                 self._event_bus.publish(event_key, tick)
 

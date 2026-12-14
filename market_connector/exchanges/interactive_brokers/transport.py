@@ -385,6 +385,15 @@ class _TradeVerdicts:
     def discard(self, req_id: int) -> None:
         self._entries.pop(req_id, None)
 
+    def entry(self, req_id: int | None) -> tuple[list[Any], dict[int, bool]] | None:
+        """The (list, verdicts) record of *req_id*, to carry over to a replacement request."""
+        return self._entries.get(req_id) if req_id is not None else None
+
+    def adopt(self, req_id: int | None, entry: tuple[list[Any], dict[int, bool]] | None) -> None:
+        """Re-key a carried *entry* under *req_id* while ib_async still holds the same list."""
+        if req_id is not None and entry is not None:
+            self._entries[req_id] = entry
+
 
 def _install_trade_verdict_hook(wrapper: Any, store: _TradeVerdicts) -> None:
     """Wrap ``wrapper.tickByTickAllLast`` once so *store* sees ib_async's verdict per tick.
@@ -407,9 +416,11 @@ def _install_trade_verdict_hook(wrapper: Any, store: _TradeVerdicts) -> None:
         before = 0
         req_id: Any = None
         try:
-            # ``BoundArguments.args`` is the call normalized to positional order, so a keyword
-            # call (``reqId=..., price=...``) resolves the same as a positional one.
-            bound = signature.bind(*args, **kwargs).args if signature is not None else args
+            # Positional calls (the hot path) are read directly. ``BoundArguments.args`` is the
+            # call normalized to positional order, so a keyword or mixed call resolves the same.
+            bound = (
+                signature.bind(*args, **kwargs).args if kwargs and signature is not None else args
+            )
             req_id = bound[0]
             ticker = wrapper._get_ticker(req_id) if store.is_tracked(req_id) else None  # noqa: SLF001
             if ticker is not None:
@@ -837,15 +848,15 @@ class IbGatewayTransport:
 
     def _install_verdict_hook(self, wrapper: Any) -> None:
         """Hook ib_async's per-tick verdict; warn once when its private API is unavailable."""
-        if (
-            wrapper is not None
-            and hasattr(wrapper, "_isNoLastTrade")
-            and hasattr(wrapper, "tickByTickAllLast")
-            and hasattr(wrapper, "_get_ticker")
-        ):
+        if wrapper is not None:
             try:
-                _install_trade_verdict_hook(wrapper, self._trade_verdicts)
-                return
+                hook_points = (
+                    getattr(wrapper, name)
+                    for name in ("_isNoLastTrade", "tickByTickAllLast", "_get_ticker")
+                )
+                if all(callable(point) for point in hook_points):
+                    _install_trade_verdict_hook(wrapper, self._trade_verdicts)
+                    return
             except Exception:
                 logger.debug("trade verdict hook install failed", exc_info=True)
         logger.warning(
@@ -2448,11 +2459,21 @@ class IbGatewayTransport:
 
     def _resubscribe_trades(self, stream: _Stream, cancel_old: bool) -> None:
         """Move a trades stream onto a freshly requested ticker."""
+        # ib_async keeps the ticker (and its tickByTicks list) while another stream feeds it;
+        # the verdicts of ticks already in that list move to the replacement reqId. A foreign
+        # list never matches in verdicts_for, so a stale carry-over is harmless.
+        carried = self._trade_verdicts.entry(stream.verdict_id)
         try:
             self._unhook_trades(stream)
             if cancel_old:
                 self._ib.cancelTickByTickData(_native(stream.contract), "AllLast")
             self._request_trades(stream)
+            if (
+                stream.ticker is not None
+                and carried is not None
+                and carried[0] is stream.ticker.tickByTicks
+            ):
+                self._trade_verdicts.adopt(stream.verdict_id, carried)
         except Exception as exc:
             logger.warning("IB resubscribe of trades stream %r failed: %s", stream.contract, exc)
 

@@ -11,9 +11,15 @@ Real protobuf frames go through ``Client._onSocketHasData``, reusing the rig of
 
 from __future__ import annotations
 
+import logging
+from typing import Any
+from unittest.mock import patch
+
 import pytest
 
+from ._doubles import MockIb
 from .test_409_tick_marker import Message, _frame, _ids, _open, _Rig
+from .test_v3_boundary_404_r6 import ACCT
 
 pytest.importorskip("ib_async")
 from ib_async._pb import ErrorMessage_pb2  # noqa: E402
@@ -61,6 +67,44 @@ async def test_r2_verdicts_survive_same_batch_1101_rerequest() -> None:
     assert len(rig.ticker.tickByTicks) == 3  # the live list really survived the re-request
     assert expected == [1, 3]
     assert _ids(received) == [1, 3]
+
+
+class _NoneHook:
+    _isNoLastTrade = None  # noqa: N815
+    tickByTickAllLast = staticmethod(lambda *a, **k: None)  # noqa: N815
+    _get_ticker = staticmethod(lambda _req_id: None)
+
+
+class _RaisingHook:
+    _isNoLastTrade = staticmethod(lambda *a, **k: False)  # noqa: N815
+    _get_ticker = staticmethod(lambda _req_id: None)
+
+    @property
+    def tickByTickAllLast(self) -> Any:  # noqa: N802
+        raise NotImplementedError
+
+
+@pytest.mark.parametrize("wrapper_type", [_NoneHook, _RaisingHook], ids=["none", "raises"])
+def test_r2_unusable_hook_point_warns_once_and_never_aborts_construction(
+    wrapper_type: type, caplog: pytest.LogCaptureFixture
+) -> None:
+    from market_connector.exchanges.interactive_brokers.specs import (  # noqa: PLC0415
+        IbConnectionSpec,
+    )
+    from market_connector.exchanges.interactive_brokers.transport import (  # noqa: PLC0415
+        IbGatewayTransport,
+    )
+
+    ib = MockIb()
+    ib.wrapper = wrapper_type()
+    with (
+        caplog.at_level(logging.WARNING),
+        patch("market_connector.exchanges.interactive_brokers.transport.IB", return_value=ib),
+    ):
+        IbGatewayTransport(IbConnectionSpec(account_id=ACCT))
+
+    warnings = [r for r in caplog.records if "batch-close classification" in r.getMessage()]
+    assert len(warnings) == 1
 
 
 async def test_r2_marker_before_close_is_not_published_after_1101_and_next_batch_works() -> None:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -347,6 +348,101 @@ def _is_no_last_trade(tick: Any, contract: Any, close: Any) -> bool:
         return True
     close_value = decimal_or_none(close) if isinstance(close, int | float | Decimal) else None
     return close_value is not None and close_value > 0
+
+
+_NON_TRADE_TICK_TYPES = frozenset({"TickByTickMidPoint", "TickByTickBidAsk"})
+
+
+class _TradeVerdicts:
+    """Per-reqId record of ib_async's own no-last-trade verdict for each AllLast tick.
+
+    ib_async judges ``_isNoLastTrade`` per tick at ARRIVAL (against ``ticker.close`` then). Each
+    verdict is keyed by the index at which the tick sits in the ``ticker.tickByTicks`` list it
+    was appended to, so non-AllLast entries in the same list cannot shift the alignment.
+    Readers only read; entries are dropped when the stream is unhooked.
+    """
+
+    def __init__(self, tracked: Callable[[int], bool]) -> None:
+        self._tracked = tracked
+        self._entries: dict[int, tuple[list[Any], dict[int, bool]]] = {}
+
+    def is_tracked(self, req_id: int) -> bool:
+        return self._tracked(req_id)
+
+    def begin(self, req_id: int, ticks: list[Any]) -> dict[int, bool]:
+        """Verdicts (index -> is-marker) for *ticks* (the list in place now), reset if new."""
+        entry = self._entries.get(req_id)
+        if entry is None or entry[0] is not ticks or not ticks:
+            entry = (ticks, {})
+            self._entries[req_id] = entry
+        return entry[1]
+
+    def verdicts_for(self, req_id: int | None, ticks: list[Any]) -> dict[int, bool]:
+        """The verdicts recorded for exactly this *ticks* list, else an empty dict."""
+        entry = self._entries.get(req_id) if req_id is not None else None
+        return entry[1] if entry is not None and entry[0] is ticks else {}
+
+    def discard(self, req_id: int) -> None:
+        self._entries.pop(req_id, None)
+
+    def entry(self, req_id: int | None) -> tuple[list[Any], dict[int, bool]] | None:
+        """The (list, verdicts) record of *req_id*, to carry over to a replacement request."""
+        return self._entries.get(req_id) if req_id is not None else None
+
+    def adopt(self, req_id: int | None, entry: tuple[list[Any], dict[int, bool]] | None) -> None:
+        """Re-key a carried *entry* under *req_id* while ib_async still holds the same list."""
+        if req_id is not None and entry is not None:
+            self._entries[req_id] = entry
+
+
+def _install_trade_verdict_hook(wrapper: Any, store: _TradeVerdicts) -> None:
+    """Wrap ``wrapper.tickByTickAllLast`` once so *store* sees ib_async's verdict per tick.
+
+    Passive: ib_async's own ``_isNoLastTrade`` is called with the same arguments it will use
+    and the original is always delegated to exactly once, unchanged. Idempotent per store.
+    """
+    current = wrapper.tickByTickAllLast
+    if getattr(current, "_hb_store", None) is store:
+        return
+    original = getattr(current, "_hb_original", current)
+    try:
+        signature: inspect.Signature | None = inspect.signature(original)
+    except (TypeError, ValueError):
+        signature = None
+
+    def hooked(*args: Any, **kwargs: Any) -> Any:
+        ticks: list[Any] | None = None
+        verdict = False
+        before = 0
+        req_id: Any = None
+        try:
+            # Positional calls (the hot path) are read directly. ``BoundArguments.args`` is the
+            # call normalized to positional order, so a keyword or mixed call resolves the same.
+            bound = (
+                signature.bind(*args, **kwargs).args if kwargs and signature is not None else args
+            )
+            req_id = bound[0]
+            ticker = wrapper._get_ticker(req_id) if store.is_tracked(req_id) else None  # noqa: SLF001
+            if ticker is not None:
+                ticks = ticker.tickByTicks
+                before = len(ticks)
+                verdict = bool(wrapper._isNoLastTrade(ticker, bound[3], bound[4]))  # noqa: SLF001
+                store.begin(req_id, ticks)
+        except Exception:
+            ticks = None
+            logger.debug("trade verdict bookkeeping failed for reqId %s", req_id, exc_info=True)
+        result = original(*args, **kwargs)
+        if ticks is not None:
+            try:
+                if ticks is wrapper._get_ticker(req_id).tickByTicks and len(ticks) == before + 1:  # noqa: SLF001
+                    store.begin(req_id, ticks)[before] = verdict
+            except Exception:
+                logger.debug("trade verdict record failed for reqId %s", req_id, exc_info=True)
+        return result
+
+    hooked._hb_store = store  # type: ignore[attr-defined]  # noqa: SLF001
+    hooked._hb_original = original  # type: ignore[attr-defined]  # noqa: SLF001
+    wrapper.tickByTickAllLast = hooked
 
 
 def _has_negative_cum_qty(fill: Any) -> bool:
@@ -698,6 +794,9 @@ class _Stream:
     # IB reqId of the current ticker (keys the transport's reqId map) and the last SOFT
     # permission warning (code, text) IB sent against it.
     req_id: int | None = None
+    # Trades only: reqId of the ticker's wire request, also when that ticker is shared with
+    # another stream (then ``req_id`` is None); keys the recorded no-last-trade verdicts.
+    verdict_id: int | None = None
     permission_warning: tuple[int, str] | None = None
 
     def wake(self) -> None:
@@ -747,6 +846,24 @@ class IbGatewayTransport:
     the fan-out to the caller's callback is bridged through the bus.
     """
 
+    def _install_verdict_hook(self, wrapper: Any) -> None:
+        """Hook ib_async's per-tick verdict; warn once when its private API is unavailable."""
+        if wrapper is not None:
+            try:
+                hook_points = (
+                    getattr(wrapper, name)
+                    for name in ("_isNoLastTrade", "tickByTickAllLast", "_get_ticker")
+                )
+                if all(callable(point) for point in hook_points):
+                    _install_trade_verdict_hook(wrapper, self._trade_verdicts)
+                    return
+            except Exception:
+                logger.debug("trade verdict hook install failed", exc_info=True)
+        logger.warning(
+            "ib_async wrapper lacks tickByTickAllLast/_isNoLastTrade/_get_ticker hook points; "
+            "trade marker verdicts fall back to batch-close classification"
+        )
+
     def __init__(self, spec: IbConnectionSpec, *, pacer: IbPacer | None = None) -> None:
         if IB is None:
             raise ImportError(
@@ -755,6 +872,10 @@ class IbGatewayTransport:
             )
         self._spec = spec
         self._ib = IB()
+        self._verdict_refs: dict[int, int] = {}
+        self._trade_verdicts = _TradeVerdicts(lambda req_id: req_id in self._verdict_refs)
+        wrapper = getattr(self._ib, "wrapper", None)
+        self._install_verdict_hook(wrapper)
         # Resolved on connect: the configured account, else the single managed one.
         self._account: str | None = spec.account_id
         # Negotiated at every (re)connect; kept across disconnects.
@@ -2184,13 +2305,25 @@ class IbGatewayTransport:
         def _dispatch_trades(t: Ticker) -> None:
             # ib_async appends each batch to ticker.tickByTicks, then fires updateEvent.
             # A tick with an unset, NaN or None price or size, or a negative size, is skipped,
-            # as is ib_async's no-last-trade marker exactly as wrapper._isNoLastTrade defines
-            # it (price -1, size 0, with the secType/close condition). Zero-size ticks with a
-            # real price (e.g. index values) pass.
+            # as is ib_async's no-last-trade marker, using the verdict ib_async reached when the
+            # tick ARRIVED (recorded by the wrapper hook). Ticks without a recorded verdict fall
+            # back to the mirror of wrapper._isNoLastTrade. Zero-size ticks with a real price
+            # (e.g. index values) pass.
+            ticks = list(t.tickByTicks)
+            stream = self._trades_streams.get(_stream_key(contract))
+            verdicts = self._trade_verdicts.verdicts_for(
+                stream.verdict_id if stream is not None else None, t.tickByTicks
+            )
             tick_contract = getattr(t, "contract", None) or contract
             close = getattr(t, "close", None)
-            for tick in list(t.tickByTicks):
-                if _tick_has_unset_number(tick) or _is_no_last_trade(tick, tick_contract, close):
+            for i, tick in enumerate(ticks):
+                if type(tick).__name__ in _NON_TRADE_TICK_TYPES:
+                    continue  # MidPoint / BidAsk entries are not trades
+                verdict = verdicts.get(i)
+                if verdict is None:
+                    logger.debug("no recorded trade verdict for tick index %d", i)
+                    verdict = _is_no_last_trade(tick, tick_contract, close)
+                if verdict or _tick_has_unset_number(tick):
                     continue
                 self._event_bus.publish(event_key, tick)
 
@@ -2279,12 +2412,34 @@ class IbGatewayTransport:
         if req_id is not None:
             stream.req_id = req_id
             self._trades_by_req_id[req_id] = stream
+        stream.verdict_id = req_id
+        if req_id is None:
+            # The ticker is shared with a stream that holds the wire request.
+            stream.verdict_id = next(
+                (
+                    s.req_id
+                    for s in self._trades_streams.values()
+                    if s.ticker is ticker and s.req_id is not None
+                ),
+                None,
+            )
+        if stream.verdict_id is not None:
+            refs = self._verdict_refs
+            refs[stream.verdict_id] = refs.get(stream.verdict_id, 0) + 1
 
     def _unhook_trades(self, stream: _Stream) -> None:
         """Detach the stream's hook and forget its reqId, if hooked."""
         if stream.ticker is not None:
             stream.ticker.updateEvent -= stream.hook
             stream.ticker = None
+        if stream.verdict_id is not None:
+            left = self._verdict_refs.get(stream.verdict_id, 1) - 1
+            if left > 0:
+                self._verdict_refs[stream.verdict_id] = left
+            else:
+                self._verdict_refs.pop(stream.verdict_id, None)
+                self._trade_verdicts.discard(stream.verdict_id)
+            stream.verdict_id = None
         if stream.req_id is not None:
             self._trades_by_req_id.pop(stream.req_id, None)
             stream.req_id = None
@@ -2304,11 +2459,21 @@ class IbGatewayTransport:
 
     def _resubscribe_trades(self, stream: _Stream, cancel_old: bool) -> None:
         """Move a trades stream onto a freshly requested ticker."""
+        # ib_async keeps the ticker (and its tickByTicks list) while another stream feeds it;
+        # the verdicts of ticks already in that list move to the replacement reqId. A foreign
+        # list never matches in verdicts_for, so a stale carry-over is harmless.
+        carried = self._trade_verdicts.entry(stream.verdict_id)
         try:
             self._unhook_trades(stream)
             if cancel_old:
                 self._ib.cancelTickByTickData(_native(stream.contract), "AllLast")
             self._request_trades(stream)
+            if (
+                stream.ticker is not None
+                and carried is not None
+                and carried[0] is stream.ticker.tickByTicks
+            ):
+                self._trade_verdicts.adopt(stream.verdict_id, carried)
         except Exception as exc:
             logger.warning("IB resubscribe of trades stream %r failed: %s", stream.contract, exc)
 

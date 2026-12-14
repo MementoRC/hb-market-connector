@@ -835,6 +835,24 @@ class IbGatewayTransport:
     the fan-out to the caller's callback is bridged through the bus.
     """
 
+    def _install_verdict_hook(self, wrapper: Any) -> None:
+        """Hook ib_async's per-tick verdict; warn once when its private API is unavailable."""
+        if (
+            wrapper is not None
+            and hasattr(wrapper, "_isNoLastTrade")
+            and hasattr(wrapper, "tickByTickAllLast")
+            and hasattr(wrapper, "_get_ticker")
+        ):
+            try:
+                _install_trade_verdict_hook(wrapper, self._trade_verdicts)
+                return
+            except Exception:
+                logger.debug("trade verdict hook install failed", exc_info=True)
+        logger.warning(
+            "ib_async wrapper lacks tickByTickAllLast/_isNoLastTrade/_get_ticker hook points; "
+            "trade marker verdicts fall back to batch-close classification"
+        )
+
     def __init__(self, spec: IbConnectionSpec, *, pacer: IbPacer | None = None) -> None:
         if IB is None:
             raise ImportError(
@@ -846,8 +864,7 @@ class IbGatewayTransport:
         self._verdict_refs: dict[int, int] = {}
         self._trade_verdicts = _TradeVerdicts(lambda req_id: req_id in self._verdict_refs)
         wrapper = getattr(self._ib, "wrapper", None)
-        if wrapper is not None and hasattr(wrapper, "_isNoLastTrade"):
-            _install_trade_verdict_hook(wrapper, self._trade_verdicts)
+        self._install_verdict_hook(wrapper)
         # Resolved on connect: the configured account, else the single managed one.
         self._account: str | None = spec.account_id
         # Negotiated at every (re)connect; kept across disconnects.

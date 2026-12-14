@@ -385,7 +385,12 @@ async def test_ac7_error_101_fails_depth_snapshot_and_frees_line() -> None:
 
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    return [r for r in caplog.records if r.levelno >= logging.WARNING]
+    # FakeWrapper has no ib_async hook points; that install-time warning is not a line-cap one.
+    return [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING and "batch-close classification" not in r.getMessage()
+    ]
 
 
 async def test_ac8_warns_when_usage_crosses_80_percent(

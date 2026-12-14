@@ -6,6 +6,8 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from market_connector.exchanges.interactive_brokers.transport import (
     _install_trade_verdict_hook,
     _TradeVerdicts,
@@ -150,9 +152,36 @@ def test_discard_forgets_the_entry() -> None:
     assert store.verdicts_for(7, wrapper.ticker.tickByTicks) == {}
 
 
+def test_missing_hook_points_log_one_warning_at_install(caplog: Any) -> None:
+    from market_connector.exchanges.interactive_brokers.transport import IbGatewayTransport
+
+    owner = SimpleNamespace(_trade_verdicts=_TradeVerdicts(lambda req_id: True))
+
+    with caplog.at_level(logging.WARNING):
+        IbGatewayTransport._install_verdict_hook(owner, SimpleNamespace())  # type: ignore[arg-type]  # noqa: SLF001
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "batch-close classification" in warnings[0].getMessage()
+
+
+def test_present_hook_points_install_without_warning(caplog: Any) -> None:
+    from market_connector.exchanges.interactive_brokers.transport import IbGatewayTransport
+
+    wrapper = _FakeWrapper()
+    owner = SimpleNamespace(_trade_verdicts=_TradeVerdicts(lambda req_id: True))
+
+    with caplog.at_level(logging.WARNING):
+        IbGatewayTransport._install_verdict_hook(owner, wrapper)  # type: ignore[arg-type]  # noqa: SLF001
+
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert hasattr(wrapper.tickByTickAllLast, "_hb_store")
+
+
 async def test_misaligned_verdicts_fall_back_to_the_mirror(
     caplog: Any,
 ) -> None:
+    pytest.importorskip("ib_async")
     from market_connector.exchanges.interactive_brokers.specs import IbConnectionSpec
     from market_connector.exchanges.interactive_brokers.transport import IbGatewayTransport
 

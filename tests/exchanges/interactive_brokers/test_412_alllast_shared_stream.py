@@ -11,6 +11,7 @@ subscription close sends.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any
 from unittest.mock import patch
 
@@ -382,3 +383,135 @@ async def test_m2_minor_resubscribe_issues_exactly_one_replacement_and_cancels_o
     rig.feed(("trade", 2, 151.0, 2))
     assert _ids(native) == [2]
     assert _ids(resolved) == [2]
+
+
+# ------------------------------------------------------------------ #417 Codex round-2 findings
+
+
+async def test_r3_bag_alias_lookup_resolved_bags_sharing_a_con_id_do_not_share_a_stream() -> None:
+    rig = await _open("BAG")
+    _, ticks_a, _ = _subscribe_watched(rig, _resolved(_bag(111, con_id=999)))
+    req_a = rig.ib.tick_req_id
+    _, ticks_b, _ = _subscribe_watched(rig, _resolved(_bag(222, con_id=999)))
+    req_b = rig.ib.tick_req_id
+    assert req_a != req_b  # ib_async hashes a bag by its legs: two requests
+
+    _feed_to(rig, req_a, ("trade", 1, 150.0, 1))
+    _feed_to(rig, req_b, ("trade", 2, 151.0, 2))
+
+    assert _ids(ticks_a) == [1]
+    assert _ids(ticks_b) == [2]
+
+
+async def test_r3_issuer_contract_mutation_does_not_change_the_reissued_request() -> None:
+    rig = await _open("STK")
+    issuer_contract = rig.contract
+    twin = Contract(conId=416904, symbol="SPX", secType="STK", exchange="CBOE")
+    handle_a, _, _ = _subscribe_watched(rig, issuer_contract)
+    _, ticks_b, _ = _subscribe_watched(rig, _resolved(twin))
+    handle_a.close()  # the issuing alias leaves; B keeps the wire request
+    issuer_contract.conId = 999  # the caller recycles its object for another instrument
+    issuer_contract.symbol = "OTHER"
+
+    rig.ib.wrapper.reset()
+    rig.transport.resubscribe_all(cancel_old=False)
+
+    requested = rig.ib.req_tick_by_tick_calls[-1]
+    assert (requested.conId, requested.symbol) == (416904, "SPX")
+    rig.feed(("trade", 1, 150.0, 1))
+    assert _ids(ticks_b) == [1]
+
+
+async def test_r3_subscribe_during_reconciliation_keeps_error_route_and_trades() -> None:
+    rig = await _open("STK")
+    rig.ib.wrapper.reset()  # the new socket: ib_async forgot every request
+    handle, ticks, errors = _subscribe_watched(rig, rig.contract)  # opened while reconciling
+    req_id = rig.ib.tick_req_id
+
+    rig.transport.resubscribe_all(cancel_old=False)  # the reconnect's replay
+
+    _feed_to(rig, req_id, ("trade", 1, 150.0, 1))
+    assert _ids(ticks) == [1]
+    rig.ib.errorEvent(req_id, 354, "no subscription", None)
+    await asyncio.sleep(0.05)
+    assert isinstance(handle.error, MarketDataPermissionError), repr(handle.error)
+    assert handle.closed is True
+    assert errors == [handle.error]
+
+
+async def test_r3_close_during_replacement_leaves_no_live_orphan_request() -> None:
+    rig = await _open_capped(1)
+    handle, _ = rig.subscribe(rig.contract)
+    real_request = rig.ib.reqTickByTickData
+
+    def close_then_request(*args: Any, **kwargs: Any) -> Any:
+        handle.close()  # the caller thread closes the last alias mid-replacement
+        return real_request(*args, **kwargs)
+
+    rig.ib.reqTickByTickData = close_then_request  # type: ignore[method-assign]
+    rig.resubscribe()
+    replacement_id = rig.ib.tick_req_id
+
+    registry = rig.ib.wrapper.subscriptions
+    assert registry.find_market_data_for_contract(rig.contract, "AllLast") is None
+    assert _wire_cancels(rig).count(f"wire-cancel-{replacement_id}") == 1
+    other = Contract(conId=7, symbol="OTHER", secType="STK", exchange="SMART")
+    rig.subscribe(other)  # the market-data line is free again (cap is one line)
+
+
+async def test_r3_minor_stale_verdict_of_a_reused_req_id_is_not_retained() -> None:
+    import gc  # noqa: PLC0415
+    import weakref  # noqa: PLC0415
+
+    rig = await _open("STK")
+    contract_b = Contract(conId=7, symbol="OTHER", secType="STK", exchange="SMART")
+    _subscribe_watched(rig, rig.contract)
+    _, ticks_b, _ = _subscribe_watched(rig, contract_b)
+    req_b = rig.ib.tick_req_id
+
+    class _TrackedList(list):  # type: ignore[type-arg]  # a list that can be weakly referenced
+        pass
+
+    ticker_b = rig.ib.wrapper.subscriptions.get_ticker(req_b)
+    ticker_b.tickByTicks = _TrackedList()
+    _feed_to(rig, req_b, ("trade", 1, 150.0, 1))
+    assert _ids(ticks_b) == [1]
+    old_batch = weakref.ref(ticker_b.tickByTicks)
+    del ticker_b
+    ticks_b.clear()
+
+    rig.ib.wrapper.reset()
+    rig.ib.client.next_req_id = req_b  # A's replacement takes B's old reqId
+    rig.transport.resubscribe_all(cancel_old=False)
+    del contract_b
+    gc.collect()
+
+    # B's last tick batch must not be kept alive by a verdict entry under the reused reqId.
+    assert old_batch() is None
+
+
+async def test_r3_minor_cancelled_error_in_on_error_does_not_abort_the_drain() -> None:
+    rig = await _open()
+    ran: list[str] = []
+
+    def cancelled(_exc: Exception) -> None:
+        ran.append("cancelled")
+        raise asyncio.CancelledError
+
+    def broken(_exc: Exception) -> None:
+        ran.append("broken")
+        raise RuntimeError("callback bug")
+
+    def fine(_exc: Exception) -> None:
+        ran.append("fine")
+
+    rig.transport.subscribe("trades", rig.contract, lambda _t: None, on_error=cancelled)
+    resolved = _resolved(rig.contract)
+    rig.transport.subscribe("trades", resolved, lambda _t: None, on_error=broken)
+    rig.transport.subscribe("trades", resolved, lambda _t: None, on_error=fine)
+
+    with contextlib.suppress(asyncio.CancelledError):
+        rig.ib.errorEvent(rig.ib.tick_req_id, 354, "no subscription", None)
+    await asyncio.sleep(0.05)
+
+    assert sorted(ran) == ["broken", "cancelled", "fine"]

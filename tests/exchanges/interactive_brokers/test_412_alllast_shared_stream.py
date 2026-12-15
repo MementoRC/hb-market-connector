@@ -10,9 +10,15 @@ subscription close sends.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
+
+from market_connector.exchanges.interactive_brokers.exceptions import (
+    MarketDataLinesExhaustedError,
+    MarketDataPermissionError,
+)
 
 from .test_409_tick_marker import _ids, _open, _resolved, _Rig
 
@@ -81,3 +87,33 @@ async def test_resubscribe_all_cancel_old_leaves_both_aliases_on_one_live_reques
     assert len(_wire_cancels(rig)) == 1
     assert _ids(native) == [2, 3]
     assert _ids(resolved) == [2, 3]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [(354, MarketDataPermissionError), (101, MarketDataLinesExhaustedError)],
+)
+async def test_ib_error_on_shared_request_fails_both_aliases(
+    code: int, expected: type[Exception]
+) -> None:
+    rig = await _open()
+    native_errors: list[Exception] = []
+    resolved_errors: list[Exception] = []
+    native_handle = rig.transport.subscribe(
+        "trades", rig.contract, lambda _t: None, on_error=native_errors.append
+    )
+    resolved_handle = rig.transport.subscribe(
+        "trades", _resolved(rig.contract), lambda _t: None, on_error=resolved_errors.append
+    )
+    assert len(rig.ib.req_tick_by_tick_calls) >= 1
+    assert rig.ib.tick_req_id is not None
+
+    rig.ib.errorEvent(rig.ib.tick_req_id, code, "IB rejected the AllLast request", None)
+    await asyncio.sleep(0.05)
+
+    assert isinstance(native_handle.error, expected), repr(native_handle.error)
+    assert isinstance(resolved_handle.error, expected), repr(resolved_handle.error)
+    assert native_handle.closed is True
+    assert resolved_handle.closed is True
+    assert native_errors == [native_handle.error]
+    assert resolved_errors == [resolved_handle.error]

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import inspect
 import uuid
 from collections import OrderedDict
@@ -778,6 +779,8 @@ class _ActiveSubscription:
     channel: str
     contract: Any
     dispatch: Callable[[Any], None]
+    # Trades only: the wire identity of the stream feeding this subscriber.
+    trades_key: Hashable | None = None
 
 
 @dataclass
@@ -2338,7 +2341,7 @@ class IbGatewayTransport:
             # back to the mirror of wrapper._isNoLastTrade. Zero-size ticks with a real price
             # (e.g. index values) pass.
             ticks = list(t.tickByTicks)
-            stream = self._trades_streams.get(_stream_key(contract))
+            stream = self._trades_streams.get(active.trades_key)
             wire = stream.wire if stream is not None else None
             verdicts = self._trade_verdicts.verdicts_for(
                 wire.req_id if wire is not None else None, t.tickByTicks
@@ -2372,6 +2375,8 @@ class IbGatewayTransport:
         except Exception:
             self._event_bus.unsubscribe(bus_subscription)
             raise
+        if channel == "trades":
+            active.trades_key = stream.wire.key if stream.wire is not None else None
         self._subscriptions[event_key] = active
 
         def _cleanup() -> None:
@@ -2410,7 +2415,7 @@ class IbGatewayTransport:
 
     def _acquire_trades(self, contract: Any) -> _Stream:
         """Return the contract's shared trades stream (opening it) with one more user."""
-        key = _stream_key(contract)
+        key = _wire_key(contract)  # ib_async's request identity, not the (shared) conId
         stream = self._trades_streams.get(key)
         if stream is None:
 
@@ -2432,7 +2437,8 @@ class IbGatewayTransport:
         wire = self._wires.get(key)
         if wire is None:
             self._require_free_line()
-            wire = _WireRecord(key=key, contract=_native(stream.contract))
+            # Own snapshot: the caller may recycle its contract object after closing.
+            wire = _WireRecord(key=key, contract=copy.deepcopy(_native(stream.contract)))
             self._request_wire(wire)
             self._wires[key] = wire
             self._take_line()
@@ -2450,7 +2456,7 @@ class IbGatewayTransport:
     def _on_trades_update(self, key: Hashable, ticker: Any) -> None:
         """Hand the shared ticker to every trades subscriber of the contract."""
         for sub in list(self._subscriptions.values()):
-            if sub.channel == "trades" and _stream_key(sub.contract) == key:
+            if sub.channel == "trades" and sub.trades_key == key:
                 sub.dispatch(ticker)
 
     def _request_wire(self, wire: _WireRecord) -> None:
@@ -2463,6 +2469,9 @@ class IbGatewayTransport:
         wire.ticker = ticker
         wire.req_id = req_id
         if req_id is not None:
+            previous = self._trades_by_req_id.get(req_id)
+            if previous is not None and previous is not wire:
+                self._trade_verdicts.discard(req_id)  # reused reqId: the old record's batch
             self._trades_by_req_id[req_id] = wire
 
     def _unhook_wire(self, wire: _WireRecord) -> None:
@@ -2486,7 +2495,7 @@ class IbGatewayTransport:
         A no-op once dropped. The record's line is freed and its request cancelled exactly
         once, when its last listener leaves (unless *cancel* is False: the request is dead).
         """
-        key = _stream_key(stream.contract)
+        key = stream.wire.key if stream.wire is not None else _wire_key(stream.contract)
         if self._trades_streams.get(key) is not stream:
             return
         del self._trades_streams[key]
@@ -2522,11 +2531,22 @@ class IbGatewayTransport:
         # list never matches in verdicts_for, so a stale carry-over is harmless.
         owned = wire.req_id is not None and self._trades_by_req_id.get(wire.req_id) is wire
         carried = self._trade_verdicts.entry(wire.req_id) if owned else None
+        old_ticker, old_req_id = wire.ticker, wire.req_id
         try:
             self._unhook_wire(wire)
             if cancel_old:
                 self._ib.cancelTickByTickData(wire.contract, "AllLast")
             self._request_wire(wire)
+            if self._wires.get(wire.key) is not wire:
+                # Closed (by a caller thread) while the replacement was being issued.
+                self._unhook_wire(wire)
+                self._ib.cancelTickByTickData(wire.contract, "AllLast")
+                return
+            if wire.req_id is None and old_req_id is not None and wire.ticker is old_ticker:
+                # ib_async returned the live request unchanged (opened after the new socket's
+                # reset): keep its reqId route.
+                wire.req_id = old_req_id
+                self._trades_by_req_id[old_req_id] = wire
             if wire.ticker is not None:
                 for listener in wire.listeners:
                     wire.ticker.updateEvent += listener.hook
@@ -2699,8 +2719,14 @@ class IbGatewayTransport:
                 notify(exc)
         finally:
             self._error_queue = None
+        cancelled: asyncio.CancelledError | None = None
         for call in queued:
-            call()
+            try:
+                call()
+            except asyncio.CancelledError as err:
+                cancelled = cancelled or err  # keep draining; re-raised once all have run
+        if cancelled is not None:
+            raise cancelled
 
     def _on_stream_error(self, req_id: int, code: int, msg: str) -> None:
         """Route a permission or line-cap code IB reported against a persistent stream's reqId.

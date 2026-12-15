@@ -102,10 +102,12 @@ def _stream_key(contract: Any) -> Hashable:
 
 
 def _wire_key(contract: Any) -> Hashable:
-    """Identity of ib_async's AllLast request: the native contract's conId, else the contract."""
-    native = _native(contract)
-    con_id: Hashable | None = getattr(native, "conId", None)
-    return con_id if con_id else native
+    """Identity of ib_async's AllLast request: ``hash`` of the native contract.
+
+    This is the key ib_async's subscription registry uses: the conId of a qualified non-BAG
+    contract, the (legs, symbol, exchange) hash of a BAG whatever its conId.
+    """
+    return hash(_native(contract))
 
 
 def _is_version_refusal(message: str) -> bool:
@@ -801,9 +803,8 @@ class _Stream:
     # IB reqId of the current ticker (keys the transport's reqId map) and the last SOFT
     # permission warning (code, text) IB sent against it.
     req_id: int | None = None
-    # Trades only: reqId of the ticker's wire request, also when that ticker is shared with
-    # another stream (then ``req_id`` is None); keys the recorded no-last-trade verdicts.
-    verdict_id: int | None = None
+    # Trades only: the shared wire request this alias stream listens on.
+    wire: _WireRecord | None = None
     permission_warning: tuple[int, str] | None = None
 
     def wake(self) -> None:
@@ -811,6 +812,22 @@ class _Stream:
         for fut in self.waiters:
             if not fut.done():
                 fut.set_result(None)
+
+
+@dataclass(eq=False)
+class _WireRecord:
+    """One live AllLast wire request, shared by every alias stream of an ib_async identity.
+
+    It owns the current reqId (keying error routing and the recorded no-last-trade verdicts),
+    the pooled ``ticker``, the single market-data line and the alias streams (``listeners``)
+    whose hooks sit on that ticker.
+    """
+
+    key: Hashable
+    contract: Any
+    ticker: Any = None
+    req_id: int | None = None
+    listeners: list[_Stream] = field(default_factory=list)
 
 
 def _published_levels(
@@ -879,8 +896,7 @@ class IbGatewayTransport:
             )
         self._spec = spec
         self._ib = IB()
-        self._verdict_refs: dict[int, int] = {}
-        self._trade_verdicts = _TradeVerdicts(lambda req_id: req_id in self._verdict_refs)
+        self._trade_verdicts = _TradeVerdicts(lambda req_id: req_id in self._trades_by_req_id)
         wrapper = getattr(self._ib, "wrapper", None)
         self._install_verdict_hook(wrapper)
         # Resolved on connect: the configured account, else the single managed one.
@@ -908,8 +924,13 @@ class IbGatewayTransport:
         self._depth_streams: dict[Hashable, _Stream] = {}
         # IB reqId -> (stream, is_depth) for the streams' current requests; errors route by it.
         self._stream_by_req_id: dict[int, tuple[_Stream, bool]] = {}
+        # Trades: one alias stream per subscribed contract, listening on one shared wire record
+        # per ib_async request identity; errors and verdicts route by the record's current reqId.
         self._trades_streams: dict[Hashable, _Stream] = {}
-        self._trades_by_req_id: dict[int, _Stream] = {}
+        self._wires: dict[Hashable, _WireRecord] = {}
+        self._trades_by_req_id: dict[int, _WireRecord] = {}
+        # While a failure fans out: user on_error calls queued until every handle is failed.
+        self._error_queue: list[Callable[[], None]] | None = None
         # IB-side market-data streams held (L1, depth, trades), capped by spec.market_data_lines.
         self._md_lines: int = 0
         # Fill de-duplication: execId base (final ".NN" removed) -> last full execId.
@@ -2318,8 +2339,9 @@ class IbGatewayTransport:
             # (e.g. index values) pass.
             ticks = list(t.tickByTicks)
             stream = self._trades_streams.get(_stream_key(contract))
+            wire = stream.wire if stream is not None else None
             verdicts = self._trade_verdicts.verdicts_for(
-                stream.verdict_id if stream is not None else None, t.tickByTicks
+                wire.req_id if wire is not None else None, t.tickByTicks
             )
             tick_contract = getattr(t, "contract", None) or contract
             close = getattr(t, "close", None)
@@ -2369,11 +2391,19 @@ class IbGatewayTransport:
                 return
             handle.error = exc
             handle.close()
-            if on_error is not None:
+            if on_error is None:
+                return
+
+            def _call_on_error() -> None:
                 try:
                     on_error(exc)
                 except Exception:
                     logger.exception("on_error callback of %s raised", event_key)
+
+            if self._error_queue is not None:
+                self._error_queue.append(_call_on_error)
+            else:
+                _call_on_error()
 
         stream.subscribers.append(_fail)
         return handle
@@ -2387,13 +2417,29 @@ class IbGatewayTransport:
             def hook(ticker: Any, _key: Hashable = key) -> None:
                 self._on_trades_update(_key, ticker)
 
-            self._require_free_line()
             stream = _Stream(contract=contract, hook=hook)
-            self._request_trades(stream)
+            self._attach_trades(stream)
             self._trades_streams[key] = stream
-            self._take_line()
         stream.refs += 1
         return stream
+
+    def _attach_trades(self, stream: _Stream) -> None:
+        """Make *stream* a listener of its identity's wire record, opening the request if new.
+
+        The record holds the one market-data line, however many aliases listen on it.
+        """
+        key = _wire_key(stream.contract)
+        wire = self._wires.get(key)
+        if wire is None:
+            self._require_free_line()
+            wire = _WireRecord(key=key, contract=_native(stream.contract))
+            self._request_wire(wire)
+            self._wires[key] = wire
+            self._take_line()
+        wire.listeners.append(stream)
+        stream.wire = wire
+        if wire.ticker is not None:
+            wire.ticker.updateEvent += stream.hook
 
     def _release_trades(self, stream: _Stream) -> None:
         """Drop one user; the last one cancels the stream and frees its line."""
@@ -2407,94 +2453,88 @@ class IbGatewayTransport:
             if sub.channel == "trades" and _stream_key(sub.contract) == key:
                 sub.dispatch(ticker)
 
-    def _request_trades(self, stream: _Stream) -> None:
-        """Send the IB tick-by-tick request for a trades *stream*, hook its ticker and reqId."""
+    def _request_wire(self, wire: _WireRecord) -> None:
+        """Send the IB tick-by-tick request of a wire record; record its ticker and reqId."""
         ticker, req_id = _issue_request(
             self._ib,
             "tickByTick",
-            lambda: self._ib.reqTickByTickData(_native(stream.contract), "AllLast", 0, False),
+            lambda: self._ib.reqTickByTickData(wire.contract, "AllLast", 0, False),
         )
-        ticker.updateEvent += stream.hook
-        stream.ticker = ticker
+        wire.ticker = ticker
+        wire.req_id = req_id
         if req_id is not None:
-            stream.req_id = req_id
-            self._trades_by_req_id[req_id] = stream
-        stream.verdict_id = req_id
-        if req_id is None:
-            # The ticker is shared with a stream that holds the wire request.
-            stream.verdict_id = next(
-                (
-                    s.req_id
-                    for s in self._trades_streams.values()
-                    if s.ticker is ticker and s.req_id is not None
-                ),
-                None,
-            )
-        if stream.verdict_id is not None:
-            refs = self._verdict_refs
-            refs[stream.verdict_id] = refs.get(stream.verdict_id, 0) + 1
+            self._trades_by_req_id[req_id] = wire
 
-    def _unhook_trades(self, stream: _Stream) -> None:
-        """Detach the stream's hook and forget its reqId, if hooked."""
-        if stream.ticker is not None:
-            stream.ticker.updateEvent -= stream.hook
-            stream.ticker = None
-        if stream.verdict_id is not None:
-            left = self._verdict_refs.get(stream.verdict_id, 1) - 1
-            if left > 0:
-                self._verdict_refs[stream.verdict_id] = left
-            else:
-                self._verdict_refs.pop(stream.verdict_id, None)
-                self._trade_verdicts.discard(stream.verdict_id)
-            stream.verdict_id = None
-        if stream.req_id is not None:
-            self._trades_by_req_id.pop(stream.req_id, None)
-            stream.req_id = None
+    def _unhook_wire(self, wire: _WireRecord) -> None:
+        """Detach every listener's hook and forget the record's reqId route and verdicts.
 
-    def _drop_trades(self, stream: _Stream) -> None:
-        """Forget, unhook, cancel and free the line of a trades *stream*; a no-op once dropped."""
+        The route and verdicts are removed only while they still belong to *wire*: after a
+        reconnect another record may already hold a reused reqId.
+        """
+        if wire.ticker is not None:
+            for listener in wire.listeners:
+                wire.ticker.updateEvent -= listener.hook
+            wire.ticker = None
+        req_id, wire.req_id = wire.req_id, None
+        if req_id is not None and self._trades_by_req_id.get(req_id) is wire:
+            del self._trades_by_req_id[req_id]
+            self._trade_verdicts.discard(req_id)
+
+    def _drop_trades(self, stream: _Stream, *, cancel: bool = True) -> None:
+        """Forget and unhook a trades *stream*; the last listener closes its wire record.
+
+        A no-op once dropped. The record's line is freed and its request cancelled exactly
+        once, when its last listener leaves (unless *cancel* is False: the request is dead).
+        """
         key = _stream_key(stream.contract)
         if self._trades_streams.get(key) is not stream:
             return
         del self._trades_streams[key]
-        self._unhook_trades(stream)
-        self._release_line()
-        wire = _wire_key(stream.contract)
-        if any(_wire_key(s.contract) == wire for s in self._trades_streams.values()):
-            return  # an alias of the same instrument still listens on the shared wire request
+        wire, stream.wire = stream.wire, None
+        if wire is None:
+            return
+        if wire.ticker is not None:
+            wire.ticker.updateEvent -= stream.hook
+        wire.listeners = [s for s in wire.listeners if s is not stream]
+        if wire.listeners:
+            return  # an alias of the same request still listens on it
+        self._unhook_wire(wire)
+        if self._wires.get(wire.key) is wire:
+            del self._wires[wire.key]
+            self._release_line()
+        if not cancel:
+            return
         try:
-            self._ib.cancelTickByTickData(_native(stream.contract), "AllLast")
+            self._ib.cancelTickByTickData(wire.contract, "AllLast")
         except Exception as exc:
             logger.warning("IB cancel of trades stream %r failed: %s", stream.contract, exc)
 
-    def _resubscribe_trades(
-        self, stream: _Stream, cancel_old: bool, cancelled: set[Hashable] | None = None
-    ) -> None:
-        """Move a trades stream onto a freshly requested ticker.
+    def _resubscribe_trades(self, wire: _WireRecord, cancel_old: bool) -> None:
+        """Move a wire record onto a freshly requested ticker: cancel and reissue it once.
 
-        Aliases of one instrument share a single AllLast wire request: *cancelled* collects the
-        wire keys already cancelled in this pass, so the request is cancelled and reissued once.
+        Every alias listening on it moves together; if the replacement request fails, all of
+        them are failed so none stays open on a request that no longer exists.
         """
+        if self._wires.get(wire.key) is not wire:
+            return  # closed meanwhile (e.g. by a callback of an earlier failure)
         # ib_async keeps the ticker (and its tickByTicks list) while another stream feeds it;
         # the verdicts of ticks already in that list move to the replacement reqId. A foreign
         # list never matches in verdicts_for, so a stale carry-over is harmless.
-        carried = self._trade_verdicts.entry(stream.verdict_id)
+        owned = wire.req_id is not None and self._trades_by_req_id.get(wire.req_id) is wire
+        carried = self._trade_verdicts.entry(wire.req_id) if owned else None
         try:
-            self._unhook_trades(stream)
-            wire = _wire_key(stream.contract)
-            if cancel_old and (cancelled is None or wire not in cancelled):
-                self._ib.cancelTickByTickData(_native(stream.contract), "AllLast")
-                if cancelled is not None:
-                    cancelled.add(wire)
-            self._request_trades(stream)
-            if (
-                stream.ticker is not None
-                and carried is not None
-                and carried[0] is stream.ticker.tickByTicks
-            ):
-                self._trade_verdicts.adopt(stream.verdict_id, carried)
+            self._unhook_wire(wire)
+            if cancel_old:
+                self._ib.cancelTickByTickData(wire.contract, "AllLast")
+            self._request_wire(wire)
+            if wire.ticker is not None:
+                for listener in wire.listeners:
+                    wire.ticker.updateEvent += listener.hook
+                if carried is not None and carried[0] is wire.ticker.tickByTicks:
+                    self._trade_verdicts.adopt(wire.req_id, carried)
         except Exception as exc:
-            logger.warning("IB resubscribe of trades stream %r failed: %s", stream.contract, exc)
+            logger.warning("IB resubscribe of trades request %r failed: %s", wire.contract, exc)
+            self._fail_streams(list(wire.listeners), exc, cancel=False)
 
     def resubscribe_all(self, *, cancel_old: bool = True) -> None:
         """Re-issue every open IB request on a fresh ticker.
@@ -2505,9 +2545,8 @@ class IbGatewayTransport:
         Pass ``cancel_old=False`` after a full reconnect, where the old streams
         no longer exist server-side.
         """
-        cancelled: set[Hashable] = set()
-        for trades in list(self._trades_streams.values()):
-            self._resubscribe_trades(trades, cancel_old, cancelled)
+        for wire in list(self._wires.values()):
+            self._resubscribe_trades(wire, cancel_old)
         for stream in list(self._l1_streams.values()):
             self._resubscribe_stream(stream, cancel_old, depth=False)
         for stream in list(self._depth_streams.values()):
@@ -2627,10 +2666,10 @@ class IbGatewayTransport:
             for notify in subscribers:
                 notify(exc)
 
-    def _fail_trades(self, stream: _Stream, code: int, msg: str) -> None:
-        """Fail every subscriber of a trades *stream* on 101 / a hard permission code.
+    def _fail_trades(self, wire: _WireRecord, code: int, msg: str) -> None:
+        """Fail every alias listening on a wire record on 101 / a hard permission code.
 
-        The stream is dropped first (line freed, cancelled once), so the subscribers'
+        The streams are dropped first (line freed, cancelled once), so the subscribers'
         later close() is a no-op. Other codes leave it alone.
         """
         exc: MarketDataPermissionError | MarketDataLinesExhaustedError
@@ -2640,28 +2679,37 @@ class IbGatewayTransport:
             exc = MarketDataLinesExhaustedError(code, msg)
         else:
             return
-        wire = _wire_key(stream.contract)
-        failed = [stream] + [
-            s
-            for s in self._trades_streams.values()
-            if s is not stream and _wire_key(s.contract) == wire
-        ]
-        for victim in failed:  # aliases share the dead wire request; the last drop cancels it once
-            self._drop_trades(victim)
-        for victim in failed:
-            subscribers = list(victim.subscribers)
+        self._fail_streams(list(wire.listeners), exc)
+
+    def _fail_streams(self, victims: list[_Stream], exc: Exception, *, cancel: bool = True) -> None:
+        """Drop the trades *victims* (the last drop cancels the shared request once), fail them.
+
+        Every handle gets its error and is closed before any user ``on_error`` runs, so a
+        callback closing a sibling cannot suppress the sibling's failure.
+        """
+        for victim in victims:
+            self._drop_trades(victim, cancel=cancel)
+        notifies = [notify for victim in victims for notify in victim.subscribers]
+        for victim in victims:
             victim.subscribers.clear()
-            for notify in subscribers:
+        queued: list[Callable[[], None]] = []
+        self._error_queue = queued
+        try:
+            for notify in notifies:
                 notify(exc)
+        finally:
+            self._error_queue = None
+        for call in queued:
+            call()
 
     def _on_stream_error(self, req_id: int, code: int, msg: str) -> None:
         """Route a permission or line-cap code IB reported against a persistent stream's reqId.
 
         Matches by reqId and code only; unknown reqIds (including -1) and other codes are ignored.
         """
-        trades = self._trades_by_req_id.get(req_id)
-        if trades is not None:
-            self._fail_trades(trades, code, msg)
+        wire = self._trades_by_req_id.get(req_id)
+        if wire is not None:
+            self._fail_trades(wire, code, msg)
             return
         entry = self._stream_by_req_id.get(req_id)
         if entry is None:

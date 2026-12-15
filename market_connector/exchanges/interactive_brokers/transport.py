@@ -101,6 +101,13 @@ def _stream_key(contract: Any) -> Hashable:
     return contract_id if contract_id else contract
 
 
+def _wire_key(contract: Any) -> Hashable:
+    """Identity of ib_async's AllLast request: the native contract's conId, else the contract."""
+    native = _native(contract)
+    con_id: Hashable | None = getattr(native, "conId", None)
+    return con_id if con_id else native
+
+
 def _is_version_refusal(message: str) -> bool:
     """True for an ib_async client/server version refusal (non-retryable)."""
     lowered = message.lower()
@@ -2452,21 +2459,33 @@ class IbGatewayTransport:
         del self._trades_streams[key]
         self._unhook_trades(stream)
         self._release_line()
+        wire = _wire_key(stream.contract)
+        if any(_wire_key(s.contract) == wire for s in self._trades_streams.values()):
+            return  # an alias of the same instrument still listens on the shared wire request
         try:
             self._ib.cancelTickByTickData(_native(stream.contract), "AllLast")
         except Exception as exc:
             logger.warning("IB cancel of trades stream %r failed: %s", stream.contract, exc)
 
-    def _resubscribe_trades(self, stream: _Stream, cancel_old: bool) -> None:
-        """Move a trades stream onto a freshly requested ticker."""
+    def _resubscribe_trades(
+        self, stream: _Stream, cancel_old: bool, cancelled: set[Hashable] | None = None
+    ) -> None:
+        """Move a trades stream onto a freshly requested ticker.
+
+        Aliases of one instrument share a single AllLast wire request: *cancelled* collects the
+        wire keys already cancelled in this pass, so the request is cancelled and reissued once.
+        """
         # ib_async keeps the ticker (and its tickByTicks list) while another stream feeds it;
         # the verdicts of ticks already in that list move to the replacement reqId. A foreign
         # list never matches in verdicts_for, so a stale carry-over is harmless.
         carried = self._trade_verdicts.entry(stream.verdict_id)
         try:
             self._unhook_trades(stream)
-            if cancel_old:
+            wire = _wire_key(stream.contract)
+            if cancel_old and (cancelled is None or wire not in cancelled):
                 self._ib.cancelTickByTickData(_native(stream.contract), "AllLast")
+                if cancelled is not None:
+                    cancelled.add(wire)
             self._request_trades(stream)
             if (
                 stream.ticker is not None
@@ -2486,8 +2505,9 @@ class IbGatewayTransport:
         Pass ``cancel_old=False`` after a full reconnect, where the old streams
         no longer exist server-side.
         """
+        cancelled: set[Hashable] = set()
         for trades in list(self._trades_streams.values()):
-            self._resubscribe_trades(trades, cancel_old)
+            self._resubscribe_trades(trades, cancel_old, cancelled)
         for stream in list(self._l1_streams.values()):
             self._resubscribe_stream(stream, cancel_old, depth=False)
         for stream in list(self._depth_streams.values()):

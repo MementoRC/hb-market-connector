@@ -2640,11 +2640,19 @@ class IbGatewayTransport:
             exc = MarketDataLinesExhaustedError(code, msg)
         else:
             return
-        self._drop_trades(stream)
-        subscribers = list(stream.subscribers)
-        stream.subscribers.clear()
-        for notify in subscribers:
-            notify(exc)
+        wire = _wire_key(stream.contract)
+        failed = [stream] + [
+            s
+            for s in self._trades_streams.values()
+            if s is not stream and _wire_key(s.contract) == wire
+        ]
+        for victim in failed:  # aliases share the dead wire request; the last drop cancels it once
+            self._drop_trades(victim)
+        for victim in failed:
+            subscribers = list(victim.subscribers)
+            victim.subscribers.clear()
+            for notify in subscribers:
+                notify(exc)
 
     def _on_stream_error(self, req_id: int, code: int, msg: str) -> None:
         """Route a permission or line-cap code IB reported against a persistent stream's reqId.

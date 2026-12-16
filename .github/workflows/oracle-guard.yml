@@ -1,62 +1,34 @@
-# T7 oracle store tamper guard: verifies MANIFEST.sha256 and requires a manifest
-# update whenever a PR touches tests/acceptance/oracle/.
-name: Oracle guard
+# Oracle Guard caller: delegates to ci-framework's reusable oracle guard.
+# Replaces the former inline "Oracle manifest" job (board oracle-git-configuration seq 216-218).
+#
+# Rules (ci-framework docs/oracle-guard.md):
+# - pull_request_target only: the guard always runs the BASE branch's copy of
+#   this file, so a pull request cannot rewrite the guard that judges it.
+#   Never add plain pull_request, paths: filters or merge_group here.
+# - This repo is public, so a repository Actions "Restrict events" policy must
+#   allow pull_request_target for this file only (enforcement active).
+# - Pinned to a full commit SHA of ci-framework development (merge of #541,
+#   approvals>=1 rules check) until a release tag contains it.
+name: Oracle Guard
 
 on:
-  push:
-    branches: [development]
-  pull_request:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  pull_request_target:
+    # "edited" re-runs the guard when a PR is retargeted to another base branch.
+    types: [opened, synchronize, reopened, edited]
 
 permissions: {}
 
 jobs:
   oracle-guard:
-    name: Oracle manifest
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
     permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
-        with:
-          environments: default
-
-      - name: Verify oracle manifest
-        run: pixi run oracle-verify
-
-      - name: Require manifest update with oracle changes
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          # Diff from the merge base so unrelated base-branch progress is not counted.
-          merge_base="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
-          changed="$(git diff --name-only "$merge_base" "$HEAD_SHA" -- tests/acceptance/ .github/workflows/oracle-guard.yml .github/CODEOWNERS)"
-          {
-            echo "### Protected files changed by this PR"
-            if [ -z "$changed" ]; then echo "none"; else printf -- '- %s\n' $changed; fi
-            echo
-            echo "The hash check alone is not the guarantee: a PR controls this workflow, the verifier"
-            echo "and the manifest. Review and approval (CODEOWNERS) plus"
-            echo "\`git diff <acceptance sha> -- tests/acceptance/\` are the hard guard."
-          } >> "$GITHUB_STEP_SUMMARY"
-          changed="$(git diff --name-only "$merge_base" "$HEAD_SHA" -- tests/acceptance/oracle/)"
-          if [ -z "$changed" ]; then
-            echo "no oracle changes"
-            exit 0
-          fi
-          if ! printf '%s\n' "$changed" | grep -qx 'tests/acceptance/oracle/MANIFEST.sha256'; then
-            echo "::error::tests/acceptance/oracle/ changed without MANIFEST.sha256"
-            printf '%s\n' "$changed"
-            exit 1
-          fi
+      contents: read  # fetch the pull request's objects
+      checks: read  # read the approver App's check-runs
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-oracle-guard.yml@6668b4c7c9b32af30b161d2f887bd063b6706a4e
+    with:
+      oracle-path: tests/acceptance/oracle/
+      manifest-path: tests/acceptance/oracle/MANIFEST.sha256
+      required-check-names: oracle-audit,cross-model-review  # check-runs the approver App posts
+      approver-app-id: '6065931'  # oracle-approver
+    secrets:
+      ORACLE_GUARD_RULES_APP_CLIENT_ID: ${{ secrets.ORACLE_GUARD_RULES_APP_CLIENT_ID }}
+      ORACLE_GUARD_RULES_APP_PRIVATE_KEY: ${{ secrets.ORACLE_GUARD_RULES_APP_PRIVATE_KEY }}

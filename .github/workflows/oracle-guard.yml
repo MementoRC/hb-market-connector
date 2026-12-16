@@ -13,6 +13,8 @@ name: Oracle Guard
 
 on:
   pull_request_target:
+    # "edited" re-runs the guard when a PR is retargeted to another base branch.
+    types: [opened, synchronize, reopened, edited]
 
 permissions: {}
 

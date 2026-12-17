@@ -8,14 +8,20 @@ Contract the implementation must provide on ``OrdersMixin.place_orders_batch``:
 
 - Any order dict with both ``userref`` and ``cl_ord_id`` raises ``ValueError`` before a request.
 - Any order dict with ``cl_ord_id`` and a ``close[...]`` key raises ``ValueError`` before a request.
+- Any order dict with ``cl_ord_id`` and a nested ``close`` key raises ``ValueError``
+  before a request.
+- Non-dict batch entries raise ``ValueError`` naming the index before a request.
+- Non-str keys in an order dict never crash the guard; the conflict is still reported
+  as ``ValueError``.
 - Every order in the batch is checked, not only the first.
-- Valid combinations are sent unchanged.
+- Valid combinations are sent unchanged, and the caller's input is not mutated.
 
 Fixtures and transport mocking are copied from ``test_amend_edit_batch_117.py``.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -123,14 +129,18 @@ class TestUserrefWithClOrdId:
     """Rule 1: ``userref`` and ``cl_ord_id`` on the same order is rejected before any request."""
 
     async def test_single_bad_order_rejected_before_send(
-        self, orders: _Orders, send: AsyncMock
+        self, orders: _Orders, send: AsyncMock, limiter: RateLimiter
     ) -> None:
         batch = [_plain(userref="7", cl_ord_id=CL_ORD_ID), _plain()]
 
-        with pytest.raises(ValueError, match="userref"):
+        with (
+            patch.object(limiter, "reserve", new_callable=AsyncMock) as reserve,
+            pytest.raises(ValueError, match="userref"),
+        ):
             await orders.place_orders_batch(PAIR, batch)
 
         send.assert_not_called()
+        reserve.assert_not_called()
 
     async def test_bad_order_in_second_position_rejected_before_send(
         self, orders: _Orders, send: AsyncMock
@@ -158,6 +168,70 @@ class TestClOrdIdWithCloseKey:
         send.assert_not_called()
 
 
+class TestNonStrKeyBeforeCloseKey:
+    """A non-str key must not crash the guard; the cl_ord_id/close conflict is still reported."""
+
+    async def test_non_str_key_before_close_key_raises_conflict(
+        self, orders: _Orders, send: AsyncMock
+    ) -> None:
+        bad: dict[Any, Any] = {
+            1: "x",
+            **_plain(cl_ord_id=CL_ORD_ID, **{"close[ordertype]": "limit"}),
+        }
+        batch = [bad, _plain()]
+
+        with pytest.raises(ValueError, match="cl_ord_id|close"):
+            await orders.place_orders_batch(PAIR, batch)
+
+        send.assert_not_called()
+
+
+class TestNonDictEntry:
+    """A batch entry that is not a dict is rejected before any request, naming its index."""
+
+    @pytest.mark.parametrize("entry", [None, ["cl_ord_id", CL_ORD_ID]])
+    async def test_non_dict_entry_rejected_naming_index(
+        self, orders: _Orders, send: AsyncMock, entry: object
+    ) -> None:
+        batch: list[Any] = [_plain(), entry]
+
+        with pytest.raises(ValueError, match=r"\b1\b"):
+            await orders.place_orders_batch(PAIR, batch)
+
+        send.assert_not_called()
+
+
+class TestNestedCloseForm:
+    """Nested ``close`` dict is treated like ``close[...]`` keys for the cl_ord_id rule."""
+
+    async def test_cl_ord_id_with_nested_close_rejected_before_send(
+        self, orders: _Orders, send: AsyncMock
+    ) -> None:
+        bad = {**_plain(cl_ord_id=CL_ORD_ID), "close": {"ordertype": "limit", "price": "1"}}
+        batch = [bad, _plain()]
+
+        with pytest.raises(ValueError, match="cl_ord_id|close"):
+            await orders.place_orders_batch(PAIR, batch)
+
+        send.assert_not_called()
+
+    async def test_userref_with_nested_close_sent_unchanged(
+        self, orders: _Orders, send: AsyncMock
+    ) -> None:
+        batch = [
+            {**_plain(userref="7"), "close": {"ordertype": "limit", "price": "31000"}},
+            _plain(userref="8"),
+        ]
+        expected = copy.deepcopy(batch)
+
+        txids = await orders.place_orders_batch(PAIR, batch)
+
+        assert len(txids) == 2
+        sent = _body(_calls_to(send, "AddOrderBatch")[0])
+        assert sent["orders"] == expected
+        assert batch == expected
+
+
 class TestEveryOrderChecked:
     """Rule 3: the guard covers every order in the batch, not only the first."""
 
@@ -176,7 +250,7 @@ class TestEveryOrderChecked:
 
 
 class TestValidCombinationsUnchanged:
-    """Rule 4: valid combinations are sent, and the payload orders equal the input."""
+    """Rule 4: valid combinations are sent, payload equals input, input is not mutated."""
 
     async def test_userref_with_close_key_sent_unchanged(
         self, orders: _Orders, send: AsyncMock
@@ -185,27 +259,33 @@ class TestValidCombinationsUnchanged:
             _plain(userref="7", **{"close[ordertype]": "limit", "close[price]": "31000"}),
             _plain(userref="8"),
         ]
+        expected = copy.deepcopy(batch)
 
         txids = await orders.place_orders_batch(PAIR, batch)
 
         assert len(txids) == 2
         sent = _body(_calls_to(send, "AddOrderBatch")[0])
-        assert sent["orders"] == batch
+        assert sent["orders"] == expected
+        assert batch == expected
 
     async def test_cl_ord_id_alone_sent_unchanged(self, orders: _Orders, send: AsyncMock) -> None:
         batch = [_plain(cl_ord_id=CL_ORD_ID), _plain(cl_ord_id="cl-389-client-2")]
+        expected = copy.deepcopy(batch)
 
         txids = await orders.place_orders_batch(PAIR, batch)
 
         assert len(txids) == 2
         sent = _body(_calls_to(send, "AddOrderBatch")[0])
-        assert sent["orders"] == batch
+        assert sent["orders"] == expected
+        assert batch == expected
 
     async def test_userref_alone_sent_unchanged(self, orders: _Orders, send: AsyncMock) -> None:
         batch = [_plain(userref="7"), _plain(userref="8")]
+        expected = copy.deepcopy(batch)
 
         txids = await orders.place_orders_batch(PAIR, batch)
 
         assert len(txids) == 2
         sent = _body(_calls_to(send, "AddOrderBatch")[0])
-        assert sent["orders"] == batch
+        assert sent["orders"] == expected
+        assert batch == expected

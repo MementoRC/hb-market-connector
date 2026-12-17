@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -32,6 +33,7 @@ import pytest
 from rate_limit.testing import ManualClock
 
 from market_connector.exchanges.kraken.endpoints import ENDPOINT_REGISTRY
+from market_connector.exchanges.kraken.mixins import orders as orders_mod
 from market_connector.exchanges.kraken.mixins.orders import OrdersMixin
 from market_connector.exchanges.kraken.specs import KRAKEN_RATE_LIMIT_SPEC
 from market_connector.rate_limits.limiter import limiter_from_tiered_spec
@@ -315,3 +317,54 @@ class TestPayloadSnapshotAfterValidation:
         sent = _body(_calls_to(send, "AddOrderBatch")[0])
         assert "userref" not in sent["orders"][0]
         assert sent["orders"][0] == expected[0]
+
+
+class _LockedDict(dict):  # type: ignore[type-arg]
+    """A dict subclass carrying a non-copyable attribute (#420 Codex r3)."""
+
+
+class TestMatchingUnitsFromSnapshot:
+    """Matching units must come from the validated snapshot, not the caller's list (#420 r3)."""
+
+    async def test_units_computed_from_snapshot_after_room_await(
+        self, orders: _Orders, rest: RestConnectorBase
+    ) -> None:
+        batch: list[Any] = [_plain() for _ in range(5)]
+
+        def _clear_caller_input(*_args: Any, **_kwargs: Any) -> None:
+            batch.clear()
+
+        with (
+            patch.object(
+                orders_mod,
+                "_ensure_room",
+                new_callable=AsyncMock,
+                side_effect=_clear_caller_input,
+            ),
+            patch.object(rest, "request", wraps=rest.request) as request_spy,
+        ):
+            txids = await orders.place_orders_batch(PAIR, batch)
+
+        assert len(txids) == 5
+        batch_calls = [c for c in request_spy.call_args_list if c.args[0] == "add_order_batch"]
+        # ceil(5 / 2) == 3 matching units; a caller list cleared mid-await would give 0.
+        assert batch_calls[0].kwargs["pools"] == {f"matching:{PAIR}": 3}
+
+
+class TestPlainDictSnapshot:
+    """Dict subclasses with non-copyable attributes are snapshotted as plain dicts (#420 r3)."""
+
+    async def test_dict_subclass_with_lock_attr_sent_as_plain_dict(
+        self, orders: _Orders, send: AsyncMock
+    ) -> None:
+        locked = _LockedDict(_plain(userref="7"))
+        locked.lock = threading.Lock()  # type: ignore[attr-defined]
+        batch: list[Any] = [locked, _plain(userref="8")]
+
+        txids = await orders.place_orders_batch(PAIR, batch)
+
+        assert len(txids) == 2
+        sent = _body(_calls_to(send, "AddOrderBatch")[0])
+        assert type(sent["orders"][0]) is dict
+        assert sent["orders"][0] == dict(locked)
+        assert sent["orders"][1] == _plain(userref="8")

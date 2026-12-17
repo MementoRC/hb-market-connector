@@ -534,6 +534,23 @@ async def _send_add_order(
 # ---------------------------------------------------------------------------
 
 
+def _validate_batch_order_params(orders: Sequence[dict[str, object]]) -> None:
+    """Reject, before any request, batch orders Kraken refuses (#389).
+
+    Kraken rejects a ``userref`` together with a ``cl_ord_id``
+    ("EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"),
+    and a ``cl_ord_id`` on a conditional close
+    ("EOrder:cl_ord_id is not supported on conditional close"). Every order is checked.
+    """
+    for index, order in enumerate(orders):
+        if "cl_ord_id" not in order:
+            continue
+        if "userref" in order:
+            raise ValueError(f"Batch order {index}: userref and cl_ord_id are mutually exclusive")
+        if any(key.startswith("close[") for key in order):
+            raise ValueError(f"Batch order {index}: Kraken rejects cl_ord_id on conditional close")
+
+
 class OrdersMixin:
     # Monotonic seconds source for order ageing; tests inject a manual clock.
     _order_clock: Callable[[], float] = staticmethod(time.monotonic)
@@ -804,12 +821,17 @@ class OrdersMixin:
 
         Raises:
             GatewayNotStartedError: If the gateway is not ready.
-            ValueError: If there are not 2 to 15 orders (nothing is sent).
+            ValueError: If there are not 2 to 15 orders, or any order carries both
+                ``userref`` and ``cl_ord_id``, or ``cl_ord_id`` with a ``close[...]``
+                key (#389); nothing is sent.
         """
         if not self.ready:
             raise GatewayNotStartedError("Gateway not started")
         if not 2 <= len(orders) <= 15:
             raise ValueError(f"A batch takes 2 to 15 orders, got {len(orders)}")
+        # #389: Kraken rejects these combinations per order, so the whole batch is checked
+        # up front. Valid orders are sent exactly as given.
+        _validate_batch_order_params(orders)
 
         body: dict[str, object] = {"pair": trading_pair, "orders": list(orders)}
         await _ensure_room(self, trading_pair, len(orders))

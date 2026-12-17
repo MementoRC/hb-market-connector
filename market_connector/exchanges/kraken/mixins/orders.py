@@ -534,20 +534,29 @@ async def _send_add_order(
 # ---------------------------------------------------------------------------
 
 
+def _is_close_key(key: object) -> bool:
+    """True for flat ``close[...]`` keys and for Kraken's nested ``close`` object form."""
+    return isinstance(key, str) and (key == "close" or key.startswith("close["))
+
+
 def _validate_batch_order_params(orders: Sequence[dict[str, object]]) -> None:
     """Reject, before any request, batch orders Kraken refuses (#389).
 
     Kraken rejects a ``userref`` together with a ``cl_ord_id``
     ("EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"),
-    and a ``cl_ord_id`` on a conditional close
-    ("EOrder:cl_ord_id is not supported on conditional close"). Every order is checked.
+    and a ``cl_ord_id`` on a conditional close, whether sent as flat ``close[...]`` keys
+    or as Kraken's nested ``close`` object
+    ("EOrder:cl_ord_id is not supported on conditional close"). Every order is checked,
+    and non-dict entries are rejected by index rather than crashing the guard.
     """
     for index, order in enumerate(orders):
+        if not isinstance(order, dict):
+            raise ValueError(f"Batch order at index {index} must be a dict")
         if "cl_ord_id" not in order:
             continue
         if "userref" in order:
             raise ValueError(f"Batch order {index}: userref and cl_ord_id are mutually exclusive")
-        if any(key.startswith("close[") for key in order):
+        if any(_is_close_key(key) for key in order):
             raise ValueError(f"Batch order {index}: Kraken rejects cl_ord_id on conditional close")
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import math
 import time
@@ -828,21 +829,27 @@ class OrdersMixin:
 
         The matching counter is charged ``ceil(len(orders) / 2)``.
 
+        The sent payload is a snapshot taken before validation (#420), so later caller
+        mutations, including during the rate-limit wait, never reach the wire.
+
         Raises:
             GatewayNotStartedError: If the gateway is not ready.
-            ValueError: If there are not 2 to 15 orders, or any order carries both
-                ``userref`` and ``cl_ord_id``, or ``cl_ord_id`` with a ``close[...]``
-                key (#389); nothing is sent.
+            ValueError: If there are not 2 to 15 orders; any entry is not a dict; any
+                order carries both ``userref`` and ``cl_ord_id``; or any order carries
+                ``cl_ord_id`` with a ``close[...]`` key or a nested ``close`` object
+                (#389). Nothing is sent.
         """
         if not self.ready:
             raise GatewayNotStartedError("Gateway not started")
         if not 2 <= len(orders) <= 15:
             raise ValueError(f"A batch takes 2 to 15 orders, got {len(orders)}")
-        # #389: Kraken rejects these combinations per order, so the whole batch is checked
-        # up front. Valid orders are sent exactly as given.
-        _validate_batch_order_params(orders)
+        # #389/#420: snapshot first, validate the snapshot, and send only the snapshot.
+        snapshot: list[dict[str, object]] = [
+            copy.deepcopy(order) if isinstance(order, dict) else order for order in orders
+        ]
+        _validate_batch_order_params(snapshot)
 
-        body: dict[str, object] = {"pair": trading_pair, "orders": list(orders)}
+        body: dict[str, object] = {"pair": trading_pair, "orders": snapshot}
         await _ensure_room(self, trading_pair, len(orders))
         response = await _request_keyed(
             self._rest, "add_order_batch", trading_pair, body, math.ceil(len(orders) / 2)

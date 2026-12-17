@@ -845,14 +845,15 @@ class OrdersMixin:
             raise ValueError(f"A batch takes 2 to 15 orders, got {len(orders)}")
         # #389/#420: snapshot first, validate the snapshot, and send only the snapshot.
         snapshot: list[dict[str, object]] = [
-            copy.deepcopy(order) if isinstance(order, dict) else order for order in orders
+            {k: copy.deepcopy(v) for k, v in order.items()} if isinstance(order, dict) else order
+            for order in orders
         ]
         _validate_batch_order_params(snapshot)
 
         body: dict[str, object] = {"pair": trading_pair, "orders": snapshot}
-        await _ensure_room(self, trading_pair, len(orders))
+        await _ensure_room(self, trading_pair, len(snapshot))
         response = await _request_keyed(
-            self._rest, "add_order_batch", trading_pair, body, math.ceil(len(orders) / 2)
+            self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)
         )
         envelope = KrakenResponse[AddOrderBatchResult].model_validate(response.raw)
         raise_on_kraken_error(envelope.error)

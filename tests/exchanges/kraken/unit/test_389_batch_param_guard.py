@@ -289,3 +289,29 @@ class TestValidCombinationsUnchanged:
         sent = _body(_calls_to(send, "AddOrderBatch")[0])
         assert sent["orders"] == expected
         assert batch == expected
+
+
+class TestPayloadSnapshotAfterValidation:
+    """The sent payload must be the validated snapshot, not the live caller dicts.
+
+    A caller mutation that lands while the rate limiter is awaited must not reach the wire.
+    """
+
+    async def test_mutation_during_reserve_not_sent(
+        self, orders: _Orders, send: AsyncMock, limiter: RateLimiter
+    ) -> None:
+        batch: list[Any] = [_plain(cl_ord_id=CL_ORD_ID), _plain()]
+        expected = copy.deepcopy(batch)
+
+        def _mutate_caller_input(*_args: Any, **_kwargs: Any) -> None:
+            batch[0]["userref"] = 7
+
+        with patch.object(
+            limiter, "reserve", new_callable=AsyncMock, side_effect=_mutate_caller_input
+        ):
+            txids = await orders.place_orders_batch(PAIR, batch)
+
+        assert len(txids) == 2
+        sent = _body(_calls_to(send, "AddOrderBatch")[0])
+        assert "userref" not in sent["orders"][0]
+        assert sent["orders"][0] == expected[0]

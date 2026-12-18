@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 from dataclasses import replace
+from decimal import Decimal
 from string import Formatter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode, urlparse
@@ -26,6 +27,13 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from market_connector.transport.endpoint import Endpoint
+
+
+def _json_default(value: object) -> str:
+    """``json.dumps`` hook: Decimal as its plain string; anything else is a TypeError."""
+    if isinstance(value, Decimal):
+        return str(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def _parse_retry_after(raw_response: httpx.Response) -> float | None:
@@ -291,7 +299,14 @@ class RestConnectorBase:
         content_type = "application/json"
         body_format = getattr(active_signer, "body_format", BodyFormat.JSON)
         is_body_call = endpoint.method.upper() != "GET"
-        if is_body_call and body_format is BodyFormat.FORM_URLENCODED:
+        if is_body_call and endpoint.json_body:
+            # Serialised once; the signer signs and the transport sends this exact string.
+            req = replace(
+                req,
+                body=json.dumps(data or {}, default=_json_default),
+                headers={"Content-Type": content_type, **req.headers},
+            )
+        elif is_body_call and body_format is BodyFormat.FORM_URLENCODED:
             req = replace(req, body=urlencode(data or {}))
             content_type = "application/x-www-form-urlencoded"
         elif is_body_call and data:

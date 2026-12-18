@@ -22,3 +22,8 @@ class Endpoint:
     # False for calls that create or modify an order: the REST loop sends them once and
     # never retries (a lost reply may hide an accepted order).
     idempotent: bool = True
+    # True for a signed call whose body is JSON even when the signer's default body format
+    # is form-urlencoded (Kraken batch endpoints). ``data`` is serialised once to a JSON
+    # string (Decimal as plain str, other non-JSON values raise TypeError) that is signed
+    # and sent verbatim; a BODY_FIELD nonce is injected as a top-level JSON integer.
+    json_body: bool = False

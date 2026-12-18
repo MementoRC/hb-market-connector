@@ -46,6 +46,11 @@ ENDPOINT_REGISTRY: dict[str, Endpoint] = {
     "cancel_order": Endpoint(path="/0/private/CancelOrder", method="POST"),
     "amend_order": Endpoint(path="/0/private/AmendOrder", method="POST"),
     "edit_order": Endpoint(path="/0/private/EditOrder", method="POST", idempotent=False),
-    "add_order_batch": Endpoint(path="/0/private/AddOrderBatch", method="POST", idempotent=False),
-    "cancel_order_batch": Endpoint(path="/0/private/CancelOrderBatch", method="POST"),
+    # Batch endpoints take a JSON body (top-level integer nonce), unlike the form-encoded rest.
+    "add_order_batch": Endpoint(
+        path="/0/private/AddOrderBatch", method="POST", idempotent=False, json_body=True
+    ),
+    "cancel_order_batch": Endpoint(
+        path="/0/private/CancelOrderBatch", method="POST", json_body=True
+    ),
 }

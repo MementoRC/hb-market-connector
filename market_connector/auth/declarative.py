@@ -29,6 +29,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import os
 import threading
 import time
@@ -136,6 +137,14 @@ def _serialise_body(body: str | bytes | None, fmt: BodyFormat) -> str:
     if isinstance(body, bytes):
         body = body.decode("utf-8")
     return body  # caller is responsible for format; just return as-is
+
+
+def _is_json_request(request: Request) -> bool:
+    """True when the caller marked the request body as JSON via its Content-Type header."""
+    return any(
+        name.lower() == "content-type" and str(value).lower().startswith("application/json")
+        for name, value in request.headers.items()
+    )
 
 
 _time_nonce_lock = threading.Lock()
@@ -401,7 +410,8 @@ class DeclarativeRestSigner:
 
         # 3. Serialise body; a BODY_FIELD nonce is part of the signed (and sent) body
         body_str = _serialise_body(request.body, spec.recipe.body_format)
-        body_str = self._with_body_nonce(spec, nonce, body_str)
+        json_body = _is_json_request(request)
+        body_str = self._with_body_nonce(spec, nonce, body_str, json_body=json_body)
 
         # 4. Build base context (variables available for sig-input template)
         ctx: dict[str, str] = {
@@ -448,7 +458,7 @@ class DeclarativeRestSigner:
 
         # 11. Inject nonce into its placement (if applicable)
         new_headers, new_body_str, new_qs = self._inject_nonce(
-            spec, nonce, new_headers, body_str, dict(request.qs_params)
+            spec, nonce, new_headers, body_str, dict(request.qs_params), json_body=json_body
         )
 
         # 12. Apply body_inject fields
@@ -519,11 +529,22 @@ class DeclarativeRestSigner:
         return BodyFormat.JSON
 
     @staticmethod
-    def _with_body_nonce(spec: HmacSigningSpec, nonce: str, body_str: str) -> str:
-        """Prepend ``<field>=<nonce>`` to a BODY_FIELD form body unless already present."""
+    def _with_body_nonce(
+        spec: HmacSigningSpec, nonce: str, body_str: str, *, json_body: bool = False
+    ) -> str:
+        """Add the nonce to a BODY_FIELD body unless already present.
+
+        Form bodies get ``<field>=<nonce>&`` prepended; with ``json_body`` the body is a
+        JSON object and ``<field>`` is added as a leading integer member.
+        """
         field = spec.nonce.field_name
         if spec.nonce.placement is not NoncePlacement.BODY_FIELD or not field:
             return body_str
+        if json_body:
+            members = json.loads(body_str) if body_str else {}
+            if field in members:
+                return body_str
+            return json.dumps({field: int(nonce), **members})
         if field in urllib.parse.parse_qs(body_str, keep_blank_values=True):
             return body_str
         return f"{field}={nonce}&{body_str}" if body_str else f"{field}={nonce}"
@@ -535,6 +556,8 @@ class DeclarativeRestSigner:
         headers: dict,
         body_str: str,
         qs_params: dict,
+        *,
+        json_body: bool = False,
     ) -> tuple[dict, str, dict]:
         """Inject nonce into the request per NoncePlacement (outside output templates)."""
         placement = spec.nonce.placement
@@ -543,7 +566,7 @@ class DeclarativeRestSigner:
         if placement is NoncePlacement.HEADER and field:
             headers[field] = nonce
         elif placement is NoncePlacement.BODY_FIELD and field:
-            body_str = self._with_body_nonce(spec, nonce, body_str)
+            body_str = self._with_body_nonce(spec, nonce, body_str, json_body=json_body)
         elif placement is NoncePlacement.QS_FIELD and field:
             qs_params[field] = nonce
         # SIG_ONLY and NONE: nonce used in template only, not injected

@@ -77,9 +77,7 @@ def _assert_json(request: httpx.Request) -> dict[str, Any]:
     body = json.loads(request.content.decode("utf-8"))
     assert isinstance(body, dict), f"JSON body is not an object: {body!r}"
     nonce = body.get("nonce")
-    assert (isinstance(nonce, int) and not isinstance(nonce, bool)) or (
-        isinstance(nonce, str) and nonce.isdigit()
-    ), f"nonce is not numeric: {nonce!r}"
+    assert type(nonce) is int, f"nonce is not a JSON integer: {nonce!r}"
     return body
 
 

@@ -325,6 +325,11 @@ class RestConnectorBase:
         if is_body_call and req.body is not None:
             content = req.body if isinstance(req.body, str) else req.body.decode("utf-8")
             send_headers = {k: v for k, v in req.headers.items() if k.lower() != "content-type"}
+            if not (endpoint.json_body or body_format is BodyFormat.FORM_URLENCODED):
+                # Generic signer-JSON path: a caller/signer Content-Type overrides the default.
+                for key, value in req.headers.items():
+                    if key.lower() == "content-type":
+                        content_type = value
             return req, content, None, {"Content-Type": content_type, **send_headers}
         return req, None, None, req.headers
 

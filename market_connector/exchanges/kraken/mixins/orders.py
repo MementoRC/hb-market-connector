@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import math
 import time
@@ -534,6 +535,32 @@ async def _send_add_order(
 # ---------------------------------------------------------------------------
 
 
+def _is_close_key(key: object) -> bool:
+    """True for flat ``close[...]`` keys and for Kraken's nested ``close`` object form."""
+    return isinstance(key, str) and (key == "close" or key.startswith("close["))
+
+
+def _validate_batch_order_params(orders: Sequence[dict[str, object]]) -> None:
+    """Reject, before any request, batch orders Kraken refuses (#389).
+
+    Kraken rejects a ``userref`` together with a ``cl_ord_id``
+    ("EGeneral:Invalid arguments:request cannot contain both userref and cl_ord_id"),
+    and a ``cl_ord_id`` on a conditional close, whether sent as flat ``close[...]`` keys
+    or as Kraken's nested ``close`` object
+    ("EOrder:cl_ord_id is not supported on conditional close"). Every order is checked,
+    and non-dict entries are rejected by index rather than crashing the guard.
+    """
+    for index, order in enumerate(orders):
+        if not isinstance(order, dict):
+            raise ValueError(f"Batch order at index {index} must be a dict")
+        if "cl_ord_id" not in order:
+            continue
+        if "userref" in order:
+            raise ValueError(f"Batch order {index}: userref and cl_ord_id are mutually exclusive")
+        if any(_is_close_key(key) for key in order):
+            raise ValueError(f"Batch order {index}: Kraken rejects cl_ord_id on conditional close")
+
+
 class OrdersMixin:
     # Monotonic seconds source for order ageing; tests inject a manual clock.
     _order_clock: Callable[[], float] = staticmethod(time.monotonic)
@@ -802,19 +829,31 @@ class OrdersMixin:
 
         The matching counter is charged ``ceil(len(orders) / 2)``.
 
+        The sent payload is a snapshot taken before validation (#420), so later caller
+        mutations, including during the rate-limit wait, never reach the wire.
+
         Raises:
             GatewayNotStartedError: If the gateway is not ready.
-            ValueError: If there are not 2 to 15 orders (nothing is sent).
+            ValueError: If there are not 2 to 15 orders; any entry is not a dict; any
+                order carries both ``userref`` and ``cl_ord_id``; or any order carries
+                ``cl_ord_id`` with a ``close[...]`` key or a nested ``close`` object
+                (#389). Nothing is sent.
         """
         if not self.ready:
             raise GatewayNotStartedError("Gateway not started")
         if not 2 <= len(orders) <= 15:
             raise ValueError(f"A batch takes 2 to 15 orders, got {len(orders)}")
+        # #389/#420: snapshot first, validate the snapshot, and send only the snapshot.
+        snapshot: list[dict[str, object]] = [
+            {k: copy.deepcopy(v) for k, v in order.items()} if isinstance(order, dict) else order
+            for order in orders
+        ]
+        _validate_batch_order_params(snapshot)
 
-        body: dict[str, object] = {"pair": trading_pair, "orders": list(orders)}
-        await _ensure_room(self, trading_pair, len(orders))
+        body: dict[str, object] = {"pair": trading_pair, "orders": snapshot}
+        await _ensure_room(self, trading_pair, len(snapshot))
         response = await _request_keyed(
-            self._rest, "add_order_batch", trading_pair, body, math.ceil(len(orders) / 2)
+            self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)
         )
         envelope = KrakenResponse[AddOrderBatchResult].model_validate(response.raw)
         raise_on_kraken_error(envelope.error)

@@ -882,6 +882,8 @@ class OrdersMixin:
         """
         if not self.ready:
             raise GatewayNotStartedError("Gateway not started")
+        # Snapshot first: the caller may mutate its sequence while the limiter is awaited.
+        orders = tuple(orders)
         if not 1 <= len(orders) <= 50:
             raise ValueError(f"A cancel batch takes 1 to 50 orders, got {len(orders)}")
 

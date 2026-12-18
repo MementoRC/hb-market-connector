@@ -11,8 +11,10 @@ Rate-limit pool assignments reference the ``rate_limit_pool`` keys declared in
                      Endpoint dataclass carries only a single ``rate_limit_pool``
                      field (the *primary* pool) so we use ``"matching"`` here.
 
-All private endpoints accept POST with a form-encoded body (BodyFormat.FORM_URLENCODED
-is set in Stage 1 KRAKEN_HMAC_SPEC; the transport layer encodes automatically).
+Private endpoints accept POST. Every private POST is form-urlencoded
+(BodyFormat.FORM_URLENCODED is set in Stage 1 KRAKEN_HMAC_SPEC; the transport layer
+encodes automatically), except AddOrderBatch and CancelOrderBatch: those send
+``application/json`` with an integer nonce (``Endpoint.json_body``).
 """
 
 from market_connector.transport.endpoint import Endpoint
@@ -46,6 +48,11 @@ ENDPOINT_REGISTRY: dict[str, Endpoint] = {
     "cancel_order": Endpoint(path="/0/private/CancelOrder", method="POST"),
     "amend_order": Endpoint(path="/0/private/AmendOrder", method="POST"),
     "edit_order": Endpoint(path="/0/private/EditOrder", method="POST", idempotent=False),
-    "add_order_batch": Endpoint(path="/0/private/AddOrderBatch", method="POST", idempotent=False),
-    "cancel_order_batch": Endpoint(path="/0/private/CancelOrderBatch", method="POST"),
+    # Batch endpoints take a JSON body (top-level integer nonce), unlike the form-encoded rest.
+    "add_order_batch": Endpoint(
+        path="/0/private/AddOrderBatch", method="POST", idempotent=False, json_body=True
+    ),
+    "cancel_order_batch": Endpoint(
+        path="/0/private/CancelOrderBatch", method="POST", json_body=True
+    ),
 }

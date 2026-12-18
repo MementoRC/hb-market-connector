@@ -11,8 +11,10 @@ Rate-limit pool assignments reference the ``rate_limit_pool`` keys declared in
                      Endpoint dataclass carries only a single ``rate_limit_pool``
                      field (the *primary* pool) so we use ``"matching"`` here.
 
-All private endpoints accept POST with a form-encoded body (BodyFormat.FORM_URLENCODED
-is set in Stage 1 KRAKEN_HMAC_SPEC; the transport layer encodes automatically).
+Private endpoints accept POST. Every private POST is form-urlencoded
+(BodyFormat.FORM_URLENCODED is set in Stage 1 KRAKEN_HMAC_SPEC; the transport layer
+encodes automatically), except AddOrderBatch and CancelOrderBatch: those send
+``application/json`` with an integer nonce (``Endpoint.json_body``).
 """
 
 from market_connector.transport.endpoint import Endpoint

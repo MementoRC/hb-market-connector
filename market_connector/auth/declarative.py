@@ -535,16 +535,19 @@ class DeclarativeRestSigner:
         """Add the nonce to a BODY_FIELD body unless already present.
 
         Form bodies get ``<field>=<nonce>&`` prepended; with ``json_body`` the body is a
-        JSON object and ``<field>`` is added as a leading integer member.
+        JSON object whose ``<field>`` member is set to the nonce, overwriting any caller
+        value (an integer when the spec opts in via ``json_integer``).
         """
         field = spec.nonce.field_name
         if spec.nonce.placement is not NoncePlacement.BODY_FIELD or not field:
             return body_str
         if json_body:
             members = json.loads(body_str) if body_str else {}
-            if field in members:
-                return body_str
-            return json.dumps({field: int(nonce), **members})
+            if not isinstance(members, dict):
+                raise TypeError(f"JSON body must be an object, got {type(members).__name__}")
+            members.pop(field, None)
+            value: str | int = int(nonce) if spec.nonce.json_integer else nonce
+            return json.dumps({field: value, **members}, allow_nan=False)
         if field in urllib.parse.parse_qs(body_str, keep_blank_values=True):
             return body_str
         return f"{field}={nonce}&{body_str}" if body_str else f"{field}={nonce}"

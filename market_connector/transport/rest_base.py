@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 def _json_default(value: object) -> str:
     """``json.dumps`` hook: Decimal as its plain string; anything else is a TypeError."""
     if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Decimal {value} is not finite; NaN/Infinity cannot be sent as JSON")
         return str(value)
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
@@ -301,10 +303,18 @@ class RestConnectorBase:
         is_body_call = endpoint.method.upper() != "GET"
         if is_body_call and endpoint.json_body:
             # Serialised once; the signer signs and the transport sends this exact string.
+            payload = {} if data is None else data
+            if not isinstance(payload, dict):
+                raise TypeError(
+                    f"json_body endpoint requires an object payload, got {type(payload).__name__}"
+                )
             req = replace(
                 req,
-                body=json.dumps(data or {}, default=_json_default),
-                headers={"Content-Type": content_type, **req.headers},
+                body=json.dumps(payload, default=_json_default, allow_nan=False),
+                headers={
+                    **{k: v for k, v in req.headers.items() if k.lower() != "content-type"},
+                    "Content-Type": content_type,
+                },
             )
         elif is_body_call and body_format is BodyFormat.FORM_URLENCODED:
             req = replace(req, body=urlencode(data or {}))

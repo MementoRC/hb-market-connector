@@ -14,7 +14,7 @@ from urllib.parse import quote, urlencode, urlparse
 import httpx
 from rate_limit import RateLimit, RateLimiter
 
-from market_connector.auth.protocols import Request, Signer
+from market_connector.auth.protocols import JsonBodyRequest, Request, Signer
 from market_connector.auth.spec import BodyFormat
 from market_connector.exceptions import (
     AuthenticationError,
@@ -308,13 +308,13 @@ class RestConnectorBase:
                 raise TypeError(
                     f"json_body endpoint requires an object payload, got {type(payload).__name__}"
                 )
-            req = replace(
-                req,
+            req = JsonBodyRequest(
+                method=req.method,
+                url=req.url,
+                path=req.path,
+                headers=req.headers,
                 body=json.dumps(payload, default=_json_default, allow_nan=False),
-                headers={
-                    **{k: v for k, v in req.headers.items() if k.lower() != "content-type"},
-                    "Content-Type": content_type,
-                },
+                qs_params=req.qs_params,
             )
         elif is_body_call and body_format is BodyFormat.FORM_URLENCODED:
             req = replace(req, body=urlencode(data or {}))
@@ -324,7 +324,8 @@ class RestConnectorBase:
         req = await active_signer.sign(req)
         if is_body_call and req.body is not None:
             content = req.body if isinstance(req.body, str) else req.body.decode("utf-8")
-            return req, content, None, {"Content-Type": content_type, **req.headers}
+            send_headers = {k: v for k, v in req.headers.items() if k.lower() != "content-type"}
+            return req, content, None, {"Content-Type": content_type, **send_headers}
         return req, None, None, req.headers
 
     async def close(self) -> None:

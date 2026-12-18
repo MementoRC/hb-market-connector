@@ -41,6 +41,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from market_connector.auth.protocols import JsonBodyRequest
 from market_connector.auth.spec import (
     BearerTokenSpec,
     BodyFormat,
@@ -137,14 +138,6 @@ def _serialise_body(body: str | bytes | None, fmt: BodyFormat) -> str:
     if isinstance(body, bytes):
         body = body.decode("utf-8")
     return body  # caller is responsible for format; just return as-is
-
-
-def _is_json_request(request: Request) -> bool:
-    """True when the caller marked the request body as JSON via its Content-Type header."""
-    return any(
-        name.lower() == "content-type" and str(value).lower().startswith("application/json")
-        for name, value in request.headers.items()
-    )
 
 
 _time_nonce_lock = threading.Lock()
@@ -410,7 +403,7 @@ class DeclarativeRestSigner:
 
         # 3. Serialise body; a BODY_FIELD nonce is part of the signed (and sent) body
         body_str = _serialise_body(request.body, spec.recipe.body_format)
-        json_body = _is_json_request(request)
+        json_body = isinstance(request, JsonBodyRequest)
         body_str = self._with_body_nonce(spec, nonce, body_str, json_body=json_body)
 
         # 4. Build base context (variables available for sig-input template)

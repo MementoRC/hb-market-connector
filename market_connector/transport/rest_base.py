@@ -29,6 +29,18 @@ if TYPE_CHECKING:
     from market_connector.transport.endpoint import Endpoint
 
 
+def _settle_content_type(headers: dict[str, str], required: str) -> dict[str, str]:
+    """Return headers with exactly one Content-Type of the required media type.
+
+    A supplied value whose media type matches is kept verbatim (parameters included);
+    a differing or absent one becomes the bare required type.
+    """
+    supplied = next((v for k, v in headers.items() if k.lower() == "content-type"), None)
+    keep = supplied is not None and supplied.split(";", 1)[0].strip().lower() == required
+    rest = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+    return {**rest, "Content-Type": supplied if keep and supplied else required}
+
+
 def _json_default(value: object) -> str:
     """``json.dumps`` hook: Decimal as its plain string; anything else is a TypeError."""
     if isinstance(value, Decimal):
@@ -321,11 +333,20 @@ class RestConnectorBase:
             content_type = "application/x-www-form-urlencoded"
         elif is_body_call and data:
             req = replace(req, body=json.dumps(data))
+        fixed_type = is_body_call and (
+            endpoint.json_body or body_format is BodyFormat.FORM_URLENCODED
+        )
+        if fixed_type and any(k.lower() == "content-type" for k in req.headers):
+            # Settled before signing so the signer sees exactly the value that is sent.
+            req = replace(req, headers=_settle_content_type(req.headers, content_type))
         req = await active_signer.sign(req)
         if is_body_call and req.body is not None:
             content = req.body if isinstance(req.body, str) else req.body.decode("utf-8")
             send_headers = {k: v for k, v in req.headers.items() if k.lower() != "content-type"}
-            if not (endpoint.json_body or body_format is BodyFormat.FORM_URLENCODED):
+            if fixed_type:
+                # A signer may add its own Content-Type while signing; it signed that value.
+                content_type = _settle_content_type(req.headers, content_type)["Content-Type"]
+            else:
                 # Generic signer-JSON path: a caller/signer Content-Type overrides the default.
                 for key, value in req.headers.items():
                     if key.lower() == "content-type":

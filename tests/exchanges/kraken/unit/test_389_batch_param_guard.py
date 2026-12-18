@@ -310,9 +310,12 @@ class TestPayloadSnapshotAfterValidation:
 
         with patch.object(
             limiter, "reserve", new_callable=AsyncMock, side_effect=_mutate_caller_input
-        ):
+        ) as reserve:
             txids = await orders.place_orders_batch(PAIR, batch)
 
+        # The mutation hook must actually have run, else the snapshot is never challenged.
+        reserve.assert_awaited()
+        assert batch[0].get("userref") == 7
         assert len(txids) == 2
         sent = _body(_calls_to(send, "AddOrderBatch")[0])
         assert "userref" not in sent["orders"][0]

@@ -108,6 +108,10 @@ async def test_retry_of_json_batch_resigns_each_attempt_with_fresh_nonce() -> No
     nonces = []
     for request in sent:
         body = json.loads(request.content.decode("utf-8"))
+        content_types = request.headers.get_list("content-type")
+        assert len(content_types) == 1, content_types
+        assert content_types[0].startswith("application/json"), content_types
+        assert body["orders"] == data["orders"]
         assert type(body["nonce"]) is int
         assert request.headers["API-Sign"] == _kraken_sign(request, str(body["nonce"]))
         nonces.append(body["nonce"])

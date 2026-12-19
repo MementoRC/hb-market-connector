@@ -96,7 +96,9 @@ async def test_form_signer_mismatched_media_type_sends_required_bare_type(
 ) -> None:
     signer = _AddingSigner(BodyFormat.FORM_URLENCODED, signer_casing, "text/plain")
 
-    request = await _send("form", signer, {"Content-Type": _FORM_BARE})
+    # Caller's value differs from the expected wire value, so ignoring the signer's
+    # mismatched value would send the parameterised caller value and fail.
+    request = await _send("form", signer, {"Content-Type": _FORM_SIGNER})
 
     assert request.headers.get_list("content-type") == [_FORM_BARE]
 
@@ -107,7 +109,8 @@ async def test_json_body_signer_mismatched_media_type_sends_required_bare_type(
 ) -> None:
     signer = _AddingSigner(BodyFormat.JSON, signer_casing, "text/plain")
 
-    request = await _send("batch", signer, {"Content-Type": _JSON_BARE})
+    # Caller's value differs from the expected wire value (see form variant above).
+    request = await _send("batch", signer, {"Content-Type": _JSON_SIGNER})
 
     assert request.headers.get_list("content-type") == [_JSON_BARE]
 

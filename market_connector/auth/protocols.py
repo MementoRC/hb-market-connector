@@ -33,6 +33,15 @@ class Request:
     qs_params: dict
 
 
+@dataclass(frozen=True)
+class JsonBodyRequest(Request):
+    """Request whose body the transport has declared to be a JSON object.
+
+    Set by the transport from ``Endpoint.json_body`` (never inferred from headers) so the
+    signer knows to inject the nonce into the JSON object rather than a form body.
+    """
+
+
 @runtime_checkable
 class Signer(Protocol):
     """Structural interface for any component that can sign a Request.

@@ -143,6 +143,7 @@ class NonceSpec:
     monotonic: bool
     placement: NoncePlacement
     field_name: str | None
+    json_integer: bool = False  # JSON bodies carry the nonce as an integer (Kraken)
 
     def __post_init__(self) -> None:
         if self.placement in _PLACEMENT_REQUIRES_FIELD_NAME and self.field_name is None:

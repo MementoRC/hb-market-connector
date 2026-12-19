@@ -67,10 +67,13 @@ KRAKEN_HMAC_SPEC: HmacSigningSpec = HmacSigningSpec(
         monotonic=True,
         placement=NoncePlacement.BODY_FIELD,
         field_name="nonce",
+        json_integer=True,
     ),
     recipe=SignatureRecipe(
         # Framework detects "{path_bytes}{inner_hash}" → bytes-concat mode (declarative.py:542)
         template="{path_bytes}{inner_hash}",
+        # Default for private POSTs. AddOrderBatch and CancelOrderBatch override it: they send
+        # application/json with an integer nonce (Endpoint.json_body, see endpoints.py).
         body_format=BodyFormat.FORM_URLENCODED,
         body_hash=BodyHashSpec(
             algorithm=HashAlgorithm.SHA256,

@@ -33,9 +33,10 @@ def _settle_content_type(headers: dict[str, str], required: str) -> dict[str, st
     """Return headers with exactly one Content-Type of the required media type.
 
     A supplied value whose media type matches is kept verbatim (parameters included);
-    a differing or absent one becomes the bare required type.
+    a differing or absent one becomes the bare required type. When several casings are
+    present, the last one wins (a signer's addition lands after the caller's entry).
     """
-    supplied = next((v for k, v in headers.items() if k.lower() == "content-type"), None)
+    supplied = next((v for k, v in reversed(headers.items()) if k.lower() == "content-type"), None)
     keep = supplied is not None and supplied.split(";", 1)[0].strip().lower() == required
     rest = {k: v for k, v in headers.items() if k.lower() != "content-type"}
     return {**rest, "Content-Type": supplied if keep and supplied else required}

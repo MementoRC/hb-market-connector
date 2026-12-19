@@ -34,12 +34,24 @@ def _settle_content_type(headers: dict[str, str], required: str) -> dict[str, st
 
     A supplied value whose media type matches is kept verbatim (parameters included);
     a differing or absent one becomes the bare required type. When several casings are
-    present, the last one wins (a signer's addition lands after the caller's entry).
+    present, the first one wins.
     """
-    supplied = next((v for k, v in reversed(headers.items()) if k.lower() == "content-type"), None)
+    supplied = next((v for k, v in headers.items() if k.lower() == "content-type"), None)
     keep = supplied is not None and supplied.split(";", 1)[0].strip().lower() == required
     rest = {k: v for k, v in headers.items() if k.lower() != "content-type"}
     return {**rest, "Content-Type": supplied if keep and supplied else required}
+
+
+def _signer_content_type(before: Mapping[str, str], after: Mapping[str, str]) -> str | None:
+    """Return the Content-Type value the signer added or changed, in any casing.
+
+    ``before`` is the pre-sign snapshot (exact key -> value). With several changed
+    entries, the first one in ``after`` order wins; None when the signer changed none.
+    """
+    for key, value in after.items():
+        if key.lower() == "content-type" and before.get(key) != value:
+            return value
+    return None
 
 
 def _json_default(value: object) -> str:
@@ -340,13 +352,21 @@ class RestConnectorBase:
         if fixed_type and any(k.lower() == "content-type" for k in req.headers):
             # Settled before signing so the signer sees exactly the value that is sent.
             req = replace(req, headers=_settle_content_type(req.headers, content_type))
+        before = {k: v for k, v in req.headers.items() if k.lower() == "content-type"}
         req = await active_signer.sign(req)
         if is_body_call and req.body is not None:
             content = req.body if isinstance(req.body, str) else req.body.decode("utf-8")
             send_headers = {k: v for k, v in req.headers.items() if k.lower() != "content-type"}
             if fixed_type:
-                # A signer may add its own Content-Type while signing; it signed that value.
-                content_type = _settle_content_type(req.headers, content_type)["Content-Type"]
+                # A Content-Type the signer added or changed (first, in returned order, if
+                # several) takes precedence: it signed that value. Else the settled pre-sign one.
+                changed = _signer_content_type(before, req.headers)
+                if changed is not None:
+                    content_type = _settle_content_type({"Content-Type": changed}, content_type)[
+                        "Content-Type"
+                    ]
+                else:
+                    content_type = _settle_content_type(req.headers, content_type)["Content-Type"]
             else:
                 # Generic signer-JSON path: a caller/signer Content-Type overrides the default.
                 for key, value in req.headers.items():

@@ -879,6 +879,8 @@ class OrdersMixin:
                 (index -> text) holds the rejections.
             KrakenAPIError: If the reply has no ``result`` or a placing reply has a
                 different number of entries than orders submitted.
+            With ``validate=True`` a reply whose entries carry per-entry ``error``
+                text raises ``KrakenBatchPartialFailureError`` with empty ``.placed``.
             ``validate=True`` skips the open-order cap check (nothing is placed).
         """
         if type(validate) is not bool:
@@ -907,6 +909,17 @@ class OrdersMixin:
         if envelope.result is None:
             raise KrakenAPIError(["malformed AddOrderBatch reply: no result"])
         if validate:
+            # A dry run places nothing, but per-entry rejections must not read as success.
+            raw_result = response.raw.get("result") if isinstance(response.raw, dict) else None
+            raw_entries = raw_result.get("orders") if isinstance(raw_result, dict) else None
+            validate_errors: dict[int, str] = {}
+            if isinstance(raw_entries, list):
+                for index, entry in enumerate(raw_entries):
+                    detail = entry.get("error") if isinstance(entry, dict) else None
+                    if detail:
+                        validate_errors[index] = str(detail)
+            if validate_errors:
+                raise KrakenBatchPartialFailureError({}, validate_errors)
             return []
         if len(envelope.result.orders) != len(snapshot):
             raise KrakenAPIError(

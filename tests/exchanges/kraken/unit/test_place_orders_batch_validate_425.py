@@ -280,6 +280,26 @@ async def test_criterion_5_validate_response_with_flat_order_entries_is_handled(
     assert result == []
 
 
+async def test_validate_per_entry_error_raises_instead_of_false_success() -> None:
+    reply = {
+        "error": [],
+        "result": {
+            "orders": [
+                {"descr": {"order": "buy 0.01000000 XBTUSD @ limit 100.0"}},
+                {"error": "EOrder:Invalid price"},
+            ]
+        },
+    }
+    gateway, sent = _kraken(reply)
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert len(sent) == 1
+    assert excinfo.value.placed == {}
+    assert excinfo.value.errors == {1: "EOrder:Invalid price"}
+
+
 async def test_criterion_5_validate_response_with_omitted_orders_is_handled() -> None:
     gateway, sent = _kraken({"error": [], "result": {}})
 

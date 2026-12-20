@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, NoReturn
 import httpx
 from data_type_primitives import TriggerKind, TriggerReference
 from data_type_primitives.common import OrderType as CanonicalOrderType
+from pydantic import ValidationError
+from pydantic_core import PydanticCustomError
 
 from market_connector.capabilities import LinkedMode, OrderCapabilities
 from market_connector.exceptions import (
@@ -540,6 +542,36 @@ def _is_close_key(key: object) -> bool:
     return isinstance(key, str) and (key == "close" or key.startswith("close["))
 
 
+def _batch_txids(envelope: KrakenResponse[AddOrderBatchResult], raw: object) -> list[str]:
+    """Return every batch entry's txid, or raise ``ValidationError`` for one without (#425).
+
+    Only a ``validate`` reply may lack txids; a placing reply must not drop an entry.
+    """
+    entries = envelope.result.orders  # type: ignore[union-attr]
+    raw_entries = raw.get("result", {}).get("orders", []) if isinstance(raw, dict) else []
+    txids: list[str] = []
+    for index, entry in enumerate(entries):
+        if entry.txid is None:
+            raw_entry = raw_entries[index] if index < len(raw_entries) else {}
+            detail = raw_entry.get("error") if isinstance(raw_entry, dict) else None
+            raise ValidationError.from_exception_data(
+                "AddOrderBatchResult",
+                [
+                    {
+                        "type": PydanticCustomError(
+                            "missing",
+                            "Batch entry {index} has no txid (error: {detail})",
+                            {"index": index, "detail": detail},
+                        ),
+                        "loc": ("result", "orders", index, "txid"),
+                        "input": raw_entry,
+                    }
+                ],
+            )
+        txids.append(entry.txid)
+    return txids
+
+
 def _validate_batch_order_params(orders: Sequence[dict[str, object]]) -> None:
     """Reject, before any request, batch orders Kraken refuses (#389).
 
@@ -871,11 +903,7 @@ class OrdersMixin:
         if validate:
             return []
         placed = self._order_clock()
-        txids = [
-            entry.txid
-            for entry in envelope.result.orders  # type: ignore[union-attr]
-            if entry.txid is not None
-        ]
+        txids = _batch_txids(envelope, response.raw)
         for txid in txids:
             _placed_at(self)[txid] = placed
         _add_open(self, trading_pair, len(txids))

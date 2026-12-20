@@ -1,0 +1,213 @@
+"""Acceptance tests for #425: ``KrakenGateway.place_orders_batch(..., validate=...)``.
+
+Criteria (numbers are referenced in each test name):
+
+1. Default (omitted or ``False``): the body is unchanged, with no ``validate`` key.
+2. ``validate=True``: top-level JSON boolean ``"validate": true`` on the signed JSON
+   path; API-Sign is computed over the body that contains it.
+3. ``validate`` is keyword-only; a non-bool raises TypeError/ValueError before any
+   request or rate-limiter call.
+4. The #389 guards still raise with ``validate=True``, and nothing is sent.
+5. A validate response (order descriptions, no txid) is handled without error.
+
+Interception is at the httpx boundary (``httpx.MockTransport``), as in
+``test_batch_wire_encoding_421.py``.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import inspect
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+
+from market_connector.exchanges.kraken.kraken_gateway import KrakenGateway
+from market_connector.exchanges.kraken.mixins import orders as orders_mod
+
+_API_KEY = "test-api-key"
+_SECRET = base64.b64encode(b"fixed-test-secret-0123456789abcdef").decode()
+
+_FIXTURES = Path(__file__).parent.parent / "fixtures" / "rest"
+_ADD_ORDER_BATCH_REPLY: dict[str, Any] = json.loads(
+    (_FIXTURES / "add_order_batch.json").read_text(encoding="utf-8")
+)
+_VALIDATE_REPLY: dict[str, Any] = {
+    "error": [],
+    "result": {
+        "orders": [
+            {"order": "buy 0.01000000 XBTUSD @ limit 100.0"},
+            {"order": "sell 0.02000000 XBTUSD @ limit 200.0"},
+        ]
+    },
+}
+
+_PAIR = "XBTUSD"
+
+
+def _order_one() -> dict[str, object]:
+    return {"ordertype": "limit", "type": "buy", "volume": "0.01", "price": "100"}
+
+
+def _order_two() -> dict[str, object]:
+    return {"ordertype": "limit", "type": "sell", "volume": "0.02", "price": "200"}
+
+
+def _kraken(reply: dict) -> tuple[KrakenGateway, list[httpx.Request]]:
+    gateway = KrakenGateway(_API_KEY, _SECRET)
+    gateway._started = True  # skip start(): no server_time / WebSocket
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=reply)
+
+    gateway._rest._client = httpx.AsyncClient(  # type: ignore[attr-defined]
+        transport=httpx.MockTransport(handler)
+    )
+    return gateway, sent
+
+
+def _json_body(request: httpx.Request) -> dict[str, Any]:
+    assert request.headers.get("content-type", "").startswith("application/json")
+    body = json.loads(request.content.decode("utf-8"))
+    assert isinstance(body, dict)
+    return body
+
+
+def _expected_sign(request: httpx.Request, nonce: str) -> str:
+    digest = hashlib.sha256((nonce + request.content.decode("utf-8")).encode()).digest()
+    mac = hmac.new(base64.b64decode(_SECRET), request.url.path.encode() + digest, hashlib.sha512)
+    return base64.b64encode(mac.digest()).decode()
+
+
+# 1. Default body unchanged (regression guards)
+
+
+async def test_criterion_1_default_has_no_validate_key() -> None:
+    gateway, sent = _kraken(_ADD_ORDER_BATCH_REPLY)
+
+    await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()])
+
+    assert "validate" not in _json_body(sent[0])
+
+
+async def test_criterion_1_explicit_false_has_no_validate_key() -> None:
+    gateway, sent = _kraken(_ADD_ORDER_BATCH_REPLY)
+
+    await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=False)
+
+    assert "validate" not in _json_body(sent[0])
+
+
+# 2. validate=True body and signature
+
+
+async def test_criterion_2_validate_true_sends_json_boolean() -> None:
+    gateway, sent = _kraken(_VALIDATE_REPLY)
+
+    await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert len(sent) == 1
+    assert sent[0].url.path == "/0/private/AddOrderBatch"
+    body = _json_body(sent[0])
+    assert body["validate"] is True
+    assert body["pair"] == _PAIR
+    assert body["orders"] == [_order_one(), _order_two()]
+
+
+async def test_criterion_2_signature_covers_validate_body() -> None:
+    gateway, sent = _kraken(_VALIDATE_REPLY)
+
+    await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    request = sent[0]
+    body = _json_body(request)
+    assert body["validate"] is True
+    assert request.headers["API-Key"] == _API_KEY
+    assert request.headers["API-Sign"] == _expected_sign(request, str(body["nonce"]))
+
+
+# 3. keyword-only and strictly bool
+
+
+def test_criterion_3_validate_is_keyword_only() -> None:
+    param = inspect.signature(KrakenGateway.place_orders_batch).parameters.get("validate")
+
+    assert param is not None, "place_orders_batch has no 'validate' parameter"
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default is False
+
+
+async def test_criterion_3_validate_cannot_be_positional() -> None:
+    gateway, sent = _kraken(_VALIDATE_REPLY)
+
+    with pytest.raises(TypeError):
+        await gateway.place_orders_batch(  # type: ignore[misc]
+            _PAIR, [_order_one(), _order_two()], True
+        )
+
+    assert sent == []
+
+
+@pytest.mark.parametrize("bad", ["true", 1, 0, None, "", [True]])
+async def test_criterion_3_non_bool_raises_before_any_request(bad: object) -> None:
+    gateway, sent = _kraken(_VALIDATE_REPLY)
+
+    with (
+        patch.object(orders_mod, "_ensure_room", new=AsyncMock()) as ensure_room,
+        patch.object(orders_mod, "_request_keyed", new=AsyncMock()) as request_keyed,
+        pytest.raises((TypeError, ValueError)) as excinfo,
+    ):
+        await gateway.place_orders_batch(  # type: ignore[call-arg]
+            _PAIR, [_order_one(), _order_two()], validate=bad
+        )
+
+    # An "unexpected keyword" TypeError is the pre-feature failure, not the contract.
+    assert "unexpected keyword" not in str(excinfo.value)
+    assert sent == []
+    ensure_room.assert_not_awaited()
+    request_keyed.assert_not_awaited()
+
+
+# 4. #389 guards still fire with validate=True
+
+
+@pytest.mark.parametrize(
+    "bad_order",
+    [
+        {**_order_one(), "userref": 7, "cl_ord_id": "cl-425-a"},
+        {**_order_one(), "cl_ord_id": "cl-425-b", "close[ordertype]": "stop-loss"},
+        {**_order_one(), "cl_ord_id": "cl-425-c", "close": {"ordertype": "stop-loss"}},
+    ],
+    ids=["userref+cl_ord_id", "cl_ord_id+close[...]", "cl_ord_id+nested-close"],
+)
+async def test_criterion_4_389_guards_still_raise_with_validate(
+    bad_order: dict[str, object],
+) -> None:
+    gateway, sent = _kraken(_VALIDATE_REPLY)
+
+    with pytest.raises(ValueError, match=r"cl_ord_id"):
+        await gateway.place_orders_batch(_PAIR, [bad_order, _order_two()], validate=True)
+
+    assert sent == []
+
+
+# 5. validate response (descriptions, no txid)
+
+
+async def test_criterion_5_validate_response_without_txid_is_handled() -> None:
+    gateway, sent = _kraken(_VALIDATE_REPLY)
+
+    result = await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert len(sent) == 1
+    assert _json_body(sent[0])["validate"] is True
+    # Returned or parsed without error; a validate call places nothing, so no txids.
+    assert not result or all(isinstance(item, (str, dict)) for item in result)

@@ -47,20 +47,49 @@ class OpenOrdersLimitError(OrderRejectedError):
 
 
 class KrakenBatchPartialFailureError(OrderRejectedError):
-    """An AddOrderBatch reply placed some entries and rejected others (#425).
+    """An AddOrderBatch reply did not place every entry cleanly (#425).
 
-    ``placed`` maps batch index -> txid for the orders that are live (already recorded
-    by the gateway); ``errors`` maps batch index -> Kraken's per-entry error text. Do
-    not retry the whole batch: the ``placed`` orders exist.
+    Each reply entry is PLACED (non-empty ``txid``), REJECTED (non-empty per-entry
+    ``error``) or UNKNOWN (neither). ``placed`` maps batch index -> txid for the live
+    orders (already recorded by the gateway); ``errors`` maps batch index -> Kraken's
+    error text; ``unknown`` lists the indexes whose outcome the reply does not state
+    (they may or may not be live: reconcile via open orders). Do not retry the whole
+    batch: the ``placed`` orders exist.
+
+    When the reply entry count differs from the submitted count the index mapping is
+    unknown: ``index_mapping_known`` is False, ``placed``/``errors`` are empty, and
+    ``observed_txids`` lists every non-empty txid in reply order (all already
+    recorded by the gateway) with ``submitted``/``received`` entry counts.
     """
 
-    def __init__(self, placed: dict[int, str], errors: dict[int, str]) -> None:
+    def __init__(
+        self,
+        placed: dict[int, str],
+        errors: dict[int, str],
+        unknown: list[int] | None = None,
+        *,
+        observed_txids: list[str] | None = None,
+        submitted: int | None = None,
+        received: int | None = None,
+    ) -> None:
         self.placed = placed
         self.errors = errors
-        super().__init__(
-            f"AddOrderBatch placed {len(placed)} order(s) {placed!r} "
-            f"and rejected {len(errors)}: {errors!r}"
-        )
+        self.unknown: list[int] = list(unknown or [])
+        self.observed_txids: list[str] = list(observed_txids or [])
+        self.submitted = submitted
+        self.received = received
+        self.index_mapping_known = submitted is None or submitted == received
+        if self.index_mapping_known:
+            message = (
+                f"AddOrderBatch placed {len(placed)} order(s) {placed!r}, "
+                f"rejected {len(errors)}: {errors!r}, unknown {self.unknown!r}"
+            )
+        else:
+            message = (
+                f"AddOrderBatch reply has {received} entries for {submitted} orders; "
+                f"index mapping unknown, observed txids {self.observed_txids!r}"
+            )
+        super().__init__(message)
 
 
 # ---------------------------------------------------------------------------

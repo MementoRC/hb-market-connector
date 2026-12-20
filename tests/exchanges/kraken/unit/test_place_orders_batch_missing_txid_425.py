@@ -96,24 +96,83 @@ async def test_placing_reply_without_result_raises_domain_error() -> None:
 
 
 @pytest.mark.parametrize(
-    "entries",
-    [[], [{"txid": _TXID}], [{"txid": "O1"}, {"txid": "O2"}, {"txid": "O3"}]],
-    ids=["empty", "short", "long"],
+    ("entries", "observed"),
+    [
+        ([], []),
+        ([{"txid": _TXID}], [_TXID]),
+        ([{"txid": "O1"}, {"txid": "O2"}, {"txid": "O3"}], ["O1", "O2", "O3"]),
+        ([{"error": "EOrder:A"}, {"txid": "O2"}, {"txid": ""}], ["O2"]),
+    ],
+    ids=["empty", "short", "long", "long-mixed"],
 )
-async def test_placing_reply_entry_count_must_match_orders(entries: list[dict[str, str]]) -> None:
+async def test_placing_reply_count_mismatch_books_observed_txids_and_raises(
+    entries: list[dict[str, str]], observed: list[str]
+) -> None:
     gateway, _ = _gateway({"error": [], "result": {"orders": entries}})
 
-    with pytest.raises(KrakenAPIError, match="entries for 2 orders"):
+    with pytest.raises(KrakenBatchPartialFailureError) as excinfo:
         await gateway.place_orders_batch(_PAIR, _orders())
 
-    assert vars(gateway).get("_order_placed_at", {}) == {}
+    err = excinfo.value
+    assert isinstance(err, OrderRejectedError)
+    assert err.observed_txids == observed
+    assert (err.submitted, err.received) == (2, len(entries))
+    assert err.index_mapping_known is False
+    assert err.placed == {}
+    assert "entries for 2 orders" in str(err)
+    assert set(vars(gateway).get("_order_placed_at", {})) == set(observed)
+    assert vars(gateway).get("_open_order_counts", {}).get(_PAIR, 0) == len(observed)
 
 
 async def test_placing_reply_with_omitted_orders_raises() -> None:
     gateway, _ = _gateway({"error": [], "result": {}})
 
-    with pytest.raises(KrakenAPIError, match="entries for 2 orders"):
+    with pytest.raises(KrakenBatchPartialFailureError, match="entries for 2 orders") as excinfo:
         await gateway.place_orders_batch(_PAIR, _orders())
+
+    assert excinfo.value.observed_txids == []
+    assert vars(gateway).get("_order_placed_at", {}) == {}
+
+
+async def test_empty_string_txid_is_unknown_not_placed() -> None:
+    gateway, _ = _gateway({"error": [], "result": {"orders": [{"txid": _TXID}, {"txid": ""}]}})
+
+    with pytest.raises(KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, _orders())
+
+    assert excinfo.value.placed == {0: _TXID}
+    assert excinfo.value.errors == {}
+    assert excinfo.value.unknown == [1]
+    assert set(vars(gateway)["_order_placed_at"]) == {_TXID}
+
+
+async def test_missing_txid_without_error_is_unknown() -> None:
+    gateway, _ = _gateway({"error": [], "result": {"orders": [{"txid": _TXID}, {}]}})
+
+    with pytest.raises(KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, _orders())
+
+    assert excinfo.value.placed == {0: _TXID}
+    assert excinfo.value.errors == {}
+    assert excinfo.value.unknown == [1]
+
+
+async def test_mixed_placed_rejected_unknown_entries() -> None:
+    gateway, _ = _gateway(
+        {
+            "error": [],
+            "result": {"orders": [{"txid": _TXID}, {"error": "EOrder:A"}, {"txid": None}]},
+        }
+    )
+
+    with pytest.raises(KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, _orders(3))
+
+    assert excinfo.value.placed == {0: _TXID}
+    assert excinfo.value.errors == {1: "EOrder:A"}
+    assert excinfo.value.unknown == [2]
+    assert set(vars(gateway)["_order_placed_at"]) == {_TXID}
+    assert vars(gateway)["_open_order_counts"][_PAIR] == 1
 
 
 async def test_validate_reply_without_result_raises() -> None:

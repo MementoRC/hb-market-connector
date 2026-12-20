@@ -300,6 +300,24 @@ async def test_validate_per_entry_error_raises_instead_of_false_success() -> Non
     assert excinfo.value.errors == {1: "EOrder:Invalid price"}
 
 
+@pytest.mark.parametrize(
+    "entry", [{}, {"txid": ""}, {"txid": None}], ids=["empty", "txid-empty", "txid-none"]
+)
+async def test_validate_unknown_entry_without_descr_raises(entry: dict[str, Any]) -> None:
+    reply = {
+        "error": [],
+        "result": {"orders": [{"descr": {"order": "buy 0.01000000 XBTUSD @ limit 100.0"}}, entry]},
+    }
+    gateway, _ = _kraken(reply)
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert excinfo.value.placed == {}
+    assert excinfo.value.errors == {}
+    assert excinfo.value.unknown == [1]
+
+
 async def test_criterion_5_validate_response_with_omitted_orders_is_handled() -> None:
     gateway, sent = _kraken({"error": [], "result": {}})
 

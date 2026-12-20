@@ -219,12 +219,10 @@ class EditOrderResult(_Base):
     txid: str
 
 
-class BatchOrderEntry(_Base):
-    txid: str | None = None  # absent in a ``validate`` reply (description only)
-
-
 class AddOrderBatchResult(_Base):
-    orders: list[BatchOrderEntry] = Field(default_factory=list)
+    # Entries stay raw: the gateway classifies each one so a malformed sibling
+    # cannot make the whole reply unparseable before orders are booked (#425).
+    orders: list[Any] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

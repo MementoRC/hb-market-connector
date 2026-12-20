@@ -545,36 +545,79 @@ def _is_close_key(key: object) -> bool:
     return isinstance(key, str) and (key == "close" or key.startswith("close["))
 
 
-def _batch_entries(
-    envelope: KrakenResponse[AddOrderBatchResult], raw: object
-) -> tuple[dict[int, str], dict[int, str], list[int]]:
-    """Split a batch reply into ``(placed, errors, unknown)``.
+def _entry_txid(entry: object) -> str | None:
+    """The entry's txid, only when it is a non-empty string in a dict entry."""
+    txid = entry.get("txid") if isinstance(entry, dict) else None
+    return txid if isinstance(txid, str) and txid else None
 
-    Tri-state per entry (#425): PLACED only with a non-empty string ``txid``; REJECTED
-    only with a non-empty per-entry ``error`` (index -> text); UNKNOWN otherwise
-    (txid missing, None or ``""`` and no error), returned as a list of indexes.
 
-    A reply without ``result`` is malformed (#425) and raises ``KrakenAPIError``.
+def _entry_error(entry: object) -> str | None:
+    """The entry's per-entry error text, if a dict entry carries one."""
+    detail = entry.get("error") if isinstance(entry, dict) else None
+    return str(detail) if detail else None
+
+
+def _batch_entries(entries: list[Any]) -> tuple[dict[int, str], dict[int, str], list[int]]:
+    """Split batch reply entries into ``(placed, errors, unknown)``.
+
+    Tri-state per entry (#425), each classified on its own: PLACED only with a
+    non-empty string ``txid``; REJECTED only with a non-empty per-entry ``error``
+    (index -> text); UNKNOWN otherwise (txid missing, None, ``""`` or malformed, a
+    non-dict entry, and no error), returned as a list of indexes.
     """
-    if envelope.result is None:
-        raise KrakenAPIError(["malformed AddOrderBatch reply: no result"])
-    raw_result = raw.get("result") if isinstance(raw, dict) else None
-    raw_entries = raw_result.get("orders") if isinstance(raw_result, dict) else None
-    raw_entries = raw_entries if isinstance(raw_entries, list) else []
     placed: dict[int, str] = {}
     errors: dict[int, str] = {}
     unknown: list[int] = []
-    for index, entry in enumerate(envelope.result.orders):
-        if entry.txid:
-            placed[index] = entry.txid
-            continue
-        raw_entry = raw_entries[index] if index < len(raw_entries) else {}
-        detail = raw_entry.get("error") if isinstance(raw_entry, dict) else None
-        if detail:
-            errors[index] = str(detail)
+    for index, entry in enumerate(entries):
+        txid = _entry_txid(entry)
+        detail = _entry_error(entry)
+        if txid:
+            placed[index] = txid
+        elif detail:
+            errors[index] = detail
         else:
             unknown.append(index)
     return placed, errors, unknown
+
+
+def _has_description(entry: object) -> bool:
+    """True when a validate entry has non-empty ``descr.order`` or flat ``order`` text."""
+    if not isinstance(entry, dict):
+        return False
+    descr = entry.get("descr")
+    nested = descr.get("order") if isinstance(descr, dict) else None
+    flat = entry.get("order")
+    return any(isinstance(text, str) and text for text in (nested, flat))
+
+
+def _check_validate_reply(entries: list[Any], submitted: int) -> None:
+    """Raise unless a dry-run reply is empty or has one described entry per order (#425).
+
+    Nothing is booked: a dry run places nothing, so any txid is unexpected and the
+    caller must reconcile via open orders.
+    """
+    if not entries:
+        return
+    observed = [txid for txid in map(_entry_txid, entries) if txid]
+    if observed or len(entries) != submitted:
+        raise KrakenBatchPartialFailureError(
+            {},
+            {},
+            observed_txids=observed,
+            submitted=submitted,
+            received=len(entries),
+            booked=False,
+        )
+    errors: dict[int, str] = {}
+    unknown: list[int] = []
+    for index, entry in enumerate(entries):
+        detail = _entry_error(entry)
+        if detail:
+            errors[index] = detail
+        elif not _has_description(entry):
+            unknown.append(index)
+    if errors or unknown:
+        raise KrakenBatchPartialFailureError({}, errors, unknown)
 
 
 def _book_batch_placed(owner: Any, trading_pair: str, txids: list[str]) -> None:
@@ -875,8 +918,10 @@ class OrdersMixin:
                 optional ``price``), sent as given.
             validate: If ``True``, the signed body carries ``"validate": true`` so
                 Kraken validates the batch without placing orders; the reply has no
-                txids, so ``[]`` is returned and no order state is recorded.
-                Default ``False`` leaves the body unchanged.
+                txids, so ``[]`` is returned and no order state is recorded. Success
+                is: ``orders`` omitted or ``[]``, or exactly one entry per submitted
+                order, each with non-empty ``descr.order`` or flat ``order`` text and
+                no ``txid``. Default ``False`` leaves the body unchanged.
 
         The matching counter is charged ``ceil(len(orders) / 2)``.
 
@@ -899,11 +944,19 @@ class OrdersMixin:
                 first, then the error carries ``.observed_txids`` (reply order),
                 ``.submitted``/``.received`` and ``.index_mapping_known == False``
                 (``.placed``/``.errors`` empty).
+            pydantic.ValidationError: If ``result.orders`` is ``null`` or not a list.
+                Individual entries are never schema-checked: a malformed entry is
+                UNKNOWN and valid txids of its siblings are still recorded first.
             KrakenAPIError: If the reply has no ``result``.
-            With ``validate=True`` a reply entry with a per-entry ``error``, or with
-                neither ``descr``/``order`` text nor an error (UNKNOWN), raises
-                ``KrakenBatchPartialFailureError`` with empty ``.placed``.
-            ``validate=True`` skips the open-order cap check (nothing is placed).
+            KrakenBatchPartialFailureError: With ``validate=True`` (non-empty reply),
+                if the entry count differs from the orders submitted
+                (``.index_mapping_known == False``); if any entry carries a non-empty
+                ``txid`` (an order may be live; NOT recorded, reconcile via open
+                orders; ``.observed_txids`` set); or if an entry has a per-entry
+                ``error`` or no non-empty description text (UNKNOWN). ``.placed`` is
+                empty.
+
+        ``validate=True`` skips the open-order cap check (nothing is placed).
         """
         if type(validate) is not bool:
             raise TypeError(f"validate must be a bool, got {type(validate).__name__}")
@@ -930,26 +983,13 @@ class OrdersMixin:
         raise_on_kraken_error(envelope.error)
         if envelope.result is None:
             raise KrakenAPIError(["malformed AddOrderBatch reply: no result"])
+        entries = envelope.result.orders
         if validate:
-            # A dry run places nothing, but per-entry rejections must not read as success.
-            raw_result = response.raw.get("result") if isinstance(response.raw, dict) else None
-            raw_entries = raw_result.get("orders") if isinstance(raw_result, dict) else None
-            validate_errors: dict[int, str] = {}
-            validate_unknown: list[int] = []
-            if isinstance(raw_entries, list):
-                for index, entry in enumerate(raw_entries):
-                    detail = entry.get("error") if isinstance(entry, dict) else None
-                    if detail:
-                        validate_errors[index] = str(detail)
-                    elif not (
-                        isinstance(entry, dict) and (entry.get("descr") or entry.get("order"))
-                    ):
-                        validate_unknown.append(index)
-            if validate_errors or validate_unknown:
-                raise KrakenBatchPartialFailureError({}, validate_errors, validate_unknown)
+            # A dry run places nothing, but a bad reply must not read as success.
+            _check_validate_reply(entries, len(snapshot))
             return []
-        observed = [entry.txid for entry in envelope.result.orders if entry.txid]
-        if len(envelope.result.orders) != len(snapshot):
+        observed = [txid for txid in map(_entry_txid, entries) if txid]
+        if len(entries) != len(snapshot):
             # Orders in the reply are live whatever the count: book them before raising.
             _book_batch_placed(self, trading_pair, observed)
             raise KrakenBatchPartialFailureError(
@@ -957,9 +997,9 @@ class OrdersMixin:
                 {},
                 observed_txids=observed,
                 submitted=len(snapshot),
-                received=len(envelope.result.orders),
+                received=len(entries),
             )
-        placed, errors, unknown = _batch_entries(envelope, response.raw)
+        placed, errors, unknown = _batch_entries(entries)
         _book_batch_placed(self, trading_pair, list(placed.values()))
         if errors or unknown:
             raise KrakenBatchPartialFailureError(placed, errors, unknown)

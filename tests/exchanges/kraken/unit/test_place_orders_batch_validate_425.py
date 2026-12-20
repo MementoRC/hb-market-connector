@@ -318,6 +318,111 @@ async def test_validate_unknown_entry_without_descr_raises(entry: dict[str, Any]
     assert excinfo.value.unknown == [1]
 
 
+_DESCR_A = {"descr": {"order": "buy 0.01000000 XBTUSD @ limit 100.0"}}
+_DESCR_B = {"descr": {"order": "sell 0.02000000 XBTUSD @ limit 200.0"}}
+
+
+def _reply(*entries: Any) -> dict[str, Any]:
+    return {"error": [], "result": {"orders": list(entries)}}
+
+
+async def test_validate_txid_entry_raises_and_is_not_booked() -> None:
+    gateway, _ = _kraken(_reply(_DESCR_A, {"txid": "OLIVE-1", **_DESCR_B}))
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert excinfo.value.observed_txids == ["OLIVE-1"]
+    assert excinfo.value.placed == {}
+    assert "NOT booked" in str(excinfo.value)
+    assert orders_mod._placed_at(gateway) == {}
+
+
+async def test_validate_txid_with_count_mismatch_reports_unknown_mapping() -> None:
+    gateway, _ = _kraken(_reply({"txid": "OLIVE-2"}))
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert excinfo.value.observed_txids == ["OLIVE-2"]
+    assert excinfo.value.index_mapping_known is False
+    assert orders_mod._placed_at(gateway) == {}
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [[_DESCR_A], [_DESCR_A, _DESCR_B, _DESCR_B]],
+    ids=["short", "long"],
+)
+async def test_validate_count_mismatch_raises_with_unknown_mapping(entries: list[Any]) -> None:
+    gateway, _ = _kraken(_reply(*entries))
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    err = excinfo.value
+    assert err.index_mapping_known is False
+    assert (err.submitted, err.received) == (2, len(entries))
+    assert err.errors == {}
+    assert err.unknown == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"descr": {"order": ""}},
+        {"descr": {}},
+        {"descr": "text"},
+        {"order": 42},
+        {"order": ""},
+        {"descr": {"order": 42}},
+        "not-a-dict",
+    ],
+)
+async def test_validate_entry_without_description_text_is_unknown(entry: Any) -> None:
+    gateway, _ = _kraken(_reply(_DESCR_A, entry))
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert excinfo.value.unknown == [1]
+    assert excinfo.value.errors == {}
+
+
+@pytest.mark.parametrize("bad", [{"txid": 7}, "junk", 5, None])
+async def test_validate_malformed_sibling_is_unknown_not_parse_error(bad: Any) -> None:
+    gateway, _ = _kraken(_reply(_DESCR_A, bad))
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert excinfo.value.unknown == [1]
+
+
+@pytest.mark.parametrize("bad", [{"txid": 7}, "junk", None])
+async def test_placing_malformed_sibling_still_books_valid_txid(bad: Any) -> None:
+    gateway, _ = _kraken(_reply({"txid": "OGOOD-1"}, bad))
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()])
+
+    assert excinfo.value.placed == {0: "OGOOD-1"}
+    assert excinfo.value.unknown == [1]
+    assert list(orders_mod._placed_at(gateway)) == ["OGOOD-1"]
+
+
+@pytest.mark.parametrize("bad", [{"txid": 7}, "junk", None])
+async def test_placing_malformed_sibling_with_count_mismatch_books_valid_txid(bad: Any) -> None:
+    gateway, _ = _kraken(_reply({"txid": "OGOOD-2"}, bad, {"txid": "OGOOD-3"}))
+
+    with pytest.raises(orders_mod.KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()])
+
+    assert excinfo.value.index_mapping_known is False
+    assert excinfo.value.observed_txids == ["OGOOD-2", "OGOOD-3"]
+    assert sorted(orders_mod._placed_at(gateway)) == ["OGOOD-2", "OGOOD-3"]
+
+
 async def test_criterion_5_validate_response_with_omitted_orders_is_handled() -> None:
     gateway, sent = _kraken({"error": [], "result": {}})
 

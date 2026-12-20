@@ -60,6 +60,18 @@ class KrakenBatchPartialFailureError(OrderRejectedError):
     unknown: ``index_mapping_known`` is False, ``placed``/``errors`` are empty, and
     ``observed_txids`` lists every non-empty txid in reply order (all already
     recorded by the gateway) with ``submitted``/``received`` entry counts.
+
+    Dry runs (``validate=True``) raise it too: for a per-entry ``error`` (``errors``),
+    an entry without description text (``unknown``), a count mismatch, or any
+    non-empty ``txid``. In the txid case ``observed_txids`` lists them, ``booked`` is
+    False and nothing was recorded (we did not intend to place them): reconcile via
+    open orders.
+
+    Attributes: ``placed`` index -> txid; ``errors`` index -> Kraken error text;
+    ``unknown`` indexes with no stated outcome; ``observed_txids`` txids seen in the
+    reply; ``submitted``/``received`` entry counts (None unless a count was checked);
+    ``index_mapping_known`` False when the counts differ; ``booked`` True when the
+    gateway recorded ``placed``/``observed_txids``, False for a dry run.
     """
 
     def __init__(
@@ -71,7 +83,9 @@ class KrakenBatchPartialFailureError(OrderRejectedError):
         observed_txids: list[str] | None = None,
         submitted: int | None = None,
         received: int | None = None,
+        booked: bool = True,
     ) -> None:
+        self.booked = booked
         self.placed = placed
         self.errors = errors
         self.unknown: list[int] = list(unknown or [])
@@ -79,7 +93,13 @@ class KrakenBatchPartialFailureError(OrderRejectedError):
         self.submitted = submitted
         self.received = received
         self.index_mapping_known = submitted is None or submitted == received
-        if self.index_mapping_known:
+        if not booked:
+            message = (
+                f"AddOrderBatch dry run reply is not clean: {received} entries for "
+                f"{submitted} orders, observed txids {self.observed_txids!r} (orders may be "
+                "live; NOT booked because none were intended; reconcile via open orders)"
+            )
+        elif self.index_mapping_known:
             message = (
                 f"AddOrderBatch placed {len(placed)} order(s) {placed!r}, "
                 f"rejected {len(errors)}: {errors!r}, unknown {self.unknown!r}"

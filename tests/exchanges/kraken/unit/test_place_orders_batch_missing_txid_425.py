@@ -57,6 +57,7 @@ async def test_partial_failure_records_placed_and_raises_with_both_maps() -> Non
     assert isinstance(excinfo.value, OrderRejectedError)
     assert excinfo.value.placed == {0: _TXID}
     assert excinfo.value.errors == {1: "EOrder:Insufficient funds"}
+    assert excinfo.value.booked is True
     assert set(vars(gateway)["_order_placed_at"]) == {_TXID}
     assert vars(gateway)["_open_order_counts"][_PAIR] == 1
 
@@ -196,6 +197,32 @@ async def test_validate_reply_with_null_orders_raises() -> None:
 
     with pytest.raises(ValidationError):
         await gateway.place_orders_batch(_PAIR, _orders(), validate=True)
+
+
+@pytest.mark.parametrize("bad", [True, 1, {"msg": "x"}, ["EOrder:A"], ""], ids=repr)
+async def test_placing_non_str_entry_error_is_unknown_not_rejected(bad: Any) -> None:
+    gateway, _ = _gateway({"error": [], "result": {"orders": [{"txid": _TXID}, {"error": bad}]}})
+
+    with pytest.raises(KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, _orders())
+
+    assert excinfo.value.placed == {0: _TXID}
+    assert excinfo.value.errors == {}
+    assert excinfo.value.unknown == [1]
+    assert excinfo.value.booked is True
+
+
+@pytest.mark.parametrize("bad", [True, 1, {"msg": "x"}, ["EOrder:A"]], ids=repr)
+async def test_validate_non_str_entry_error_is_unknown_not_rejected(bad: Any) -> None:
+    descr = {"descr": {"order": "buy 0.01 XBTUSD @ limit 100"}}
+    gateway, _ = _gateway({"error": [], "result": {"orders": [descr, {"error": bad, **descr}]}})
+
+    with pytest.raises(KrakenBatchPartialFailureError) as excinfo:
+        await gateway.place_orders_batch(_PAIR, _orders(), validate=True)
+
+    assert excinfo.value.errors == {}
+    assert excinfo.value.unknown == [1]
+    assert excinfo.value.booked is False
 
 
 async def test_validate_at_open_order_cap_skips_room_check_but_charges_matching_units() -> None:

@@ -298,6 +298,8 @@ async def test_validate_per_entry_error_raises_instead_of_false_success() -> Non
     assert len(sent) == 1
     assert excinfo.value.placed == {}
     assert excinfo.value.errors == {1: "EOrder:Invalid price"}
+    assert excinfo.value.booked is False
+    assert "dry run" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -316,6 +318,8 @@ async def test_validate_unknown_entry_without_descr_raises(entry: dict[str, Any]
     assert excinfo.value.placed == {}
     assert excinfo.value.errors == {}
     assert excinfo.value.unknown == [1]
+    assert excinfo.value.booked is False
+    assert "dry run" in str(excinfo.value)
 
 
 _DESCR_A = {"descr": {"order": "buy 0.01000000 XBTUSD @ limit 100.0"}}
@@ -334,6 +338,7 @@ async def test_validate_txid_entry_raises_and_is_not_booked() -> None:
 
     assert excinfo.value.observed_txids == ["OLIVE-1"]
     assert excinfo.value.placed == {}
+    assert excinfo.value.booked is False
     assert "NOT booked" in str(excinfo.value)
     assert orders_mod._placed_at(gateway) == {}
 
@@ -346,6 +351,7 @@ async def test_validate_txid_with_count_mismatch_reports_unknown_mapping() -> No
 
     assert excinfo.value.observed_txids == ["OLIVE-2"]
     assert excinfo.value.index_mapping_known is False
+    assert excinfo.value.booked is False
     assert orders_mod._placed_at(gateway) == {}
 
 
@@ -362,6 +368,7 @@ async def test_validate_count_mismatch_raises_with_unknown_mapping(entries: list
 
     err = excinfo.value
     assert err.index_mapping_known is False
+    assert err.booked is False
     assert (err.submitted, err.received) == (2, len(entries))
     assert err.errors == {}
     assert err.unknown == []
@@ -387,6 +394,7 @@ async def test_validate_entry_without_description_text_is_unknown(entry: Any) ->
 
     assert excinfo.value.unknown == [1]
     assert excinfo.value.errors == {}
+    assert excinfo.value.booked is False
 
 
 @pytest.mark.parametrize("bad", [{"txid": 7}, "junk", 5, None])
@@ -397,6 +405,7 @@ async def test_validate_malformed_sibling_is_unknown_not_parse_error(bad: Any) -
         await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
 
     assert excinfo.value.unknown == [1]
+    assert excinfo.value.booked is False
 
 
 @pytest.mark.parametrize("bad", [{"txid": 7}, "junk", None])

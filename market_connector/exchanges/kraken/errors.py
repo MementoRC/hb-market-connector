@@ -93,7 +93,13 @@ class KrakenBatchPartialFailureError(OrderRejectedError):
         self.submitted = submitted
         self.received = received
         self.index_mapping_known = submitted is None or submitted == received
-        if not booked:
+        if not booked and submitted is None:
+            message = (
+                f"AddOrderBatch dry run reply is not clean: rejected {len(errors)}: "
+                f"{errors!r}, no description {self.unknown!r} (nothing booked: a dry run "
+                "places no orders)"
+            )
+        elif not booked:
             message = (
                 f"AddOrderBatch dry run reply is not clean: {received} entries for "
                 f"{submitted} orders, observed txids {self.observed_txids!r} (orders may be "

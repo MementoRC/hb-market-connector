@@ -552,9 +552,9 @@ def _entry_txid(entry: object) -> str | None:
 
 
 def _entry_error(entry: object) -> str | None:
-    """The entry's per-entry error text, if a dict entry carries one."""
+    """The entry's per-entry error text, only when it is a non-empty string."""
     detail = entry.get("error") if isinstance(entry, dict) else None
-    return str(detail) if detail else None
+    return detail if isinstance(detail, str) and detail else None
 
 
 def _batch_entries(entries: list[Any]) -> tuple[dict[int, str], dict[int, str], list[int]]:
@@ -614,10 +614,10 @@ def _check_validate_reply(entries: list[Any], submitted: int) -> None:
         detail = _entry_error(entry)
         if detail:
             errors[index] = detail
-        elif not _has_description(entry):
+        elif not _has_description(entry) or (isinstance(entry, dict) and entry.get("error")):
             unknown.append(index)
     if errors or unknown:
-        raise KrakenBatchPartialFailureError({}, errors, unknown)
+        raise KrakenBatchPartialFailureError({}, errors, unknown, booked=False)
 
 
 def _book_batch_placed(owner: Any, trading_pair: str, txids: list[str]) -> None:

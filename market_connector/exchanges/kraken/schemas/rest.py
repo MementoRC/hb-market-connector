@@ -220,7 +220,7 @@ class EditOrderResult(_Base):
 
 
 class BatchOrderEntry(_Base):
-    txid: str
+    txid: str | None = None  # absent in a ``validate`` reply (description only)
 
 
 class AddOrderBatchResult(_Base):

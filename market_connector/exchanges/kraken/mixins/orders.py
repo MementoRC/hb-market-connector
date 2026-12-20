@@ -819,6 +819,8 @@ class OrdersMixin:
         self: HasRest & HasReady,  # type: ignore[valid-type]
         trading_pair: str,
         orders: Sequence[dict[str, object]],
+        *,
+        validate: bool = False,
     ) -> list[str]:
         """Place 2 to 15 orders on one pair in a single request; return their txids.
 
@@ -826,6 +828,10 @@ class OrdersMixin:
             trading_pair: Exchange-native pair shared by every order.
             orders: Kraken-native order dicts (``type``, ``ordertype``, ``volume``,
                 optional ``price``), sent as given.
+            validate: If ``True``, the signed body carries ``"validate": true`` so
+                Kraken validates the batch without placing orders; the reply has no
+                txids, so ``[]`` is returned and no order state is recorded.
+                Default ``False`` leaves the body unchanged.
 
         The matching counter is charged ``ceil(len(orders) / 2)``.
 
@@ -834,11 +840,14 @@ class OrdersMixin:
 
         Raises:
             GatewayNotStartedError: If the gateway is not ready.
+            TypeError: If ``validate`` is not a ``bool``. Nothing is sent.
             ValueError: If there are not 2 to 15 orders; any entry is not a dict; any
                 order carries both ``userref`` and ``cl_ord_id``; or any order carries
                 ``cl_ord_id`` with a ``close[...]`` key or a nested ``close`` object
                 (#389). Nothing is sent.
         """
+        if type(validate) is not bool:
+            raise TypeError(f"validate must be a bool, got {type(validate).__name__}")
         if not self.ready:
             raise GatewayNotStartedError("Gateway not started")
         if not 2 <= len(orders) <= 15:
@@ -851,14 +860,22 @@ class OrdersMixin:
         _validate_batch_order_params(snapshot)
 
         body: dict[str, object] = {"pair": trading_pair, "orders": snapshot}
+        if validate:
+            body["validate"] = True
         await _ensure_room(self, trading_pair, len(snapshot))
         response = await _request_keyed(
             self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)
         )
         envelope = KrakenResponse[AddOrderBatchResult].model_validate(response.raw)
         raise_on_kraken_error(envelope.error)
+        if validate:
+            return []
         placed = self._order_clock()
-        txids = [entry.txid for entry in envelope.result.orders]  # type: ignore[union-attr]
+        txids = [
+            entry.txid
+            for entry in envelope.result.orders  # type: ignore[union-attr]
+            if entry.txid is not None
+        ]
         for txid in txids:
             _placed_at(self)[txid] = placed
         _add_open(self, trading_pair, len(txids))

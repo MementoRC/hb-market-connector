@@ -46,6 +46,78 @@ class OpenOrdersLimitError(OrderRejectedError):
     """
 
 
+class KrakenBatchPartialFailureError(OrderRejectedError):
+    """An AddOrderBatch reply did not place every entry cleanly (#425).
+
+    Each reply entry is PLACED (non-empty ``txid``), REJECTED (non-empty per-entry
+    ``error``) or UNKNOWN (neither). ``placed`` maps batch index -> txid for the live
+    orders (already recorded by the gateway); ``errors`` maps batch index -> Kraken's
+    error text; ``unknown`` lists the indexes whose outcome the reply does not state
+    (they may or may not be live: reconcile via open orders). Do not retry the whole
+    batch: the ``placed`` orders exist.
+
+    When the reply entry count differs from the submitted count the index mapping is
+    unknown: ``index_mapping_known`` is False, ``placed``/``errors`` are empty, and
+    ``observed_txids`` lists every non-empty txid in reply order (all already
+    recorded by the gateway) with ``submitted``/``received`` entry counts.
+
+    Dry runs (``validate=True``) raise it too: for a per-entry ``error`` (``errors``),
+    an entry without description text (``unknown``), a count mismatch, or any
+    non-empty ``txid``. In the txid case ``observed_txids`` lists them, ``booked`` is
+    False and nothing was recorded (we did not intend to place them): reconcile via
+    open orders.
+
+    Attributes: ``placed`` index -> txid; ``errors`` index -> Kraken error text;
+    ``unknown`` indexes with no stated outcome; ``observed_txids`` txids seen in the
+    reply; ``submitted``/``received`` entry counts (None unless a count was checked);
+    ``index_mapping_known`` False when the counts differ; ``booked`` True when the
+    gateway recorded ``placed``/``observed_txids``, False for a dry run.
+    """
+
+    def __init__(
+        self,
+        placed: dict[int, str],
+        errors: dict[int, str],
+        unknown: list[int] | None = None,
+        *,
+        observed_txids: list[str] | None = None,
+        submitted: int | None = None,
+        received: int | None = None,
+        booked: bool = True,
+    ) -> None:
+        self.booked = booked
+        self.placed = placed
+        self.errors = errors
+        self.unknown: list[int] = list(unknown or [])
+        self.observed_txids: list[str] = list(observed_txids or [])
+        self.submitted = submitted
+        self.received = received
+        self.index_mapping_known = submitted is None or submitted == received
+        if not booked and submitted is None:
+            message = (
+                f"AddOrderBatch dry run reply is not clean: rejected {len(errors)}: "
+                f"{errors!r}, no description {self.unknown!r} (nothing booked: a dry run "
+                "places no orders)"
+            )
+        elif not booked:
+            message = (
+                f"AddOrderBatch dry run reply is not clean: {received} entries for "
+                f"{submitted} orders, observed txids {self.observed_txids!r} (orders may be "
+                "live; NOT booked because none were intended; reconcile via open orders)"
+            )
+        elif self.index_mapping_known:
+            message = (
+                f"AddOrderBatch placed {len(placed)} order(s) {placed!r}, "
+                f"rejected {len(errors)}: {errors!r}, unknown {self.unknown!r}"
+            )
+        else:
+            message = (
+                f"AddOrderBatch reply has {received} entries for {submitted} orders; "
+                f"index mapping unknown, observed txids {self.observed_txids!r}"
+            )
+        super().__init__(message)
+
+
 # ---------------------------------------------------------------------------
 # Error code → exception type mapping
 # ---------------------------------------------------------------------------

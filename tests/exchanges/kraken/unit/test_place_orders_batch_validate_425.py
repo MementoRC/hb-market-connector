@@ -68,9 +68,7 @@ def _kraken(reply: dict) -> tuple[KrakenGateway, list[httpx.Request]]:
         sent.append(request)
         return httpx.Response(200, json=reply)
 
-    gateway._rest._client = httpx.AsyncClient(  # type: ignore[attr-defined]
-        transport=httpx.MockTransport(handler)
-    )
+    gateway._rest._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return gateway, sent
 
 
@@ -90,20 +88,38 @@ def _expected_sign(request: httpx.Request, nonce: str) -> str:
 # 1. Default body unchanged (regression guards)
 
 
+_NONCE = 1_700_000_000_000_000
+
+
+def _pinned_nonce() -> Any:
+    return patch("market_connector.auth.declarative._next_time_nonce", return_value=_NONCE)
+
+
+def _pre_425_body() -> bytes:
+    """The exact wire body the default call sent before #425."""
+    return json.dumps(
+        {"nonce": _NONCE, "pair": _PAIR, "orders": [_order_one(), _order_two()]}
+    ).encode("utf-8")
+
+
 async def test_criterion_1_default_has_no_validate_key() -> None:
     gateway, sent = _kraken(_ADD_ORDER_BATCH_REPLY)
 
-    await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()])
+    with _pinned_nonce():
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()])
 
     assert "validate" not in _json_body(sent[0])
+    assert sent[0].content == _pre_425_body()
 
 
 async def test_criterion_1_explicit_false_has_no_validate_key() -> None:
     gateway, sent = _kraken(_ADD_ORDER_BATCH_REPLY)
 
-    await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=False)
+    with _pinned_nonce():
+        await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=False)
 
     assert "validate" not in _json_body(sent[0])
+    assert sent[0].content == _pre_425_body()
 
 
 # 2. validate=True body and signature
@@ -149,7 +165,7 @@ async def test_criterion_3_validate_cannot_be_positional() -> None:
     gateway, sent = _kraken(_VALIDATE_REPLY)
 
     with pytest.raises(TypeError):
-        await gateway.place_orders_batch(  # type: ignore[misc]
+        await gateway.place_orders_batch(  # type: ignore[call-arg]
             _PAIR, [_order_one(), _order_two()], True
         )
 
@@ -165,8 +181,10 @@ async def test_criterion_3_non_bool_raises_before_any_request(bad: object) -> No
         patch.object(orders_mod, "_request_keyed", new=AsyncMock()) as request_keyed,
         pytest.raises((TypeError, ValueError)) as excinfo,
     ):
-        await gateway.place_orders_batch(  # type: ignore[call-arg]
-            _PAIR, [_order_one(), _order_two()], validate=bad
+        await gateway.place_orders_batch(
+            _PAIR,
+            [_order_one(), _order_two()],
+            validate=bad,  # type: ignore[arg-type]
         )
 
     # An "unexpected keyword" TypeError is the pre-feature failure, not the contract.
@@ -174,6 +192,8 @@ async def test_criterion_3_non_bool_raises_before_any_request(bad: object) -> No
     assert sent == []
     ensure_room.assert_not_awaited()
     request_keyed.assert_not_awaited()
+    ensure_room.assert_not_called()
+    request_keyed.assert_not_called()
 
 
 # 4. #389 guards still fire with validate=True
@@ -199,15 +219,71 @@ async def test_criterion_4_389_guards_still_raise_with_validate(
     assert sent == []
 
 
+async def test_criterion_4_guard_fires_on_non_dict_entry_with_validate() -> None:
+    gateway, sent = _kraken(_VALIDATE_REPLY)
+    orders: list[Any] = [_order_one(), "not-a-dict"]
+
+    with pytest.raises(ValueError, match=r"index 1 must be a dict"):
+        await gateway.place_orders_batch(_PAIR, orders, validate=True)
+
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "bad_order",
+    [
+        {**_order_two(), "userref": 7, "cl_ord_id": "cl-425-d"},
+        {**_order_two(), "cl_ord_id": "cl-425-e", "close[ordertype]": "stop-loss"},
+        {**_order_two(), "cl_ord_id": "cl-425-f", "close": {"ordertype": "stop-loss"}},
+    ],
+    ids=["userref+cl_ord_id", "cl_ord_id+close[...]", "cl_ord_id+nested-close"],
+)
+async def test_criterion_4_guard_fires_on_conflict_after_a_valid_first_order(
+    bad_order: dict[str, object],
+) -> None:
+    gateway, sent = _kraken(_VALIDATE_REPLY)
+
+    with pytest.raises(ValueError, match=r"cl_ord_id"):
+        await gateway.place_orders_batch(_PAIR, [_order_one(), bad_order], validate=True)
+
+    assert sent == []
+
+
 # 5. validate response (descriptions, no txid)
+
+_DOCUMENTED_VALIDATE_REPLY: dict[str, Any] = {
+    "error": [],
+    "result": {
+        "orders": [
+            {"descr": {"order": "buy 0.01000000 XBTUSD @ limit 100.0"}},
+            {"descr": {"order": "sell 0.02000000 XBTUSD @ limit 200.0"}},
+        ]
+    },
+}
 
 
 async def test_criterion_5_validate_response_without_txid_is_handled() -> None:
-    gateway, sent = _kraken(_VALIDATE_REPLY)
+    gateway, sent = _kraken(_DOCUMENTED_VALIDATE_REPLY)
 
     result = await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
 
     assert len(sent) == 1
     assert _json_body(sent[0])["validate"] is True
-    # Returned or parsed without error; a validate call places nothing, so no txids.
-    assert not result or all(isinstance(item, (str, dict)) for item in result)
+    assert result == []  # a validate call places nothing, so no txids
+
+
+async def test_criterion_5_validate_response_with_flat_order_entries_is_handled() -> None:
+    gateway, _ = _kraken(_VALIDATE_REPLY)
+
+    result = await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert result == []
+
+
+async def test_criterion_5_validate_response_with_omitted_orders_is_handled() -> None:
+    gateway, sent = _kraken({"error": [], "result": {}})
+
+    result = await gateway.place_orders_batch(_PAIR, [_order_one(), _order_two()], validate=True)
+
+    assert len(sent) == 1
+    assert result == []

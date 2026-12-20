@@ -46,6 +46,23 @@ class OpenOrdersLimitError(OrderRejectedError):
     """
 
 
+class KrakenBatchPartialFailureError(OrderRejectedError):
+    """An AddOrderBatch reply placed some entries and rejected others (#425).
+
+    ``placed`` maps batch index -> txid for the orders that are live (already recorded
+    by the gateway); ``errors`` maps batch index -> Kraken's per-entry error text. Do
+    not retry the whole batch: the ``placed`` orders exist.
+    """
+
+    def __init__(self, placed: dict[int, str], errors: dict[int, str]) -> None:
+        self.placed = placed
+        self.errors = errors
+        super().__init__(
+            f"AddOrderBatch placed {len(placed)} order(s) {placed!r} "
+            f"and rejected {len(errors)}: {errors!r}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Error code → exception type mapping
 # ---------------------------------------------------------------------------

@@ -15,8 +15,6 @@ from typing import TYPE_CHECKING, Any, NoReturn
 import httpx
 from data_type_primitives import TriggerKind, TriggerReference
 from data_type_primitives.common import OrderType as CanonicalOrderType
-from pydantic import ValidationError
-from pydantic_core import PydanticCustomError
 
 from market_connector.capabilities import LinkedMode, OrderCapabilities
 from market_connector.exceptions import (
@@ -30,7 +28,12 @@ from market_connector.exchanges.kraken.age_penalties import (
     cancel_penalty,
     edit_penalty,
 )
-from market_connector.exchanges.kraken.errors import OpenOrdersLimitError, raise_on_kraken_error
+from market_connector.exchanges.kraken.errors import (
+    KrakenAPIError,
+    KrakenBatchPartialFailureError,
+    OpenOrdersLimitError,
+    raise_on_kraken_error,
+)
 from market_connector.exchanges.kraken.mixins.leg_fills import record_leg_placement
 from market_connector.exchanges.kraken.pairs import resolve_wire_pair
 from market_connector.exchanges.kraken.schemas.rest import (
@@ -542,34 +545,28 @@ def _is_close_key(key: object) -> bool:
     return isinstance(key, str) and (key == "close" or key.startswith("close["))
 
 
-def _batch_txids(envelope: KrakenResponse[AddOrderBatchResult], raw: object) -> list[str]:
-    """Return every batch entry's txid, or raise ``ValidationError`` for one without (#425).
+def _batch_entries(
+    envelope: KrakenResponse[AddOrderBatchResult], raw: object
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Split a batch reply into ``(placed, errors)``: index -> txid and index -> error text.
 
-    Only a ``validate`` reply may lack txids; a placing reply must not drop an entry.
+    A reply without ``result`` is malformed (#425) and raises ``KrakenAPIError``.
     """
-    entries = envelope.result.orders  # type: ignore[union-attr]
-    raw_entries = raw.get("result", {}).get("orders", []) if isinstance(raw, dict) else []
-    txids: list[str] = []
-    for index, entry in enumerate(entries):
-        if entry.txid is None:
-            raw_entry = raw_entries[index] if index < len(raw_entries) else {}
-            detail = raw_entry.get("error") if isinstance(raw_entry, dict) else None
-            raise ValidationError.from_exception_data(
-                "AddOrderBatchResult",
-                [
-                    {
-                        "type": PydanticCustomError(
-                            "missing",
-                            "Batch entry {index} has no txid (error: {detail})",
-                            {"index": index, "detail": detail},
-                        ),
-                        "loc": ("result", "orders", index, "txid"),
-                        "input": raw_entry,
-                    }
-                ],
-            )
-        txids.append(entry.txid)
-    return txids
+    if envelope.result is None:
+        raise KrakenAPIError(["malformed AddOrderBatch reply: no result"])
+    raw_result = raw.get("result") if isinstance(raw, dict) else None
+    raw_entries = raw_result.get("orders") if isinstance(raw_result, dict) else None
+    raw_entries = raw_entries if isinstance(raw_entries, list) else []
+    placed: dict[int, str] = {}
+    errors: dict[int, str] = {}
+    for index, entry in enumerate(envelope.result.orders):
+        if entry.txid is not None:
+            placed[index] = entry.txid
+            continue
+        raw_entry = raw_entries[index] if index < len(raw_entries) else {}
+        detail = raw_entry.get("error") if isinstance(raw_entry, dict) else None
+        errors[index] = str(detail) if detail else "no txid in reply"
+    return placed, errors
 
 
 def _validate_batch_order_params(orders: Sequence[dict[str, object]]) -> None:
@@ -877,6 +874,12 @@ class OrdersMixin:
                 order carries both ``userref`` and ``cl_ord_id``; or any order carries
                 ``cl_ord_id`` with a ``close[...]`` key or a nested ``close`` object
                 (#389). Nothing is sent.
+            KrakenBatchPartialFailureError: If some entries were placed and others
+                rejected; ``.placed`` (index -> txid) is already recorded, ``.errors``
+                (index -> text) holds the rejections.
+            KrakenAPIError: If the reply has no ``result`` or a placing reply has a
+                different number of entries than orders submitted.
+            ``validate=True`` skips the open-order cap check (nothing is placed).
         """
         if type(validate) is not bool:
             raise TypeError(f"validate must be a bool, got {type(validate).__name__}")
@@ -894,20 +897,32 @@ class OrdersMixin:
         body: dict[str, object] = {"pair": trading_pair, "orders": snapshot}
         if validate:
             body["validate"] = True
-        await _ensure_room(self, trading_pair, len(snapshot))
+        if not validate:  # a dry run places nothing, so the open-order cap does not apply
+            await _ensure_room(self, trading_pair, len(snapshot))
         response = await _request_keyed(
             self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)
         )
         envelope = KrakenResponse[AddOrderBatchResult].model_validate(response.raw)
         raise_on_kraken_error(envelope.error)
+        if envelope.result is None:
+            raise KrakenAPIError(["malformed AddOrderBatch reply: no result"])
         if validate:
             return []
-        placed = self._order_clock()
-        txids = _batch_txids(envelope, response.raw)
-        for txid in txids:
-            _placed_at(self)[txid] = placed
-        _add_open(self, trading_pair, len(txids))
-        return txids
+        if len(envelope.result.orders) != len(snapshot):
+            raise KrakenAPIError(
+                [
+                    f"malformed AddOrderBatch reply: {len(envelope.result.orders)} "
+                    f"entries for {len(snapshot)} orders"
+                ]
+            )
+        placed, errors = _batch_entries(envelope, response.raw)
+        now = self._order_clock()
+        for txid in placed.values():
+            _placed_at(self)[txid] = now
+        _add_open(self, trading_pair, len(placed))
+        if errors:
+            raise KrakenBatchPartialFailureError(placed, errors)
+        return list(placed.values())
 
     async def cancel_orders_batch(
         self: HasRest & HasReady,  # type: ignore[valid-type]

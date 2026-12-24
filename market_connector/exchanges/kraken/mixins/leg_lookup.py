@@ -18,7 +18,7 @@ snapshot carries ``venue_order_id`` (the txid) so callers can reconcile by txid.
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from data_type_primitives import OrderState
 
@@ -185,12 +185,15 @@ class LegLookupMixin:
         names = pair_names(self, wire_pair)
         found: LegSnapshot | None
         if not _is_userref(key):
-            found = await self._find_leg(names, key, None, key)
+            found = cast("LegSnapshot | None", await self._find_leg(names, key, None, key))
             return found
-        found = await self._find_leg(names, key, int(key), None)
+        found = cast("LegSnapshot | None", await self._find_leg(names, key, int(key), None))
         decoded = _USERREF_CODEC.decode(int(key))
         if found is None and decoded is not None and decoded[1] == 1:
-            found = await self._find_leg(names, key, _USERREF_CODEC.encode(decoded[0], 0), None)
+            found = cast(
+                "LegSnapshot | None",
+                await self._find_leg(names, key, _USERREF_CODEC.encode(decoded[0], 0), None),
+            )
         return found
 
     async def list_open_legs(

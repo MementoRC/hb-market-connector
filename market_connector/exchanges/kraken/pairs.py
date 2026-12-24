@@ -9,14 +9,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
-from market_connector.exchanges.kraken.errors import raise_on_kraken_error
+from market_connector.exchanges.kraken.errors import KrakenOrderMinimumError, raise_on_kraken_error
 from market_connector.exchanges.kraken.schemas.rest import AssetPairInfo, KrakenResponse
 from market_connector.exchanges.kraken.specs import KRAKEN_SYMBOL_MAPPER
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from market_connector.exchanges.kraken.mixins.protocols import HasRest
 
 logger = logging.getLogger(__name__)
@@ -72,6 +74,73 @@ def build_pair_tables(
             ),
         )
     return rules, wire_pairs
+
+
+def execution_price(order: Mapping[str, object]) -> object | None:
+    """The price an order executes at, for the cost check; ``None`` if it has none.
+
+    ``price`` for ``limit``; ``price2`` for ``*-limit`` conditional types (their ``price`` is
+    the trigger). Market-like types (market, stop-loss, take-profit, trailing-stop) have no
+    execution price, so only ordermin applies to them.
+    """
+    ordertype = order.get("ordertype")
+    if ordertype == "limit":
+        return order.get("price")
+    if isinstance(ordertype, str) and ordertype.endswith("-limit"):
+        return order.get("price2")
+    return None
+
+
+def _is_relative_price(price: object) -> bool:
+    """Kraken relative/offset price: leading ``+``, ``-`` or ``#``, or trailing ``%``."""
+    text = str(price).strip()
+    return text.startswith(("+", "-", "#")) or text.endswith("%")
+
+
+def check_order_minimums(
+    owner: HasRest, pair: str, orders: Sequence[tuple[int, object, object]]
+) -> None:
+    """Raise ``KrakenOrderMinimumError`` if an order is below the pair's ordermin/costmin.
+
+    *orders* holds ``(index, volume, price)``; ``price`` is the execution price (see
+    ``execution_price``), or ``None`` for orders without one (ordermin only). Relative
+    prices skip the cost check. Does nothing, and makes no request, if no rule is known
+    for *pair*.
+
+    Raises:
+        ValueError: A volume or price that is NaN or infinite (nothing is sent).
+    """
+    rules: dict[str, TradingRule] = getattr(owner, "_trading_rules", None) or {}
+    rule = rules.get(pair)
+    if rule is None:
+        return
+    problems: list[str] = []
+    for index, volume, price in orders:
+        try:
+            vol = Decimal(str(volume))
+        except InvalidOperation:
+            continue
+        if not vol.is_finite():
+            raise ValueError(f"Batch order {index}: volume {volume!r} is not a finite number")
+        if vol < rule.min_order_size:
+            problems.append(f"order {index}: volume {volume} < ordermin {rule.min_order_size:f}")
+            continue
+        if price is None or _is_relative_price(price):
+            continue
+        try:
+            px = Decimal(str(price))
+        except InvalidOperation:  # not a plain price: not ours to judge
+            continue
+        if not px.is_finite():
+            raise ValueError(f"Batch order {index}: price {price!r} is not a finite number")
+        cost = px * vol
+        if cost < rule.min_notional_size:
+            problems.append(
+                f"order {index}: cost {cost:f} (price {price} * volume {volume})"
+                f" < costmin {rule.min_notional_size:f}"
+            )
+    if problems:
+        raise KrakenOrderMinimumError(f"{pair} below Kraken minimum: " + "; ".join(problems))
 
 
 def pair_names(owner: HasRest, wire_pair: str) -> frozenset[str]:
@@ -156,7 +225,12 @@ def store_pair_tables(
         return current
     if ticket is not None:
         owner._wire_pair_published = ticket  # type: ignore[attr-defined]
-    table = build_pair_tables(pairs)[1]
+    rules, table = build_pair_tables(pairs)
+    # Rules are reachable by hb pair and by wire name (batch requests send the altname).
+    owner._trading_rules = {  # type: ignore[attr-defined]
+        **{table[hb]: rule for hb, rule in rules.items()},
+        **rules,
+    }
     owner._wire_pair_internal = {  # type: ignore[attr-defined]
         info.altname: key for key, info in pairs.items() if info.altname
     }

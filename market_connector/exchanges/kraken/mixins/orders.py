@@ -527,7 +527,6 @@ async def _send_add_order(
     # Error replies carry no result, so raise before validating it.
     raise_on_kraken_error(response.raw.get("error", []))  # type: ignore[union-attr]
     envelope = KrakenResponse[AddOrderResult].model_validate(response.raw)
-    raise_on_kraken_error(envelope.error)
     placed = owner._order_clock()
     for txid in envelope.result.txid:  # type: ignore[union-attr]
         _placed_at(owner)[txid] = placed

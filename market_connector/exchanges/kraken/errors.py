@@ -13,6 +13,8 @@ Error semantics:
 
 from __future__ import annotations
 
+import logging
+
 from market_connector.exceptions import (
     AuthenticationError,
     ExchangeCancelOnlyError,
@@ -24,6 +26,8 @@ from market_connector.exceptions import (
     RateLimitError,
     ServiceUnavailableError,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Kraken-specific catch-all exception
@@ -163,27 +167,43 @@ _RETRY_AFTER_HINT: dict[str, float] = {
 # ---------------------------------------------------------------------------
 
 
-def raise_on_kraken_error(error_codes: list[str]) -> None:
-    """Raise a typed exception if ``error_codes`` is non-empty.
+def _is_warning(code: object) -> bool:
+    """True only for a string with Kraken's uppercase ``W`` warning prefix (#427)."""
+    return isinstance(code, str) and code.startswith("W")
+
+
+def raise_on_kraken_error(error_codes: list[str]) -> list[str]:
+    """Raise a typed exception if ``error_codes`` holds any fatal entry.
+
+    Only ``W``-prefixed entries are warnings (#427); everything else, including
+    ``E`` codes, unknown prefixes and non-string entries, is fatal (fail closed).
 
     Args:
         error_codes: The ``error`` field from a ``KrakenResponse`` envelope.
 
+    Returns:
+        The warning strings (logged once at WARNING); empty when the list is empty.
+
     Raises:
         A typed exception from ``ERROR_CODE_MAPPING`` if the first error code
         is a known Kraken error.  ``KrakenAPIError`` if the code is unmapped.
-        Nothing if ``error_codes`` is empty.
 
     Note:
         When multiple errors are present, the first code determines the
-        exception type (matching Kraken's documented precedence).  All codes
-        are preserved in the exception message or ``KrakenAPIError.error_codes``.
+        exception type (matching Kraken's documented precedence).  All codes,
+        warnings included, are preserved in the exception message or
+        ``KrakenAPIError.error_codes``.
     """
     if not error_codes:
-        return
+        return []
 
-    first_code = error_codes[0]
-    exc_type = ERROR_CODE_MAPPING.get(first_code)
+    if all(_is_warning(code) for code in error_codes):
+        logger.warning("Kraken warnings: %s", error_codes)
+        return list(error_codes)
+
+    # Dispatch on the first fatal code so a leading warning does not mask a mapped error.
+    first_code = next(code for code in error_codes if not _is_warning(code))
+    exc_type = ERROR_CODE_MAPPING.get(first_code) if isinstance(first_code, str) else None
     message = first_code if len(error_codes) == 1 else str(error_codes)
     if exc_type is InvalidNonceError:
         raise InvalidNonceError(f"{message}: {_NONCE_GUIDANCE}")

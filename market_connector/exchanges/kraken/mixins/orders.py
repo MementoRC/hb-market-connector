@@ -590,6 +590,14 @@ def _has_description(entry: object) -> bool:
     return any(isinstance(text, str) and text for text in (nested, flat))
 
 
+def _has_malformed_field(entry: object) -> bool:
+    """True when a validate entry has an ``error``/``txid`` key that is no non-empty str (#428)."""
+    return isinstance(entry, dict) and any(
+        key in entry and not (isinstance(entry[key], str) and entry[key])
+        for key in ("error", "txid")
+    )
+
+
 def _check_validate_reply(entries: list[Any], submitted: int) -> None:
     """Raise unless a dry-run reply is empty or has one described entry per order (#425).
 
@@ -599,23 +607,26 @@ def _check_validate_reply(entries: list[Any], submitted: int) -> None:
     if not entries:
         return
     observed = [txid for txid in map(_entry_txid, entries) if txid]
+    errors: dict[int, str] = {}
+    unknown: list[int] = []
+    if len(entries) == submitted:  # indexes map to orders only when the counts match
+        for index, entry in enumerate(entries):
+            if _has_malformed_field(entry):  # malformed beats any error text (#428)
+                unknown.append(index)
+            elif detail := _entry_error(entry):
+                errors[index] = detail
+            elif not _entry_txid(entry) and not _has_description(entry):
+                unknown.append(index)
     if observed or len(entries) != submitted:
         raise KrakenBatchPartialFailureError(
             {},
-            {},
+            errors,
+            unknown,
             observed_txids=observed,
             submitted=submitted,
             received=len(entries),
             booked=False,
         )
-    errors: dict[int, str] = {}
-    unknown: list[int] = []
-    for index, entry in enumerate(entries):
-        detail = _entry_error(entry)
-        if detail:
-            errors[index] = detail
-        elif not _has_description(entry) or (isinstance(entry, dict) and entry.get("error")):
-            unknown.append(index)
     if errors or unknown:
         raise KrakenBatchPartialFailureError({}, errors, unknown, booked=False)
 
@@ -953,8 +964,11 @@ class OrdersMixin:
                 (``.index_mapping_known == False``); if any entry carries a non-empty
                 ``txid`` (an order may be live; NOT recorded, reconcile via open
                 orders; ``.observed_txids`` set); or if an entry has a per-entry
-                ``error`` or no non-empty description text (UNKNOWN). ``.placed`` is
-                empty.
+                ``error`` (``.errors``), no non-empty description text, or a present
+                but empty/malformed ``error``/``txid`` field (UNKNOWN, ``.unknown``;
+                malformed wins over any error text). When the counts match,
+                ``.errors``/``.unknown`` are filled in the txid case too. ``.placed``
+                is empty.
 
         ``validate=True`` skips the open-order cap check (nothing is placed).
         """

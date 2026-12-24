@@ -62,10 +62,12 @@ class KrakenBatchPartialFailureError(OrderRejectedError):
     recorded by the gateway) with ``submitted``/``received`` entry counts.
 
     Dry runs (``validate=True``) raise it too: for a per-entry ``error`` (``errors``),
-    an entry without description text (``unknown``), a count mismatch, or any
-    non-empty ``txid``. In the txid case ``observed_txids`` lists them, ``booked`` is
-    False and nothing was recorded (we did not intend to place them): reconcile via
-    open orders.
+    an entry without description text or with a present but empty/malformed
+    ``error``/``txid`` field (``unknown``; a malformed field wins over any error
+    text), a count mismatch, or any non-empty ``txid``. In the txid case
+    ``observed_txids`` lists them, ``booked`` is False and nothing was recorded (we
+    did not intend to place them): reconcile via open orders. When the counts match,
+    ``errors``/``unknown`` are filled in that case too.
 
     Attributes: ``placed`` index -> txid; ``errors`` index -> Kraken error text;
     ``unknown`` indexes with no stated outcome; ``observed_txids`` txids seen in the
@@ -96,7 +98,8 @@ class KrakenBatchPartialFailureError(OrderRejectedError):
         if not booked and submitted is None:
             message = (
                 f"AddOrderBatch dry run reply is not clean: rejected {len(errors)}: "
-                f"{errors!r}, no description {self.unknown!r} (nothing booked: a dry run "
+                f"{errors!r}, unknown (no description, or empty/malformed error/txid) "
+                f"{self.unknown!r} (nothing booked: a dry run "
                 "places no orders)"
             )
         elif not booked:

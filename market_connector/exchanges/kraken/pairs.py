@@ -17,7 +17,7 @@ from market_connector.exchanges.kraken.schemas.rest import AssetPairInfo, Kraken
 from market_connector.exchanges.kraken.specs import KRAKEN_SYMBOL_MAPPER
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from market_connector.exchanges.kraken.mixins.protocols import HasRest
 
@@ -76,13 +76,39 @@ def build_pair_tables(
     return rules, wire_pairs
 
 
+def execution_price(order: Mapping[str, object]) -> object | None:
+    """The price an order executes at, for the cost check; ``None`` if it has none.
+
+    ``price`` for ``limit``; ``price2`` for ``*-limit`` conditional types (their ``price`` is
+    the trigger). Market-like types (market, stop-loss, take-profit, trailing-stop) have no
+    execution price, so only ordermin applies to them.
+    """
+    ordertype = order.get("ordertype")
+    if ordertype == "limit":
+        return order.get("price")
+    if isinstance(ordertype, str) and ordertype.endswith("-limit"):
+        return order.get("price2")
+    return None
+
+
+def _is_relative_price(price: object) -> bool:
+    """Kraken relative/offset price: leading ``+``, ``-`` or ``#``, or trailing ``%``."""
+    text = str(price).strip()
+    return text.startswith(("+", "-", "#")) or text.endswith("%")
+
+
 def check_order_minimums(
     owner: HasRest, pair: str, orders: Sequence[tuple[int, object, object]]
 ) -> None:
     """Raise ``KrakenOrderMinimumError`` if an order is below the pair's ordermin/costmin.
 
-    *orders* holds ``(index, volume, price)``; ``price`` is ``None`` for market orders (ordermin
-    only). Does nothing, and makes no request, if no rule is known for *pair*.
+    *orders* holds ``(index, volume, price)``; ``price`` is the execution price (see
+    ``execution_price``), or ``None`` for orders without one (ordermin only). Relative
+    prices skip the cost check. Does nothing, and makes no request, if no rule is known
+    for *pair*.
+
+    Raises:
+        ValueError: A volume or price that is NaN or infinite (nothing is sent).
     """
     rules: dict[str, TradingRule] = getattr(owner, "_trading_rules", None) or {}
     rule = rules.get(pair)
@@ -94,15 +120,20 @@ def check_order_minimums(
             vol = Decimal(str(volume))
         except InvalidOperation:
             continue
+        if not vol.is_finite():
+            raise ValueError(f"Batch order {index}: volume {volume!r} is not a finite number")
         if vol < rule.min_order_size:
             problems.append(f"order {index}: volume {volume} < ordermin {rule.min_order_size:f}")
             continue
-        if price is None:
+        if price is None or _is_relative_price(price):
             continue
         try:
-            cost = Decimal(str(price)) * vol
-        except InvalidOperation:  # trailing/percent price: not a plain limit price
+            px = Decimal(str(price))
+        except InvalidOperation:  # not a plain price: not ours to judge
             continue
+        if not px.is_finite():
+            raise ValueError(f"Batch order {index}: price {price!r} is not a finite number")
+        cost = px * vol
         if cost < rule.min_notional_size:
             problems.append(
                 f"order {index}: cost {cost:f} (price {price} * volume {volume})"

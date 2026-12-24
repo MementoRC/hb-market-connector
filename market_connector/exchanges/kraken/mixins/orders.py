@@ -35,7 +35,11 @@ from market_connector.exchanges.kraken.errors import (
     raise_on_kraken_error,
 )
 from market_connector.exchanges.kraken.mixins.leg_fills import record_leg_placement
-from market_connector.exchanges.kraken.pairs import check_order_minimums, resolve_wire_pair
+from market_connector.exchanges.kraken.pairs import (
+    check_order_minimums,
+    execution_price,
+    resolve_wire_pair,
+)
 from market_connector.exchanges.kraken.schemas.rest import (
     AddOrderBatchResult,
     AddOrderResult,
@@ -778,8 +782,7 @@ class OrdersMixin:
             order_type, side, amount, price, limit_price, price_in_percent, trigger
         )
         trading_pair = await resolve_wire_pair(self, trading_pair)
-        limit_px = fields.get("price") if fields.get("ordertype") == "limit" else None
-        check_order_minimums(self, trading_pair, [(0, fields["volume"], limit_px)])
+        check_order_minimums(self, trading_pair, [(0, fields["volume"], execution_price(fields))])
 
         body: dict[str, object] = {"pair": trading_pair, **fields}
         if userref is not None:
@@ -972,17 +975,16 @@ class OrdersMixin:
             for order in orders
         ]
         _validate_batch_order_params(snapshot)
-        check_order_minimums(
-            self,
-            trading_pair,
-            [(i, o.get("volume"), o.get("price")) for i, o in enumerate(snapshot)],
-        )
+        minimum_inputs = [(i, o.get("volume"), execution_price(o)) for i, o in enumerate(snapshot)]
+        check_order_minimums(self, trading_pair, minimum_inputs)
 
         body: dict[str, object] = {"pair": trading_pair, "orders": snapshot}
         if validate:
             body["validate"] = True
         if not validate:  # a dry run places nothing, so the open-order cap does not apply
             await _ensure_room(self, trading_pair, len(snapshot))
+            # The room wait may span an AssetPairs refresh: check the rules current at send time.
+            check_order_minimums(self, trading_pair, minimum_inputs)
         response = await _request_keyed(
             self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)
         )

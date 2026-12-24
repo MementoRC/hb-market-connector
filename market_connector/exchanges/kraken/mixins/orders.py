@@ -35,7 +35,7 @@ from market_connector.exchanges.kraken.errors import (
     raise_on_kraken_error,
 )
 from market_connector.exchanges.kraken.mixins.leg_fills import record_leg_placement
-from market_connector.exchanges.kraken.pairs import resolve_wire_pair
+from market_connector.exchanges.kraken.pairs import check_order_minimums, resolve_wire_pair
 from market_connector.exchanges.kraken.schemas.rest import (
     AddOrderBatchResult,
     AddOrderResult,
@@ -778,6 +778,8 @@ class OrdersMixin:
             order_type, side, amount, price, limit_price, price_in_percent, trigger
         )
         trading_pair = await resolve_wire_pair(self, trading_pair)
+        limit_px = fields.get("price") if fields.get("ordertype") == "limit" else None
+        check_order_minimums(self, trading_pair, [(0, fields["volume"], limit_px)])
 
         body: dict[str, object] = {"pair": trading_pair, **fields}
         if userref is not None:
@@ -970,6 +972,11 @@ class OrdersMixin:
             for order in orders
         ]
         _validate_batch_order_params(snapshot)
+        check_order_minimums(
+            self,
+            trading_pair,
+            [(i, o.get("volume"), o.get("price")) for i, o in enumerate(snapshot)],
+        )
 
         body: dict[str, object] = {"pair": trading_pair, "orders": snapshot}
         if validate:

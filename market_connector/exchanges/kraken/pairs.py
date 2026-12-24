@@ -9,14 +9,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
-from market_connector.exchanges.kraken.errors import raise_on_kraken_error
+from market_connector.exchanges.kraken.errors import KrakenOrderMinimumError, raise_on_kraken_error
 from market_connector.exchanges.kraken.schemas.rest import AssetPairInfo, KrakenResponse
 from market_connector.exchanges.kraken.specs import KRAKEN_SYMBOL_MAPPER
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from market_connector.exchanges.kraken.mixins.protocols import HasRest
 
 logger = logging.getLogger(__name__)
@@ -72,6 +74,42 @@ def build_pair_tables(
             ),
         )
     return rules, wire_pairs
+
+
+def check_order_minimums(
+    owner: HasRest, pair: str, orders: Sequence[tuple[int, object, object]]
+) -> None:
+    """Raise ``KrakenOrderMinimumError`` if an order is below the pair's ordermin/costmin.
+
+    *orders* holds ``(index, volume, price)``; ``price`` is ``None`` for market orders (ordermin
+    only). Does nothing, and makes no request, if no rule is known for *pair*.
+    """
+    rules: dict[str, TradingRule] = getattr(owner, "_trading_rules", None) or {}
+    rule = rules.get(pair)
+    if rule is None:
+        return
+    problems: list[str] = []
+    for index, volume, price in orders:
+        try:
+            vol = Decimal(str(volume))
+        except InvalidOperation:
+            continue
+        if vol < rule.min_order_size:
+            problems.append(f"order {index}: volume {volume} < ordermin {rule.min_order_size:f}")
+            continue
+        if price is None:
+            continue
+        try:
+            cost = Decimal(str(price)) * vol
+        except InvalidOperation:  # trailing/percent price: not a plain limit price
+            continue
+        if cost < rule.min_notional_size:
+            problems.append(
+                f"order {index}: cost {cost:f} (price {price} * volume {volume})"
+                f" < costmin {rule.min_notional_size:f}"
+            )
+    if problems:
+        raise KrakenOrderMinimumError(f"{pair} below Kraken minimum: " + "; ".join(problems))
 
 
 def pair_names(owner: HasRest, wire_pair: str) -> frozenset[str]:
@@ -156,7 +194,12 @@ def store_pair_tables(
         return current
     if ticket is not None:
         owner._wire_pair_published = ticket  # type: ignore[attr-defined]
-    table = build_pair_tables(pairs)[1]
+    rules, table = build_pair_tables(pairs)
+    # Rules are reachable by hb pair and by wire name (batch requests send the altname).
+    owner._trading_rules = {  # type: ignore[attr-defined]
+        **{table[hb]: rule for hb, rule in rules.items()},
+        **rules,
+    }
     owner._wire_pair_internal = {  # type: ignore[attr-defined]
         info.altname: key for key, info in pairs.items() if info.altname
     }

@@ -38,6 +38,10 @@ class KrakenAPIError(Exception):
         super().__init__(f"Kraken API error: {error_codes!r}")
 
 
+class KrakenOrderMinimumError(ValueError):
+    """An order is below the pair's ``ordermin`` / ``costmin``; raised before any request (#429)."""
+
+
 class OpenOrdersLimitError(OrderRejectedError):
     """The pair already has the maximum number of open orders for the account tier.
 

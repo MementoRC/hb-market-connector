@@ -45,7 +45,7 @@ class AccountsMixin:
         parsed: KrakenResponse[BalanceResult] = KrakenResponse[BalanceResult].model_validate(
             response.raw
         )
-        raise_on_kraken_error(parsed.error)
+        raise_on_kraken_error(parsed.error, result=parsed.result)
         result = parsed.result or {}
         return Decimal(result[currency]) if currency in result else Decimal("0")
 
@@ -65,7 +65,7 @@ class AccountsMixin:
         parsed: KrakenResponse[BalanceResult] = KrakenResponse[BalanceResult].model_validate(
             response.raw
         )
-        raise_on_kraken_error(parsed.error)
+        raise_on_kraken_error(parsed.error, result=parsed.result)
         result = parsed.result or {}
         return {asset: Decimal(amount) for asset, amount in result.items()}
 
@@ -82,7 +82,7 @@ class AccountsMixin:
         parsed: KrakenResponse[BalanceExResult] = KrakenResponse[BalanceExResult].model_validate(
             response.raw
         )
-        raise_on_kraken_error(parsed.error)
+        raise_on_kraken_error(parsed.error, result=parsed.result)
         return parsed.result or {}
 
     async def get_trade_volume(
@@ -157,6 +157,6 @@ class AccountsMixin:
         parsed: KrakenResponse[WebSocketsTokenResult] = KrakenResponse[
             WebSocketsTokenResult
         ].model_validate(response.raw)
-        raise_on_kraken_error(parsed.error)
+        raise_on_kraken_error(parsed.error, result=parsed.result)
         assert parsed.result is not None  # guarded by raise_on_kraken_error above
         return parsed.result.token, parsed.result.expires

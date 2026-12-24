@@ -14,6 +14,7 @@ Error semantics:
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from market_connector.exceptions import (
     AuthenticationError,
@@ -172,32 +173,48 @@ def _is_warning(code: object) -> bool:
     return isinstance(code, str) and code.startswith("W")
 
 
-def raise_on_kraken_error(error_codes: list[str]) -> list[str]:
+_UNSET: Any = object()
+
+
+def raise_on_kraken_error(error_codes: list[str], *, result: Any = _UNSET) -> list[str]:
     """Raise a typed exception if ``error_codes`` holds any fatal entry.
 
     Only ``W``-prefixed entries are warnings (#427); everything else, including
     ``E`` codes, unknown prefixes and non-string entries, is fatal (fail closed).
+    An ``error_codes`` value that is not a list (``None``, dict, str, ...) is fatal.
 
     Args:
         error_codes: The ``error`` field from a ``KrakenResponse`` envelope.
+        result: Pass the envelope's ``result`` when the caller consumes it. A reply
+            with no fatal error but a missing or ``None`` result then raises
+            ``KrakenAPIError`` (warnings included in its codes) instead of reading
+            as success. Omit it for endpoints whose result is not consumed.
 
     Returns:
         The warning strings (logged once at WARNING); empty when the list is empty.
 
     Raises:
-        A typed exception from ``ERROR_CODE_MAPPING`` if the first error code
-        is a known Kraken error.  ``KrakenAPIError`` if the code is unmapped.
+        A typed exception from ``ERROR_CODE_MAPPING`` if the first fatal code
+        is a known Kraken error.  ``KrakenAPIError`` if that code is unmapped,
+        ``error_codes`` is not a list, or a required ``result`` is missing.
 
     Note:
-        When multiple errors are present, the first code determines the
-        exception type (matching Kraken's documented precedence).  All codes,
-        warnings included, are preserved in the exception message or
-        ``KrakenAPIError.error_codes``.
+        When multiple errors are present, the first *fatal* code (warnings are
+        skipped) determines the exception type (matching Kraken's documented
+        precedence).  All codes, warnings included, are preserved in the
+        exception message or ``KrakenAPIError.error_codes``.
     """
+    if not isinstance(error_codes, list):
+        raise KrakenAPIError([f"malformed Kraken reply: error field is {error_codes!r}"])
+
     if not error_codes:
+        if result is None:
+            raise KrakenAPIError(["malformed Kraken reply: no result"])
         return []
 
     if all(_is_warning(code) for code in error_codes):
+        if result is None:
+            raise KrakenAPIError([*error_codes, "malformed Kraken reply: no result"])
         logger.warning("Kraken warnings: %s", error_codes)
         return list(error_codes)
 

@@ -126,7 +126,7 @@ async def _load_pair_tables(owner: HasRest) -> dict[str, str]:
                 ticket = begin_pair_fetch(owner)
                 response = await owner._rest.request("asset_pairs")
                 envelope = KrakenResponse[dict[str, AssetPairInfo]].model_validate(response.raw)
-                raise_on_kraken_error(envelope.error)
+                raise_on_kraken_error(envelope.error, result=envelope.result)
                 pairs = envelope.result or {}
                 table = store_pair_tables(owner, pairs, ticket)
     return table

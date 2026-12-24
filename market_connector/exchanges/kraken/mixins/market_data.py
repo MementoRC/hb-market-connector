@@ -48,7 +48,7 @@ class MarketDataMixin:
             params={"pair": raw_pair, "count": depth},
         )
         envelope = KrakenResponse[dict[str, DepthResult]].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         result: dict[str, DepthResult] = envelope.result or {}
         depth_data: DepthResult = next(iter(result.values()))
         bids = [(Decimal(entry[0]), Decimal(entry[1])) for entry in depth_data.bids]
@@ -74,7 +74,7 @@ class MarketDataMixin:
         raw_pair = await resolve_wire_pair(self, trading_pair)
         response = await self._rest.request("ticker", params={"pair": raw_pair})
         envelope = KrakenResponse[TickerResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         result: TickerResult = envelope.result or {}
         ticker_info: TickerInfo = next(iter(result.values()))
         return ticker_info.model_dump()
@@ -89,7 +89,7 @@ class MarketDataMixin:
         raw_pair = await resolve_wire_pair(self, trading_pair)
         response = await self._rest.request("ticker", params={"pair": raw_pair})
         envelope = KrakenResponse[TickerResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         result: TickerResult = envelope.result or {}
         ticker_info: TickerInfo = next(iter(result.values()))
         bid = Decimal(ticker_info.b[0])
@@ -108,7 +108,7 @@ class MarketDataMixin:
         ticket = begin_pair_fetch(self)
         response = await self._rest.request("asset_pairs")
         envelope = KrakenResponse[dict[str, AssetPairInfo]].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         pairs = envelope.result or {}
         store_pair_tables(self, pairs, ticket)
         return pairs
@@ -121,6 +121,6 @@ class MarketDataMixin:
             raise GatewayNotStartedError("Gateway not started")
         response = await self._rest.request("server_time")
         envelope = KrakenResponse[TimeResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         assert envelope.result is not None  # noqa: S101 – guarded by raise_on_kraken_error
         return envelope.result.unixtime

@@ -525,7 +525,10 @@ async def _send_add_order(
             client_order_id=str(recover_id),
         ) from exc
     # Error replies carry no result, so raise before validating it.
-    raise_on_kraken_error(response.raw.get("error", []))  # type: ignore[union-attr]
+    raise_on_kraken_error(
+        response.raw.get("error", []),  # type: ignore[union-attr]
+        result=response.raw.get("result"),  # type: ignore[union-attr]
+    )
     envelope = KrakenResponse[AddOrderResult].model_validate(response.raw)
     placed = owner._order_clock()
     for txid in envelope.result.txid:  # type: ignore[union-attr]
@@ -826,7 +829,7 @@ class OrdersMixin:
         body: dict[str, object] = {"txid": txid} if txid is not None else {"cl_ord_id": cl_ord_id}
         response = await _request_keyed(self._rest, "cancel_order", trading_pair, body, units)
         envelope = KrakenResponse[CancelOrderResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         if txid is not None:
             _placed_at(self).pop(txid, None)
         cancelled = envelope.result.count >= 1  # type: ignore[union-attr]
@@ -861,7 +864,7 @@ class OrdersMixin:
         units = amend_penalty(_age(self, txid))
         response = await _request_keyed(self._rest, "amend_order", trading_pair, body, units)
         envelope = KrakenResponse[AmendOrderResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         _placed_at(self)[txid] = self._order_clock()
         return envelope.result.amend_id  # type: ignore[union-attr]
 
@@ -896,7 +899,7 @@ class OrdersMixin:
         units = edit_penalty(_age(self, txid))
         response = await _request_keyed(self._rest, "edit_order", trading_pair, body, units)
         envelope = KrakenResponse[EditOrderResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         _placed_at(self).pop(txid, None)
         new_txid = envelope.result.txid  # type: ignore[union-attr]
         _placed_at(self)[new_txid] = self._order_clock()
@@ -978,8 +981,10 @@ class OrdersMixin:
         response = await _request_keyed(
             self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)
         )
-        envelope = KrakenResponse[AddOrderBatchResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        # Check errors on the raw reply first: Pydantic would otherwise mask E+W codes.
+        raw_reply: dict[str, Any] = response.raw  # type: ignore[assignment]
+        raise_on_kraken_error(raw_reply.get("error", []), result=raw_reply.get("result"))
+        envelope = KrakenResponse[AddOrderBatchResult].model_validate(raw_reply)
         if envelope.result is None:
             raise KrakenAPIError(["malformed AddOrderBatch reply: no result"])
         entries = envelope.result.orders
@@ -1033,7 +1038,7 @@ class OrdersMixin:
         body: dict[str, object] = {"orders": [txid for _, txid in orders]}
         response = await _request_multi_keyed(self._rest, "cancel_order_batch", units, body)
         envelope = KrakenResponse[CancelOrderResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        raise_on_kraken_error(envelope.error, result=envelope.result)
         for pair, txid in orders:
             _placed_at(self).pop(txid, None)
             _add_open(self, pair, -1)

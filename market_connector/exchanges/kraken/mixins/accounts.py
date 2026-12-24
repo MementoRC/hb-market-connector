@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from market_connector.exceptions import GatewayNotStartedError
-from market_connector.exchanges.kraken.errors import raise_on_kraken_error
+from market_connector.exchanges.kraken.errors import raise_on_raw_reply
 from market_connector.exchanges.kraken.pairs import internal_key_altnames
 from market_connector.exchanges.kraken.schemas.rest import (
     BalanceExInfo,
@@ -42,10 +42,10 @@ class AccountsMixin:
             raise GatewayNotStartedError("Gateway not started")
 
         response = await self._rest.request("balance")
+        raise_on_raw_reply(response.raw)
         parsed: KrakenResponse[BalanceResult] = KrakenResponse[BalanceResult].model_validate(
             response.raw
         )
-        raise_on_kraken_error(parsed.error, result=parsed.result)
         result = parsed.result or {}
         return Decimal(result[currency]) if currency in result else Decimal("0")
 
@@ -62,10 +62,10 @@ class AccountsMixin:
             raise GatewayNotStartedError("Gateway not started")
 
         response = await self._rest.request("balance")
+        raise_on_raw_reply(response.raw)
         parsed: KrakenResponse[BalanceResult] = KrakenResponse[BalanceResult].model_validate(
             response.raw
         )
-        raise_on_kraken_error(parsed.error, result=parsed.result)
         result = parsed.result or {}
         return {asset: Decimal(amount) for asset, amount in result.items()}
 
@@ -79,10 +79,10 @@ class AccountsMixin:
             raise GatewayNotStartedError("Gateway not started")
 
         response = await self._rest.request("balance_ex")
+        raise_on_raw_reply(response.raw)
         parsed: KrakenResponse[BalanceExResult] = KrakenResponse[BalanceExResult].model_validate(
             response.raw
         )
-        raise_on_kraken_error(parsed.error, result=parsed.result)
         return parsed.result or {}
 
     async def get_trade_volume(
@@ -103,13 +103,12 @@ class AccountsMixin:
             raise GatewayNotStartedError("Gateway not started")
 
         response = await self._rest.request("trade_volume", data={"pair": ",".join(pairs)})
+        raise_on_raw_reply(response.raw)
         parsed: KrakenResponse[TradeVolumeResult] = KrakenResponse[
             TradeVolumeResult
         ].model_validate(response.raw)
-        raise_on_kraken_error(parsed.error)
         result = parsed.result
-        if result is None:
-            return {}
+        assert result is not None  # noqa: S101 - guarded by raise_on_raw_reply
         requested_pairs = set(pairs)
         altnames: dict[str, str] | None = None
         fees: dict[str, tuple[Decimal, Decimal]] = {}
@@ -154,9 +153,9 @@ class AccountsMixin:
             raise GatewayNotStartedError("Gateway not started")
 
         response = await self._rest.request("get_websockets_token")
+        raise_on_raw_reply(response.raw)
         parsed: KrakenResponse[WebSocketsTokenResult] = KrakenResponse[
             WebSocketsTokenResult
         ].model_validate(response.raw)
-        raise_on_kraken_error(parsed.error, result=parsed.result)
         assert parsed.result is not None  # guarded by raise_on_kraken_error above
         return parsed.result.token, parsed.result.expires

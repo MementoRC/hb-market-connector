@@ -230,3 +230,15 @@ def raise_on_kraken_error(error_codes: list[str], *, result: Any = _UNSET) -> li
         raise exc_type(message)
 
     raise KrakenAPIError(error_codes)
+
+
+def raise_on_raw_reply(raw: Any) -> None:
+    """Check a raw reply dict before parsing it (#427 r2).
+
+    Raises the mapped typed error for any fatal ``error`` entry, and ``KrakenAPIError``
+    for a non-list ``error``, a missing or ``None`` ``result``, or a non-dict reply, so
+    a Pydantic ``ValidationError`` never masks the real Kraken error.
+    """
+    if not isinstance(raw, dict):
+        raise KrakenAPIError([f"malformed Kraken reply: {type(raw).__name__}"])
+    raise_on_kraken_error(raw.get("error", []), result=raw.get("result"))

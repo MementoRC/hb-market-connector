@@ -590,6 +590,14 @@ def _has_description(entry: object) -> bool:
     return any(isinstance(text, str) and text for text in (nested, flat))
 
 
+def _has_malformed_field(entry: object) -> bool:
+    """True when a validate entry has an ``error``/``txid`` key that is no non-empty str (#428)."""
+    return isinstance(entry, dict) and any(
+        key in entry and not (isinstance(entry[key], str) and entry[key])
+        for key in ("error", "txid")
+    )
+
+
 def _check_validate_reply(entries: list[Any], submitted: int) -> None:
     """Raise unless a dry-run reply is empty or has one described entry per order (#425).
 
@@ -614,7 +622,7 @@ def _check_validate_reply(entries: list[Any], submitted: int) -> None:
         detail = _entry_error(entry)
         if detail:
             errors[index] = detail
-        elif not _has_description(entry) or (isinstance(entry, dict) and entry.get("error")):
+        elif not _has_description(entry) or _has_malformed_field(entry):
             unknown.append(index)
     if errors or unknown:
         raise KrakenBatchPartialFailureError({}, errors, unknown, booked=False)

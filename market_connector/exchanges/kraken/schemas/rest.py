@@ -35,8 +35,11 @@ class KrakenResponse[T](BaseModel):
     """Generic Kraken REST response envelope.
 
     Every Kraken REST endpoint returns ``{"error": [...], "result": T}``.
-    ``error`` is always a list (empty on success).  ``result`` is ``None``
-    when the error list is non-empty.
+    ``error`` is always a list (empty on success).  Entries prefixed ``W`` are
+    non-fatal warnings and may accompany a populated ``result``; any other
+    entry is fatal and ``result`` is then ``None``.  Callers use
+    ``raise_on_kraken_error(..., result=...)``, which also rejects a missing
+    ``result`` where one is required.
     """
 
     model_config = ConfigDict(frozen=True, extra="ignore")

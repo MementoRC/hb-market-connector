@@ -32,7 +32,7 @@ from market_connector.exchanges.kraken.errors import (
     KrakenAPIError,
     KrakenBatchPartialFailureError,
     OpenOrdersLimitError,
-    raise_on_kraken_error,
+    raise_on_raw_reply,
 )
 from market_connector.exchanges.kraken.mixins.leg_fills import record_leg_placement
 from market_connector.exchanges.kraken.pairs import resolve_wire_pair
@@ -458,8 +458,17 @@ async def _orders_by_filter(
     else:
         response = await rest.request(endpoint_name, data=filters)
     raw: dict[str, Any] = response.raw  # type: ignore[assignment]
-    raise_on_kraken_error(raw.get("error", []))
+    raise_on_raw_reply(raw)
     return raw
+
+
+def _snapshot_map(raw: dict[str, Any], key: str) -> dict[str, object]:
+    """The explicit ``result[key]`` map of an orders snapshot; ``{key: {}}`` means empty."""
+    snapshot = raw["result"]
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get(key), dict):
+        raise KrakenAPIError([f"malformed Kraken reply: result has no {key!r} map"])
+    orders: dict[str, object] = snapshot[key]
+    return orders
 
 
 def _placed_at(owner: object) -> dict[str, float]:
@@ -525,9 +534,8 @@ async def _send_add_order(
             client_order_id=str(recover_id),
         ) from exc
     # Error replies carry no result, so raise before validating it.
-    raise_on_kraken_error(response.raw.get("error", []))  # type: ignore[union-attr]
+    raise_on_raw_reply(response.raw)
     envelope = KrakenResponse[AddOrderResult].model_validate(response.raw)
-    raise_on_kraken_error(envelope.error)
     placed = owner._order_clock()
     for txid in envelope.result.txid:  # type: ignore[union-attr]
         _placed_at(owner)[txid] = placed
@@ -826,8 +834,8 @@ class OrdersMixin:
         units = cancel_penalty(0.0 if placed is None else self._order_clock() - placed)
         body: dict[str, object] = {"txid": txid} if txid is not None else {"cl_ord_id": cl_ord_id}
         response = await _request_keyed(self._rest, "cancel_order", trading_pair, body, units)
+        raise_on_raw_reply(response.raw)
         envelope = KrakenResponse[CancelOrderResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
         if txid is not None:
             _placed_at(self).pop(txid, None)
         cancelled = envelope.result.count >= 1  # type: ignore[union-attr]
@@ -861,8 +869,8 @@ class OrdersMixin:
             body["limit_price"] = str(price)
         units = amend_penalty(_age(self, txid))
         response = await _request_keyed(self._rest, "amend_order", trading_pair, body, units)
+        raise_on_raw_reply(response.raw)
         envelope = KrakenResponse[AmendOrderResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
         _placed_at(self)[txid] = self._order_clock()
         return envelope.result.amend_id  # type: ignore[union-attr]
 
@@ -896,8 +904,8 @@ class OrdersMixin:
             body["price"] = str(price)
         units = edit_penalty(_age(self, txid))
         response = await _request_keyed(self._rest, "edit_order", trading_pair, body, units)
+        raise_on_raw_reply(response.raw)
         envelope = KrakenResponse[EditOrderResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
         _placed_at(self).pop(txid, None)
         new_txid = envelope.result.txid  # type: ignore[union-attr]
         _placed_at(self)[new_txid] = self._order_clock()
@@ -979,8 +987,10 @@ class OrdersMixin:
         response = await _request_keyed(
             self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)
         )
-        envelope = KrakenResponse[AddOrderBatchResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
+        # Check errors on the raw reply first: Pydantic would otherwise mask E+W codes.
+        raw_reply: dict[str, Any] = response.raw  # type: ignore[assignment]
+        raise_on_raw_reply(raw_reply)
+        envelope = KrakenResponse[AddOrderBatchResult].model_validate(raw_reply)
         if envelope.result is None:
             raise KrakenAPIError(["malformed AddOrderBatch reply: no result"])
         entries = envelope.result.orders
@@ -1033,8 +1043,8 @@ class OrdersMixin:
             units[pair] = units.get(pair, 0) + cancel_penalty(_age(self, txid))
         body: dict[str, object] = {"orders": [txid for _, txid in orders]}
         response = await _request_multi_keyed(self._rest, "cancel_order_batch", units, body)
+        raise_on_raw_reply(response.raw)
         envelope = KrakenResponse[CancelOrderResult].model_validate(response.raw)
-        raise_on_kraken_error(envelope.error)
         for pair, txid in orders:
             _placed_at(self).pop(txid, None)
             _add_open(self, pair, -1)
@@ -1060,7 +1070,7 @@ class OrdersMixin:
             raise GatewayNotStartedError("Gateway not started")
 
         raw = await _orders_by_filter(self._rest, "open_orders", _order_filter(userref, cl_ord_id))
-        open_dict: dict[str, object] = raw.get("result", {}).get("open", {})
+        open_dict: dict[str, object] = _snapshot_map(raw, "open")
         return {txid: OrderInfo.model_validate(info) for txid, info in open_dict.items()}
 
     async def get_closed_orders(
@@ -1085,7 +1095,7 @@ class OrdersMixin:
         raw = await _orders_by_filter(
             self._rest, "closed_orders", _order_filter(userref, cl_ord_id)
         )
-        closed_dict: dict[str, object] = raw.get("result", {}).get("closed", {})
+        closed_dict: dict[str, object] = _snapshot_map(raw, "closed")
         return {txid: OrderInfo.model_validate(info) for txid, info in closed_dict.items()}
 
     async def query_orders(
@@ -1111,8 +1121,8 @@ class OrdersMixin:
             "query_orders", data={"txid": ",".join(txids), "trades": "true"}
         )
         raw = response.raw
-        raise_on_kraken_error(raw.get("error", []))
-        result_dict: dict[str, object] = raw.get("result", {})
+        raise_on_raw_reply(raw)
+        result_dict: dict[str, object] = raw["result"]
         return {txid: OrderInfo.model_validate(info) for txid, info in result_dict.items()}
 
     async def query_trades(
@@ -1138,8 +1148,6 @@ class OrdersMixin:
             chunk = txids[start : start + QUERY_TRADES_MAX_IDS]
             try:
                 response = await self._rest.request("query_trades", data={"txid": ",".join(chunk)})
-                raw = response.raw
-                raise_on_kraken_error(raw.get("error", []))
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -1148,6 +1156,8 @@ class OrdersMixin:
                 # keep the chunks already fetched; the caller re-requests what is missing
                 logger.warning("query_trades chunk at %d failed; returning partial", start)
                 break
-            result_dict: dict[str, object] = raw.get("result", {})
+            raw = response.raw
+            raise_on_raw_reply(raw)  # a fatal/malformed reply raises, never a partial result
+            result_dict: dict[str, object] = raw["result"]
             trades.update({t: TradeInfo.model_validate(i) for t, i in result_dict.items()})
         return trades

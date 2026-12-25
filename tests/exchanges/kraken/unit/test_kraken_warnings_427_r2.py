@@ -64,7 +64,7 @@ async def test_open_orders_missing_result_raises(reply: dict[str, Any]) -> None:
 
 
 async def test_open_orders_empty_result_is_valid() -> None:
-    assert await _gateway({"error": [], "result": {}}).get_open_orders() == {}
+    assert await _gateway({"error": [], "result": {"open": {}}}).get_open_orders() == {}
 
 
 async def test_startup_cleanup_missing_result_does_not_mark_cancelled() -> None:

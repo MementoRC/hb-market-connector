@@ -462,6 +462,15 @@ async def _orders_by_filter(
     return raw
 
 
+def _snapshot_map(raw: dict[str, Any], key: str) -> dict[str, object]:
+    """The explicit ``result[key]`` map of an orders snapshot; ``{key: {}}`` means empty."""
+    snapshot = raw["result"]
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get(key), dict):
+        raise KrakenAPIError([f"malformed Kraken reply: result has no {key!r} map"])
+    orders: dict[str, object] = snapshot[key]
+    return orders
+
+
 def _placed_at(owner: object) -> dict[str, float]:
     """The owner's txid -> placement-time map, created on first use (mixins are stateless)."""
     return vars(owner).setdefault("_order_placed_at", {})  # type: ignore[no-any-return]
@@ -1061,7 +1070,7 @@ class OrdersMixin:
             raise GatewayNotStartedError("Gateway not started")
 
         raw = await _orders_by_filter(self._rest, "open_orders", _order_filter(userref, cl_ord_id))
-        open_dict: dict[str, object] = raw["result"].get("open", {})
+        open_dict: dict[str, object] = _snapshot_map(raw, "open")
         return {txid: OrderInfo.model_validate(info) for txid, info in open_dict.items()}
 
     async def get_closed_orders(
@@ -1086,7 +1095,7 @@ class OrdersMixin:
         raw = await _orders_by_filter(
             self._rest, "closed_orders", _order_filter(userref, cl_ord_id)
         )
-        closed_dict: dict[str, object] = raw["result"].get("closed", {})
+        closed_dict: dict[str, object] = _snapshot_map(raw, "closed")
         return {txid: OrderInfo.model_validate(info) for txid, info in closed_dict.items()}
 
     async def query_orders(
@@ -1139,8 +1148,6 @@ class OrdersMixin:
             chunk = txids[start : start + QUERY_TRADES_MAX_IDS]
             try:
                 response = await self._rest.request("query_trades", data={"txid": ",".join(chunk)})
-                raw = response.raw
-                raise_on_raw_reply(raw)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -1149,6 +1156,8 @@ class OrdersMixin:
                 # keep the chunks already fetched; the caller re-requests what is missing
                 logger.warning("query_trades chunk at %d failed; returning partial", start)
                 break
+            raw = response.raw
+            raise_on_raw_reply(raw)  # a fatal/malformed reply raises, never a partial result
             result_dict: dict[str, object] = raw["result"]
             trades.update({t: TradeInfo.model_validate(i) for t, i in result_dict.items()})
         return trades

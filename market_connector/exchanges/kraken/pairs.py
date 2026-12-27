@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from market_connector.exchanges.kraken.errors import raise_on_kraken_error
+from market_connector.exchanges.kraken.errors import raise_on_raw_reply
 from market_connector.exchanges.kraken.schemas.rest import AssetPairInfo, KrakenResponse
 from market_connector.exchanges.kraken.specs import KRAKEN_SYMBOL_MAPPER
 
@@ -125,8 +125,8 @@ async def _load_pair_tables(owner: HasRest) -> dict[str, str]:
             if table is None:
                 ticket = begin_pair_fetch(owner)
                 response = await owner._rest.request("asset_pairs")
+                raise_on_raw_reply(response.raw)
                 envelope = KrakenResponse[dict[str, AssetPairInfo]].model_validate(response.raw)
-                raise_on_kraken_error(envelope.error)
                 pairs = envelope.result or {}
                 table = store_pair_tables(owner, pairs, ticket)
     return table

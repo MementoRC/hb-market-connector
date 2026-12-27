@@ -379,7 +379,7 @@ def test_p4_lost_add_order_recovery_follows_reported_status(
 
     async def scenario() -> InFlightOrder:
         await core.update_trading_rules()
-        cid = core.buy("BTC-USD", Decimal("0.001"), OrderType.LIMIT, Decimal("100"))
+        cid = core.buy("BTC-USD", Decimal("0.01"), OrderType.LIMIT, Decimal("100"))
         await asyncio.gather(*list(core._tasks))
         order = core.in_flight_orders[cid]
         assert order.current_state is OrderState.UNKNOWN and order.exchange_order_id is None

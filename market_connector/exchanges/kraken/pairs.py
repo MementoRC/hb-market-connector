@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
 from market_connector.exchanges.kraken.errors import KrakenOrderMinimumError, raise_on_raw_reply
@@ -17,7 +17,7 @@ from market_connector.exchanges.kraken.schemas.rest import AssetPairInfo, Kraken
 from market_connector.exchanges.kraken.specs import KRAKEN_SYMBOL_MAPPER
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from market_connector.exchanges.kraken.mixins.protocols import HasRest
 
@@ -84,7 +84,7 @@ def execution_price(order: Mapping[str, object]) -> object | None:
     execution price, so only ordermin applies to them.
     """
     ordertype = order.get("ordertype")
-    if ordertype == "limit":
+    if ordertype in {"limit", "iceberg"}:  # iceberg's ``price`` is its limit price
         return order.get("price")
     if isinstance(ordertype, str) and ordertype.endswith("-limit"):
         return order.get("price2")
@@ -97,15 +97,26 @@ def _is_relative_price(price: object) -> bool:
     return text.startswith(("+", "-", "#")) or text.endswith("%")
 
 
+def is_quote_volume(order: Mapping[str, object]) -> bool:
+    """True when ``oflags`` has ``viqc``: the volume is in the quote currency."""
+    flags = order.get("oflags")
+    return isinstance(flags, str) and "viqc" in {f.strip() for f in flags.split(",")}
+
+
 def check_order_minimums(
-    owner: HasRest, pair: str, orders: Sequence[tuple[int, object, object]]
+    owner: HasRest,
+    pair: str,
+    orders: Sequence[tuple[int, object, object]],
+    quote_volume: Collection[int] = (),
 ) -> None:
     """Raise ``KrakenOrderMinimumError`` if an order is below the pair's ordermin/costmin.
 
     *orders* holds ``(index, volume, price)``; ``price`` is the execution price (see
     ``execution_price``), or ``None`` for orders without one (ordermin only). Relative
-    prices skip the cost check. Does nothing, and makes no request, if no rule is known
-    for *pair*.
+    prices skip the cost check. A zero volume (Kraken's margin close at the remaining
+    size) is not checked. Indexes in *quote_volume* (``viqc``) have a quote-currency
+    volume: it is compared with costmin, not ordermin, and gets no cost check. Does
+    nothing, and makes no request, if no rule is known for *pair*.
 
     Raises:
         ValueError: A volume or price that is NaN or infinite (nothing is sent).
@@ -122,18 +133,31 @@ def check_order_minimums(
             continue
         if not vol.is_finite():
             raise ValueError(f"Batch order {index}: volume {volume!r} is not a finite number")
+        if vol.is_zero():  # volume 0 closes a margin position at its remaining size
+            continue
+        if index in quote_volume:
+            if vol < rule.min_notional_size:
+                problems.append(
+                    f"order {index}: quote volume {volume} < costmin {rule.min_notional_size:f}"
+                )
+            continue
         if vol < rule.min_order_size:
             problems.append(f"order {index}: volume {volume} < ordermin {rule.min_order_size:f}")
             continue
-        if price is None or _is_relative_price(price):
+        if price is None:
             continue
+        px: Decimal | None
         try:
             px = Decimal(str(price))
         except InvalidOperation:  # not a plain price: not ours to judge
-            continue
-        if not px.is_finite():
+            px = None
+        if px is not None and not px.is_finite():  # before the relative shortcut: "-Infinity"
             raise ValueError(f"Batch order {index}: price {price!r} is not a finite number")
-        cost = px * vol
+        if px is None or _is_relative_price(price):
+            continue
+        # Exact product: the caller's Decimal context precision must not round it up.
+        digits = len(px.as_tuple().digits) + len(vol.as_tuple().digits)
+        cost = Context(prec=digits + 1).multiply(px, vol)
         if cost < rule.min_notional_size:
             problems.append(
                 f"order {index}: cost {cost:f} (price {price} * volume {volume})"
@@ -226,9 +250,16 @@ def store_pair_tables(
     if ticket is not None:
         owner._wire_pair_published = ticket  # type: ignore[attr-defined]
     rules, table = build_pair_tables(pairs)
-    # Rules are reachable by hb pair and by wire name (batch requests send the altname).
+    # Rules are reachable by hb pair, by wire name (batch requests send the altname) and by
+    # the AssetPairs internal key (``XXBTZUSD``).
+    by_altname = {table[hb]: rule for hb, rule in rules.items()}
     owner._trading_rules = {  # type: ignore[attr-defined]
-        **{table[hb]: rule for hb, rule in rules.items()},
+        **{
+            key: by_altname[info.altname]
+            for key, info in pairs.items()
+            if info.altname in by_altname
+        },
+        **by_altname,
         **rules,
     }
     owner._wire_pair_internal = {  # type: ignore[attr-defined]

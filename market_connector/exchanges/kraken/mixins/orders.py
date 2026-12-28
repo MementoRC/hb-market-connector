@@ -527,7 +527,7 @@ async def _send_add_order(
     without one the transport error propagates (the order is not recoverable anyway).
     """
     await _ensure_room(owner, pair, 1)
-    # The room wait may span an AssetPairs refresh: check the rules current at send time.
+    # The room wait may span an AssetPairs refresh: re-check after the room wait.
     check_order_minimums(owner, pair, [(0, body.get("volume"), execution_price(body))])
     try:
         response = await _request_keyed(owner._rest, "add_order", pair, body)
@@ -1009,7 +1009,7 @@ class OrdersMixin:
             body["validate"] = True
         if not validate:  # a dry run places nothing, so the open-order cap does not apply
             await _ensure_room(self, trading_pair, len(snapshot))
-            # The room wait may span an AssetPairs refresh: check the rules current at send time.
+            # The room wait may span an AssetPairs refresh: re-check after the room wait.
             check_order_minimums(self, trading_pair, minimum_inputs, quote_volume)
         response = await _request_keyed(
             self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)

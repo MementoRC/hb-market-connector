@@ -70,7 +70,12 @@ async def test_batch_zero_volume_margin_close_is_not_rejected(ordertype: str) ->
 async def test_batch_viqc_volume_not_compared_with_base_ordermin() -> None:
     gateway, sent = await base._gateway(base._BATCH_REPLY)
     _set_ordermin(gateway, "100")  # base ordermin far above the quote-currency volume
-    buy: dict[str, object] = {"ordertype": "market", "type": "buy", "volume": "10", "oflags": "viqc"}
+    buy: dict[str, object] = {
+        "ordertype": "market",
+        "type": "buy",
+        "volume": "10",
+        "oflags": "viqc",
+    }
     batch = [buy, {**buy, "oflags": "fciq,viqc"}]  # fee-currency flag is valid on a market order
 
     await gateway.place_orders_batch(_PAIR, batch)

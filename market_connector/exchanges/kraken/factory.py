@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from market_connector.auth.declarative import DeclarativeRestSigner
+from market_connector.exchanges.kraken.errors import raise_on_raw_reply
 from market_connector.exchanges.kraken.specs import (
     KRAKEN_HMAC_SPEC,
     KRAKEN_PRIVATE_WS_AUTH,
@@ -52,6 +53,7 @@ class KrakenTokenRestAdapter:
     async def get(self, _endpoint: str) -> dict[str, Any]:
         response = await self._rest_getter().request("get_websockets_token")
         raw: dict[str, Any] = response.raw
+        raise_on_raw_reply(raw)
         return raw
 
 

@@ -70,8 +70,8 @@ async def test_batch_zero_volume_margin_close_is_not_rejected(ordertype: str) ->
 async def test_batch_viqc_volume_not_compared_with_base_ordermin() -> None:
     gateway, sent = await base._gateway(base._BATCH_REPLY)
     _set_ordermin(gateway, "100")  # base ordermin far above the quote-currency volume
-    buy = {"ordertype": "market", "type": "buy", "volume": "10", "oflags": "viqc"}
-    batch = [buy, {**buy, "oflags": "post,viqc"}]
+    buy: dict[str, object] = {"ordertype": "market", "type": "buy", "volume": "10", "oflags": "viqc"}
+    batch = [buy, {**buy, "oflags": "fciq,viqc"}]  # fee-currency flag is valid on a market order
 
     await gateway.place_orders_batch(_PAIR, batch)
 
@@ -80,8 +80,8 @@ async def test_batch_viqc_volume_not_compared_with_base_ordermin() -> None:
 
 async def test_batch_viqc_volume_below_costmin_rejected() -> None:
     gateway, sent = await base._gateway(base._BATCH_REPLY)
-    buy = {"ordertype": "market", "type": "buy", "volume": "4", "oflags": "viqc"}
-    batch = [buy, {"ordertype": "market", "type": "buy", "volume": "10", "oflags": "viqc"}]
+    buy: dict[str, object] = {"ordertype": "market", "type": "buy", "volume": "4", "oflags": "viqc"}
+    batch = [buy, {**buy, "volume": "10"}]
 
     with pytest.raises(errors.KrakenOrderMinimumError, match=r"order 0:") as excinfo:
         await gateway.place_orders_batch(_PAIR, batch)
@@ -108,7 +108,7 @@ async def test_batch_internal_pair_id_gets_the_precheck() -> None:
 
 async def test_batch_iceberg_gets_the_cost_check() -> None:
     gateway, sent = await base._gateway(base._BATCH_REPLY)
-    iceberg = {
+    iceberg: dict[str, object] = {
         "ordertype": "iceberg",
         "type": "buy",
         "volume": "0.02",

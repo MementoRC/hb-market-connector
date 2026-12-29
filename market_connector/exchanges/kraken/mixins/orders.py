@@ -35,7 +35,12 @@ from market_connector.exchanges.kraken.errors import (
     raise_on_raw_reply,
 )
 from market_connector.exchanges.kraken.mixins.leg_fills import record_leg_placement
-from market_connector.exchanges.kraken.pairs import resolve_wire_pair
+from market_connector.exchanges.kraken.pairs import (
+    check_order_minimums,
+    execution_price,
+    is_quote_volume,
+    resolve_wire_pair,
+)
 from market_connector.exchanges.kraken.schemas.rest import (
     AddOrderBatchResult,
     AddOrderResult,
@@ -522,6 +527,8 @@ async def _send_add_order(
     without one the transport error propagates (the order is not recoverable anyway).
     """
     await _ensure_room(owner, pair, 1)
+    # The room wait may span an AssetPairs refresh: re-check after the room wait.
+    check_order_minimums(owner, pair, [(0, body.get("volume"), execution_price(body))])
     try:
         response = await _request_keyed(owner._rest, "add_order", pair, body)
     except OrderOutcomeUnknownError:
@@ -797,6 +804,7 @@ class OrdersMixin:
             order_type, side, amount, price, limit_price, price_in_percent, trigger
         )
         trading_pair = await resolve_wire_pair(self, trading_pair)
+        check_order_minimums(self, trading_pair, [(0, fields["volume"], execution_price(fields))])
 
         body: dict[str, object] = {"pair": trading_pair, **fields}
         if userref is not None:
@@ -992,12 +1000,17 @@ class OrdersMixin:
             for order in orders
         ]
         _validate_batch_order_params(snapshot)
+        minimum_inputs = [(i, o.get("volume"), execution_price(o)) for i, o in enumerate(snapshot)]
+        quote_volume = {i for i, o in enumerate(snapshot) if is_quote_volume(o)}
+        check_order_minimums(self, trading_pair, minimum_inputs, quote_volume)
 
         body: dict[str, object] = {"pair": trading_pair, "orders": snapshot}
         if validate:
             body["validate"] = True
         if not validate:  # a dry run places nothing, so the open-order cap does not apply
             await _ensure_room(self, trading_pair, len(snapshot))
+            # The room wait may span an AssetPairs refresh: re-check after the room wait.
+            check_order_minimums(self, trading_pair, minimum_inputs, quote_volume)
         response = await _request_keyed(
             self._rest, "add_order_batch", trading_pair, body, math.ceil(len(snapshot) / 2)
         )

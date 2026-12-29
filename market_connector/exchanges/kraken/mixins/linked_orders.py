@@ -39,7 +39,11 @@ from market_connector.exchanges.kraken.mixins.orders import (
     _order_fields,
     _send_add_order,
 )
-from market_connector.exchanges.kraken.pairs import resolve_wire_pair
+from market_connector.exchanges.kraken.pairs import (
+    check_order_minimums,
+    execution_price,
+    resolve_wire_pair,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -271,6 +275,7 @@ class LinkedOrdersMixin:
         group_id = _group_id_option(options, self)
         userref = _CODEC.encode(group_id, 0)  # the entry is ordered_legs()[0]
         pair = await resolve_wire_pair(self, target)
+        check_order_minimums(self, pair, [(0, fields["volume"], execution_price(fields))])
         body: dict[str, object] = {"pair": pair, **fields, **close, "userref": userref}
         txid = await _send_add_order(self, pair, body, userref)
         record_leg_placement(self, [txid], userref, None, Decimal(entry.amount))

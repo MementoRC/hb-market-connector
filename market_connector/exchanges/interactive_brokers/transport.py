@@ -809,6 +809,8 @@ class _Stream:
     # Trades only: the shared wire request this alias stream listens on.
     wire: _WireRecord | None = None
     permission_warning: tuple[int, str] | None = None
+    # Terminal error (hard failure or disconnect); waits raise it instead of using stale rows.
+    failure: Exception | None = None
 
     def wake(self) -> None:
         """Wake every coroutine waiting for new data on this stream."""
@@ -1431,7 +1433,13 @@ class IbGatewayTransport:
         if self._supervisor is not None and not self._supervisor.done():
             return  # failed attempts also fire this; never run two supervisors
         self._error_router.set_connected(False)
-        self._error_router._fail_all_pending(ConnectionLostError(1100, "socket disconnected"))
+        lost = ConnectionLostError(1100, "socket disconnected")
+        self._error_router._fail_all_pending(lost)
+        for stream in self._depth_streams.values():
+            stream.failure = lost  # cleared when reconnect re-subscribes the stream
+            for fut in stream.waiters:
+                if not fut.done():
+                    fut.set_exception(lost)
         self._publish_state("disconnected")
         self._supervisor = asyncio.get_running_loop().create_task(self._reconnect_loop())
 
@@ -2591,6 +2599,7 @@ class IbGatewayTransport:
             stream.bids.clear()
             stream.asks.clear()
             stream.permission_warning = None
+            stream.failure = None
             if cancel_old:
                 self._cancel_persistent(stream, depth=depth)
             self._request_persistent(stream, depth=depth)
@@ -2674,6 +2683,7 @@ class IbGatewayTransport:
         so the line is released once and their later close() is a no-op.
         """
         if exc is not None:
+            stream.failure = exc
             for fut in stream.waiters:
                 if not fut.done():
                     fut.set_exception(exc)
@@ -2839,13 +2849,20 @@ class IbGatewayTransport:
             stream.asks.clear()
 
     async def _wait_for(
-        self, stream: _Stream, ready: Callable[[], Any], what: str, *, depth: bool
+        self,
+        stream: _Stream,
+        ready: Callable[[], Any],
+        what: str,
+        *,
+        depth: bool,
+        partial: Callable[[], Any] | None = None,
     ) -> Any:
         """Return ``ready()`` once it is not None, waking on *stream* updates.
 
-        Raises MarketDataTimeoutError after ``market_data_timeout`` seconds, or
-        MarketDataPermissionError (releasing the stream) if IB flagged a SOFT
-        permission problem on it and no data arrived.
+        Raises the stream's recorded terminal failure, MarketDataTimeoutError after
+        ``market_data_timeout`` seconds, or MarketDataPermissionError (releasing the
+        stream) if IB flagged a SOFT permission problem on it and no data arrived.
+        At the deadline a non-None ``partial()`` is returned before either is raised.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._spec.market_data_timeout
@@ -2853,8 +2870,12 @@ class IbGatewayTransport:
             result = ready()
             if result is not None:
                 return result
+            if stream.failure is not None:
+                raise stream.failure
             remaining = deadline - loop.time()
             if remaining <= 0:
+                if partial is not None and (result := partial()) is not None:
+                    return result
                 if stream.permission_warning is not None:
                     code, msg = stream.permission_warning
                     # Shared depth streams may feed other holders: release only if sole holder.
@@ -2929,16 +2950,17 @@ class IbGatewayTransport:
                 return bids, asks
             return None
 
+        # A stream failure or disconnect raises (never a stale partial book); at the
+        # deadline a one-sided book is returned, even past a soft permission warning.
+        def partial() -> tuple[list, list] | None:
+            bids, asks = _published_levels(stream)
+            return (bids, asks) if bids or asks else None
+
         try:
             result: tuple[
                 list[tuple[Decimal, Decimal]], list[tuple[Decimal, Decimal]]
-            ] = await self._wait_for(stream, ready, "depth", depth=True)
+            ] = await self._wait_for(stream, ready, "depth", depth=True, partial=partial)
             return result
-        except MarketDataTimeoutError:
-            bids, asks = _published_levels(stream)
-            if bids or asks:
-                return bids, asks  # genuinely one-sided book
-            raise
         finally:
             self._release_depth(stream)
 

@@ -134,6 +134,21 @@ class TestDepthSnapshotFailureAndWarnings:
             await rig.transport.depth_snapshot(contract)
         await rig.gateway.stop()
 
+    async def test_stream_failure_between_waiter_cycles_must_not_yield_stale_depth(self) -> None:
+        rig = _rig(market_data_timeout=0.2)
+        await rig.gateway.start()
+        contract = await _open(rig)
+
+        def bid_then_failure() -> None:
+            _feed_bid(rig.ib._depth_ticker)  # resolves the snapshot's current waiter
+            _depth_error(rig, 354)  # lands before the wait loop registers its next waiter
+
+        _call_later(0.01, bid_then_failure)
+
+        with pytest.raises(MarketDataPermissionError):
+            await rig.transport.depth_snapshot(contract)
+        await rig.gateway.stop()
+
     async def test_disconnect_after_bids_raises_not_partial_book(self) -> None:
         rig = _rig(market_data_timeout=_TIMEOUT)
         await rig.gateway.start()

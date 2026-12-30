@@ -2916,13 +2916,16 @@ class IbGatewayTransport:
         """Return (bids, asks) as (price, size) levels from the shared depth stream.
 
         Raises MarketDataTimeoutError when no depth arrives within
-        ``IbConnectionSpec.market_data_timeout``.
+        ``IbConnectionSpec.market_data_timeout`` on either side. A book that is
+        still one-sided at the timeout is returned as-is.
         """
         stream = self._acquire_depth(contract)
 
+        # #450: wait for BOTH sides; IB delivers bid and ask rows separately, so
+        # returning on the first side yields a one-sided snapshot.
         def ready() -> tuple[list, list] | None:
             bids, asks = _published_levels(stream)
-            if bids or asks:
+            if bids and asks:
                 return bids, asks
             return None
 
@@ -2931,6 +2934,11 @@ class IbGatewayTransport:
                 list[tuple[Decimal, Decimal]], list[tuple[Decimal, Decimal]]
             ] = await self._wait_for(stream, ready, "depth", depth=True)
             return result
+        except MarketDataTimeoutError:
+            bids, asks = _published_levels(stream)
+            if bids or asks:
+                return bids, asks  # genuinely one-sided book
+            raise
         finally:
             self._release_depth(stream)
 

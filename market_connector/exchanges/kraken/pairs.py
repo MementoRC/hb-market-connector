@@ -13,7 +13,11 @@ from dataclasses import dataclass
 from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
-from market_connector.exchanges.kraken.errors import KrakenOrderMinimumError, raise_on_raw_reply
+from market_connector.exchanges.kraken.errors import (
+    KrakenAPIError,
+    KrakenOrderMinimumError,
+    raise_on_raw_reply,
+)
 from market_connector.exchanges.kraken.schemas.rest import AssetPairInfo, KrakenResponse
 from market_connector.exchanges.kraken.specs import KRAKEN_SYMBOL_MAPPER
 
@@ -283,9 +287,20 @@ async def _load_pair_tables(owner: HasRest) -> dict[str, str]:
                 response = await owner._rest.request("asset_pairs")
                 raise_on_raw_reply(response.raw)
                 envelope = KrakenResponse[dict[str, AssetPairInfo]].model_validate(response.raw)
-                pairs = envelope.result or {}
+                pairs = require_pairs(envelope.result)
                 table = store_pair_tables(owner, pairs, ticket)
     return table
+
+
+def require_pairs(result: dict[str, AssetPairInfo] | None) -> dict[str, AssetPairInfo]:
+    """Return a non-empty ``AssetPairs`` result; an empty one is a failed refresh (#440).
+
+    Raises:
+        KrakenAPIError: The reply carried no pairs (nothing may be published).
+    """
+    if not result:
+        raise KrakenAPIError(["EAPI:Empty AssetPairs reply: no pairs returned"])
+    return result
 
 
 def begin_pair_fetch(owner: HasRest) -> int:
@@ -312,7 +327,7 @@ def store_pair_tables(
     # cache (map == {}) or a cold start (map is None) must not be wiped or marked published,
     # else an older valid response is blocked and _load_pair_tables never retries.
     if not pairs:
-        logger.warning("AssetPairs refresh returned no pairs; previous rules were kept")
+        logger.debug("AssetPairs refresh returned no pairs; previous rules were kept")
         return current if current is not None else {}
     rules, table = build_pair_tables(pairs)
     # Rules are reachable by hb pair, and by each entry's own native names (batch requests

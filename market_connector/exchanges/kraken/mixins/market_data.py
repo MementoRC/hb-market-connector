@@ -10,6 +10,7 @@ from market_connector.exceptions import GatewayNotStartedError
 from market_connector.exchanges.kraken.errors import raise_on_raw_reply
 from market_connector.exchanges.kraken.pairs import (
     begin_pair_fetch,
+    require_pairs,
     resolve_wire_pair,
     store_pair_tables,
 )
@@ -109,7 +110,7 @@ class MarketDataMixin:
         response = await self._rest.request("asset_pairs")
         raise_on_raw_reply(response.raw)
         envelope = KrakenResponse[dict[str, AssetPairInfo]].model_validate(response.raw)
-        pairs = envelope.result or {}
+        pairs = require_pairs(envelope.result)
         store_pair_tables(self, pairs, ticket)
         return pairs
 

@@ -97,9 +97,12 @@ CONNECTION_TOPIC = "connection"
 
 
 def _stream_key(contract: Any) -> Hashable:
-    """Registry key for a contract: its stable IB id, not the (possibly unhashable) object."""
-    contract_id: Hashable | None = getattr(contract, "contract_id", None)
-    return contract_id if contract_id else contract
+    """Registry key for an instrument: the native contract's ib_async identity.
+
+    Aliases of one instrument (the native contract and any ResolvedContract wrapping it)
+    share a key, so they share one stream, one IB request and one market-data line.
+    """
+    return _wire_key(contract)
 
 
 def _fresh_copy(exc: Exception) -> Exception:
@@ -277,6 +280,7 @@ _SUMMARY_TAGS = frozenset({"NetLiquidation", "GrossPositionValue", "TotalCashVal
 
 # IB error 101: the account's market-data line allowance is used up (issue #104).
 _MAX_TICKERS_CODE = 101
+_DEPTH_HALTED_CODE = 316  # IB ended a market-depth subscription
 
 
 @dataclass(frozen=True)
@@ -1068,11 +1072,13 @@ class IbGatewayTransport:
             self._connecting = False
         self._publish_state("connected")
 
-    async def _connect_once(self) -> None:
+    async def _connect_once(self, *, keep_handlers: bool = False) -> None:
         """Run the connect sequence (used by connect() and the supervisor).
 
         Handlers are attached only after connectAsync returns, and only once
-        across reconnects, so a failed attempt leaves nothing behind.
+        across reconnects. A failed first attempt detaches them; the reconnect
+        supervisor passes ``keep_handlers`` so every later drop still runs
+        ``_on_disconnected`` (generation bump, stream invalidation).
         """
         if self._spec.pace_api:
             self._ib.client.setConnectOptions("+PACEAPI")
@@ -1092,7 +1098,8 @@ class IbGatewayTransport:
             if not self._ib.isConnected():
                 raise ConnectionError("IB socket dropped during open-orders sync")
         except BaseException:
-            self._detach_handlers()
+            if not keep_handlers:
+                self._detach_handlers()
             raise
         self._error_router.set_connected(True)
 
@@ -1477,7 +1484,7 @@ class IbGatewayTransport:
             await self._sleep(delay)
             self._publish_state("reconnecting")
             try:
-                await self._connect_once()
+                await self._connect_once(keep_handlers=True)
             except IbAccountConfigError as exc:
                 # Retrying cannot fix a configuration error: stop and report disconnected.
                 logger.error("IB reconnect aborted, account configuration invalid: %s", exc)
@@ -2766,8 +2773,7 @@ class IbGatewayTransport:
         if exc is not None:
             subscribers = list(stream.subscribers)
             stream.subscribers.clear()
-            for notify in subscribers:
-                notify(exc)
+            self._notify_failures(subscribers, exc)
 
     def _fail_trades(self, wire: _WireRecord, code: int, msg: str) -> None:
         """Fail every alias listening on a wire record on 101 / a hard permission code.
@@ -2795,13 +2801,17 @@ class IbGatewayTransport:
         notifies = [notify for victim in victims for notify in victim.subscribers]
         for victim in victims:
             victim.subscribers.clear()
+        self._notify_failures(notifies, exc)
+
+    def _notify_failures(self, notifies: list[Callable[[Exception], None]], exc: Exception) -> None:
+        """Fail every handle first, then run the queued user ``on_error`` callbacks."""
         queued: list[Callable[[], None]] = []
-        self._error_queue = queued
+        outer, self._error_queue = self._error_queue, queued
         try:
             for notify in notifies:
                 notify(exc)
         finally:
-            self._error_queue = None
+            self._error_queue = outer
         cancelled: asyncio.CancelledError | None = None
         for call in queued:
             try:
@@ -2827,6 +2837,33 @@ class IbGatewayTransport:
                 self._fail_stream(stream, depth=depth, exc=MarketDataLinesExhaustedError(code, msg))
             elif code in _SOFT_PERMISSION_CODES:
                 stream.permission_warning = (code, msg)
+            elif code == _DEPTH_HALTED_CODE and depth:
+                self._on_depth_halted(stream)
+
+    def _on_depth_halted(self, stream: _Stream) -> None:
+        """Error 316: IB ended the depth subscription. Empty the book, re-request when connected.
+
+        During a reconnect the replay path (``_subscription_ended``) re-requests it instead.
+        The re-request is deferred one loop turn so ib_async finishes ending the request first.
+        """
+        stream.bids.clear()
+        stream.asks.clear()
+        if self._supervisor is not None and not self._supervisor.done():
+            return
+        try:
+            asyncio.get_running_loop().call_soon(self._rerequest_halted, stream)
+        except RuntimeError:
+            self._rerequest_halted(stream)
+
+    def _rerequest_halted(self, stream: _Stream) -> None:
+        """Re-issue a halted depth stream on the live connection (line stays held once)."""
+        if self._depth_streams.get(_stream_key(stream.contract)) is not stream:
+            return
+        if stream.gen != self._gen or not self._ib.isConnected():
+            return
+        if self._supervisor is not None and not self._supervisor.done():
+            return
+        self._resubscribe_stream(stream, cancel_old=False, depth=True)
 
     def _acquire_depth(self, contract: Any) -> _Stream:
         """Return the contract's shared depth stream (opening it) with one more user."""
@@ -2878,7 +2915,7 @@ class IbGatewayTransport:
         bids, asks = _published_levels(stream)
         book = DepthBook(bids=tuple(bids), asks=tuple(asks))
         for sub in list(self._subscriptions.values()):
-            if sub.channel == "depth" and sub.contract == stream.contract:
+            if sub.channel == "depth" and _stream_key(sub.contract) == _stream_key(stream.contract):
                 sub.dispatch(book)
 
     @staticmethod

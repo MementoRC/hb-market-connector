@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
-import contextlib
 from typing import Any
 
+import pytest
+
+from market_connector.exchanges.kraken.errors import KrakenAPIError
+from market_connector.exchanges.kraken.mixins.market_data import MarketDataMixin
 from market_connector.exchanges.kraken.pairs import (
     _load_pair_tables,
     begin_pair_fetch,
     store_pair_tables,
 )
 from market_connector.exchanges.kraken.schemas.rest import AssetPairInfo
+from market_connector.testing.mock_transport import MockRestClient
+
+
+class _Gateway(MarketDataMixin):
+    def __init__(self, rest: MockRestClient) -> None:
+        self._rest = rest
+        self._endpoints: dict[str, Any] = {}
+
+    @property
+    def ready(self) -> bool:
+        return True
 
 
 class _Owner:
@@ -106,7 +120,7 @@ async def test_lazy_load_retries_after_empty_result() -> None:
     owner = _Owner()
     owner._rest = _Rest({}, _valid_raw())  # type: ignore[attr-defined]
 
-    with contextlib.suppress(Exception):  # a failed refresh may raise or return
+    with pytest.raises(KrakenAPIError):
         await _load_pair_tables(owner)  # type: ignore[arg-type]
 
     await _load_pair_tables(owner)  # type: ignore[arg-type]
@@ -114,6 +128,30 @@ async def test_lazy_load_retries_after_empty_result() -> None:
     assert owner._rest.calls == 2  # type: ignore[attr-defined]
     assert owner._wire_pair_map == {"ABC-USD": "ABCUSD"}  # type: ignore[attr-defined]
     assert "ABC-USD" in owner._trading_rules  # type: ignore[attr-defined]
+
+
+async def test_cold_start_load_empty_reply_fails_and_publishes_nothing() -> None:
+    owner = _Owner()
+    owner._rest = _Rest({}, _valid_raw())  # type: ignore[attr-defined]
+
+    with pytest.raises(KrakenAPIError):
+        await _load_pair_tables(owner)  # type: ignore[arg-type]
+
+    assert getattr(owner, "_wire_pair_map", None) is None
+
+    await _load_pair_tables(owner)  # type: ignore[arg-type]
+
+    assert owner._wire_pair_map == {"ABC-USD": "ABCUSD"}  # type: ignore[attr-defined]
+    assert "ABC-USD" in owner._trading_rules  # type: ignore[attr-defined]
+
+
+async def test_get_asset_pairs_empty_reply_is_a_failed_refresh() -> None:
+    rest = MockRestClient()
+    rest.register("asset_pairs", {"error": [], "result": {}})
+    mixin = _Gateway(rest)
+
+    with pytest.raises(KrakenAPIError):
+        await mixin.get_asset_pairs()
 
 
 def test_empty_refresh_keeps_non_empty_hb_map() -> None:

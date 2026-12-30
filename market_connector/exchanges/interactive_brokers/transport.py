@@ -819,6 +819,8 @@ class _Stream:
     permission_warning: tuple[int, str] | None = None
     # Terminal error (hard failure or disconnect); waits raise it instead of using stale rows.
     failure: Exception | None = None
+    # Connection generation the current ticker was requested on (see IbGatewayTransport._gen).
+    gen: int = 0
 
     def wake(self) -> None:
         """Wake every coroutine waiting for new data on this stream."""
@@ -936,6 +938,7 @@ class IbGatewayTransport:
         self._l1_streams: dict[Hashable, _Stream] = {}
         self._depth_streams: dict[Hashable, _Stream] = {}
         # IB reqId -> (stream, is_depth) for the streams' current requests; errors route by it.
+        self._gen = 0  # connection generation: bumped on every disconnect
         self._stream_by_req_id: dict[int, tuple[_Stream, bool]] = {}
         # Trades: one alias stream per subscribed contract, listening on one shared wire record
         # per ib_async request identity; errors and verdicts route by the record's current reqId.
@@ -1443,11 +1446,15 @@ class IbGatewayTransport:
         self._error_router.set_connected(False)
         lost = ConnectionLostError(1100, "socket disconnected")
         self._error_router._fail_all_pending(lost)
-        for stream in self._depth_streams.values():
+        self._gen += 1  # every stream requested so far is now stale
+        self._stream_by_req_id.clear()  # reqIds restart on reconnect and would collide
+        for stream in (*self._l1_streams.values(), *self._depth_streams.values()):
             stream.failure = lost  # cleared when reconnect re-subscribes the stream
-            for fut in stream.waiters:
-                if not fut.done():
-                    fut.set_result(None)  # woken; _wait_for raises a fresh copy of the failure
+            stream.bids.clear()
+            stream.asks.clear()
+            stream.permission_warning = None
+            self._unhook_persistent(stream)  # the dead ticker (its reqId is gone) feeds nothing
+            stream.wake()  # woken; _wait_for raises a fresh copy of the failure
         self._publish_state("disconnected")
         self._supervisor = asyncio.get_running_loop().create_task(self._reconnect_loop())
 
@@ -2602,17 +2609,28 @@ class IbGatewayTransport:
 
     def _resubscribe_stream(self, stream: _Stream, cancel_old: bool, *, depth: bool) -> None:
         """Move a persistent stream onto a freshly requested ticker."""
+        reconnecting = self._supervisor is not None and not self._supervisor.done()
+        live = stream.gen == self._gen and stream.ticker is not None
+        if reconnecting and not cancel_old and live:
+            return  # opened on the new connection during the replay: keep its rows and reqId
         try:
             self._unhook_persistent(stream)
             stream.bids.clear()
             stream.asks.clear()
-            stream.permission_warning = None
-            stream.failure = None
             if cancel_old:
                 self._cancel_persistent(stream, depth=depth)
             self._request_persistent(stream, depth=depth)
         except Exception as exc:
             logger.warning("IB resubscribe of %s stream %r failed: %s", depth, stream.contract, exc)
+            self._fail_stream(
+                stream,
+                depth=depth,
+                exc=ConnectionLostError(1100, f"re-subscription failed: {exc}"),
+            )
+            return
+        stream.failure = None
+        stream.permission_warning = None
+        stream.wake()
 
     def _request_persistent(self, stream: _Stream, *, depth: bool) -> None:
         """Send the reqMktDepth / reqMktData request and hook its ticker."""
@@ -2627,11 +2645,22 @@ class IbGatewayTransport:
             ticker, req_id = _issue_request(
                 self._ib, "mktData", lambda: self._ib.reqMktData(contract)
             )
+        if req_id is None:
+            req_id = self._registry_req_id(contract, "mktDepth" if depth else "mktData")
         ticker.updateEvent += stream.hook
         stream.ticker = ticker
         if req_id is not None:
             stream.req_id = req_id
             self._stream_by_req_id[req_id] = (stream, depth)
+        stream.gen = self._gen
+
+    def _registry_req_id(self, contract: Any, kind: str) -> int | None:
+        """The reqId of an existing ib_async 3 subscription (a re-request draws no new id)."""
+        subscriptions = getattr(self._ib.wrapper, "subscriptions", None)
+        find = getattr(subscriptions, "find_market_data_for_contract", None)
+        sub = find(contract, kind) if find is not None else None
+        req_id = getattr(sub, "reqId", None)
+        return req_id if isinstance(req_id, int) else None
 
     def _unhook_persistent(self, stream: _Stream) -> None:
         """Detach the stream's hook and forget its reqId: the current request is going away."""
@@ -2683,7 +2712,7 @@ class IbGatewayTransport:
         stream: _Stream,
         *,
         depth: bool,
-        exc: MarketDataPermissionError | MarketDataLinesExhaustedError | None = None,
+        exc: Exception | None = None,
     ) -> None:
         """Release *stream* after a permission or line problem: fail waiters, cancel, forget.
 
@@ -2692,6 +2721,7 @@ class IbGatewayTransport:
         """
         if exc is not None:
             stream.failure = exc
+            stream.gen = self._gen  # terminal: waiters raise it now, not after the replay wait
             for fut in stream.waiters:
                 if not fut.done():
                     fut.set_result(None)  # woken; _wait_for raises a fresh copy of the failure
@@ -2808,8 +2838,8 @@ class IbGatewayTransport:
 
     def _on_depth_update(self, stream: _Stream | None, ticker: Any) -> None:
         """Apply the update's raw ``domTicks`` to the own book, then notify."""
-        if stream is None:
-            return
+        if stream is None or ticker is not stream.ticker or stream.gen != self._gen:
+            return  # a late tick from a previous connection's ticker
         for tick in list(getattr(ticker, "domTicks", None) or []):
             self._apply_depth_tick(stream, tick)
         stream.wake()
@@ -2859,13 +2889,12 @@ class IbGatewayTransport:
     def _live_failure(self, stream: _Stream) -> Exception | None:
         """The stream's failure, unless it is a lost-connection one from a closed session.
 
-        Once the socket is open again, a recorded ConnectionLostError belongs to the previous
-        connection: requests wait for the re-subscribed data instead of failing on it.
+        A stream from a previous connection generation is waiting for its replay: once the
+        socket is open again its recorded failure is not raised, requests wait for fresh data.
         """
-        failure = stream.failure
-        if isinstance(failure, ConnectionLostError) and self._ib.isConnected():
+        if stream.gen != self._gen and self._ib.isConnected():
             return None
-        return failure
+        return stream.failure
 
     async def _wait_for(
         self,
@@ -2889,14 +2918,17 @@ class IbGatewayTransport:
             failure = self._live_failure(stream)
             if failure is not None:
                 raise _fresh_copy(failure)
-            result = ready()
+            stale = stream.gen != self._gen  # socket is up: waiting for the replay
+            result = None if stale else ready()
             if result is not None:
                 return result
             remaining = deadline - loop.time()
             if remaining <= 0:
-                if partial is not None and (result := partial()) is not None:
+                if stale and stream.failure is not None:
+                    raise _fresh_copy(stream.failure)
+                if not stale and partial is not None and (result := partial()) is not None:
                     return result
-                if stream.permission_warning is not None:
+                if not stale and stream.permission_warning is not None:
                     code, msg = stream.permission_warning
                     # Shared depth streams may feed other holders: release only if sole holder.
                     if stream.refs <= 1:

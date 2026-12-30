@@ -102,6 +102,14 @@ def _stream_key(contract: Any) -> Hashable:
     return contract_id if contract_id else contract
 
 
+def _fresh_copy(exc: Exception) -> Exception:
+    """A new instance of *exc* (same type, args and attributes), so callers do not share one."""
+    new = type(exc).__new__(type(exc))
+    new.args = exc.args
+    new.__dict__.update(exc.__dict__)
+    return new
+
+
 def _wire_key(contract: Any) -> Hashable:
     """Identity of ib_async's AllLast request: ``hash`` of the native contract.
 
@@ -1439,7 +1447,7 @@ class IbGatewayTransport:
             stream.failure = lost  # cleared when reconnect re-subscribes the stream
             for fut in stream.waiters:
                 if not fut.done():
-                    fut.set_exception(lost)
+                    fut.set_result(None)  # woken; _wait_for raises a fresh copy of the failure
         self._publish_state("disconnected")
         self._supervisor = asyncio.get_running_loop().create_task(self._reconnect_loop())
 
@@ -2686,7 +2694,7 @@ class IbGatewayTransport:
             stream.failure = exc
             for fut in stream.waiters:
                 if not fut.done():
-                    fut.set_exception(exc)
+                    fut.set_result(None)  # woken; _wait_for raises a fresh copy of the failure
         streams = self._depth_streams if depth else self._l1_streams
         if streams.get(_stream_key(stream.contract)) is stream:
             self._drop_stream(streams, stream, depth=depth)
@@ -2848,6 +2856,17 @@ class IbGatewayTransport:
             stream.bids.clear()
             stream.asks.clear()
 
+    def _live_failure(self, stream: _Stream) -> Exception | None:
+        """The stream's failure, unless it is a lost-connection one from a closed session.
+
+        Once the socket is open again, a recorded ConnectionLostError belongs to the previous
+        connection: requests wait for the re-subscribed data instead of failing on it.
+        """
+        failure = stream.failure
+        if isinstance(failure, ConnectionLostError) and self._ib.isConnected():
+            return None
+        return failure
+
     async def _wait_for(
         self,
         stream: _Stream,
@@ -2867,11 +2886,12 @@ class IbGatewayTransport:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._spec.market_data_timeout
         while True:
+            failure = self._live_failure(stream)
+            if failure is not None:
+                raise _fresh_copy(failure)
             result = ready()
             if result is not None:
                 return result
-            if stream.failure is not None:
-                raise stream.failure
             remaining = deadline - loop.time()
             if remaining <= 0:
                 if partial is not None and (result := partial()) is not None:

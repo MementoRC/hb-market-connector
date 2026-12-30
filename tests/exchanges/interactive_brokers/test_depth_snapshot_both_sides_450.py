@@ -8,11 +8,26 @@ still returns within ``market_data_timeout`` with the bids and ``asks == []`` (n
 
 from __future__ import annotations
 
+import asyncio
 import time
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from .test_persistent_market_data import _call_later, _feed, _rig, _tick
+import pytest
+
+from market_connector.exchanges.interactive_brokers.exceptions import (
+    ConnectionLostError,
+    MarketDataPermissionError,
+)
+
+from .test_persistent_market_data import (
+    _IDLE_SHORT,
+    _PAST_IDLE,
+    _call_later,
+    _feed,
+    _rig,
+    _tick,
+)
 
 if TYPE_CHECKING:
     from ._doubles import FakeTicker
@@ -98,3 +113,75 @@ class TestDepthSnapshotBothSides:
         assert time.monotonic() - started < 0.2
         assert bids == [(_BID, _BID_SIZE)]
         assert asks == [(_ASK, _ASK_SIZE)]
+
+
+def _depth_error(rig: Rig, code: int) -> None:
+    """Fire IB error *code* against the depth stream's reqId (the stream is open by now)."""
+    rig.ib.errorEvent(rig.ib._depth_req_ids[-1], code, "injected", None)
+
+
+class TestDepthSnapshotFailureAndWarnings:
+    """Codex review of #451: stream failure and soft warnings versus the one-sided fallback."""
+
+    async def test_stream_failure_354_after_bids_raises_not_partial_book(self) -> None:
+        rig = _rig(market_data_timeout=_TIMEOUT)
+        await rig.gateway.start()
+        contract = await _open(rig)
+        _call_later(0.01, lambda: _feed_bid(rig.ib._depth_ticker))
+        _call_later(0.05, lambda: _depth_error(rig, 354))
+
+        with pytest.raises(MarketDataPermissionError):
+            await rig.transport.depth_snapshot(contract)
+        await rig.gateway.stop()
+
+    async def test_disconnect_after_bids_raises_not_partial_book(self) -> None:
+        rig = _rig(market_data_timeout=_TIMEOUT)
+        await rig.gateway.start()
+        contract = await _open(rig)
+        _call_later(0.01, lambda: _feed_bid(rig.ib._depth_ticker))
+        _call_later(0.05, rig.ib.simulate_drop)
+
+        with pytest.raises(ConnectionLostError):
+            await rig.transport.depth_snapshot(contract)
+        await rig.gateway.stop()
+
+    async def test_soft_warning_with_bids_only_returns_bids(self) -> None:
+        rig = _rig(market_data_timeout=_TIMEOUT)
+        await rig.gateway.start()
+        contract = await _open(rig)
+        _call_later(0.01, lambda: _feed_bid(rig.ib._depth_ticker))
+        _call_later(0.02, lambda: _depth_error(rig, 10090))
+
+        bids, asks = await rig.transport.depth_snapshot(contract)
+
+        assert bids == [(_BID, _BID_SIZE)]
+        assert asks == []
+        await rig.gateway.stop()
+
+    async def test_soft_warning_with_no_rows_still_raises_permission_error(self) -> None:
+        rig = _rig(market_data_timeout=0.2)
+        await rig.gateway.start()
+        contract = await _open(rig)
+        _call_later(0.01, lambda: _depth_error(rig, 10090))
+
+        with pytest.raises(MarketDataPermissionError):
+            await rig.transport.depth_snapshot(contract)
+        await rig.gateway.stop()
+
+    @pytest.mark.parametrize("side", ["bids", "asks"])
+    async def test_one_sided_book_returns_populated_side_and_releases_stream(
+        self, side: str
+    ) -> None:
+        rig = _rig(market_data_timeout=0.2, depth_idle_release=_IDLE_SHORT)
+        contract = await _open(rig)
+        feed = _feed_bid if side == "bids" else _feed_ask
+        _call_later(0.01, lambda: feed(rig.ib._depth_ticker))
+
+        bids, asks = await rig.transport.depth_snapshot(contract)
+
+        expected = [(_BID, _BID_SIZE)] if side == "bids" else [(_ASK, _ASK_SIZE)]
+        assert (bids if side == "bids" else asks) == expected
+        assert (asks if side == "bids" else bids) == []
+        assert rig.ib._cancel_mkt_depth_calls == []  # idle window not yet elapsed
+        await asyncio.sleep(_PAST_IDLE)
+        assert rig.ib._cancel_mkt_depth_calls == [contract], "stream ref leaked on fallback path"

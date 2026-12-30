@@ -183,6 +183,94 @@ class TestDepthSnapshotFailureAndWarnings:
             await rig.transport.depth_snapshot(contract)
         await rig.gateway.stop()
 
+    async def test_same_callback_complete_book_then_354_raises_not_stale_book(self) -> None:
+        rig = _rig(market_data_timeout=_TIMEOUT)
+        await rig.gateway.start()
+        contract = await _open(rig)
+
+        def complete_book_then_failure() -> None:
+            _feed(rig.ib._depth_ticker, _tick(1, 0, 0, 338.12, 120.0), _tick(0, 0, 0, 338.15, 80.0))
+            _depth_error(rig, 354)  # same callback: the snapshot has not resumed yet
+
+        _call_later(0.01, complete_book_then_failure)
+
+        with pytest.raises(MarketDataPermissionError):
+            await rig.transport.depth_snapshot(contract)
+        await rig.gateway.stop()
+
+    async def test_same_callback_complete_book_then_drop_raises_not_stale_book(self) -> None:
+        rig = _rig(market_data_timeout=_TIMEOUT)
+        await rig.gateway.start()
+        contract = await _open(rig)
+
+        def complete_book_then_drop() -> None:
+            _feed(rig.ib._depth_ticker, _tick(1, 0, 0, 338.12, 120.0), _tick(0, 0, 0, 338.15, 80.0))
+            rig.ib.simulate_drop()  # same callback: the snapshot has not resumed yet
+
+        _call_later(0.01, complete_book_then_drop)
+
+        with pytest.raises(ConnectionLostError):
+            await rig.transport.depth_snapshot(contract)
+        await rig.gateway.stop()
+
+    @pytest.mark.parametrize("cached", [True, False], ids=["cached_stream_A", "uncached_B"])
+    async def test_snapshot_after_reopened_socket_returns_fresh_book_cached_or_not(
+        self, cached: bool
+    ) -> None:
+        rig = _rig(market_data_timeout=_TIMEOUT)
+        await rig.gateway.start()
+        contract = await _open(rig)
+        handle = None
+        if cached:  # a bid-only stream is already cached for the contract
+            handle = rig.transport.subscribe("depth", contract, lambda book: None)
+            _feed_bid(rig.ib._depth_ticker)
+
+        reopened = asyncio.Event()
+        release = asyncio.Event()
+        original = rig.ib.connectAsync
+
+        async def gated_connect(**kwargs: object) -> None:
+            await original(**kwargs)
+            reopened.set()  # socket is open again ...
+            await release.wait()  # ... but streams are not yet reconciled
+
+        rig.ib.connectAsync = gated_connect  # type: ignore[method-assign]
+        rig.ib.simulate_drop()
+        await asyncio.wait_for(reopened.wait(), timeout=_TIMEOUT)
+
+        ticker = rig.ib._depth_ticker
+        _call_later(0.02, release.set)  # reconcile (resubscribe) happens after the snapshot starts
+        _call_later(
+            0.06, lambda: _feed(ticker, _tick(1, 0, 0, 338.12, 120.0), _tick(0, 0, 0, 338.15, 80.0))
+        )
+
+        bids, asks = await rig.transport.depth_snapshot(contract)
+
+        assert bids == [(_BID, _BID_SIZE)]
+        assert asks == [(_ASK, _ASK_SIZE)]
+        if handle is not None:
+            handle.close()
+        await rig.gateway.stop()
+
+    async def test_same_failure_raises_fresh_exception_per_snapshot(self) -> None:
+        rig = _rig(market_data_timeout=_TIMEOUT)
+        await rig.gateway.start()
+        contract = await _open(rig)
+        first = asyncio.ensure_future(rig.transport.depth_snapshot(contract))
+        second = asyncio.ensure_future(rig.transport.depth_snapshot(contract))
+        _call_later(0.02, lambda: _depth_error(rig, 354))
+
+        results = await asyncio.gather(first, second, return_exceptions=True)
+
+        exc1, exc2 = results
+        assert isinstance(exc1, MarketDataPermissionError)
+        assert type(exc2) is type(exc1)
+        assert str(exc1) == str(exc2)
+        assert exc1 is not exc2, (
+            "one exception instance shared across callers accumulates tracebacks"
+        )
+        await rig.gateway.stop()
+
     @pytest.mark.parametrize("side", ["bids", "asks"])
     async def test_one_sided_book_returns_populated_side_and_releases_stream(
         self, side: str

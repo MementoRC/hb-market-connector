@@ -95,11 +95,25 @@ logger = get_logger(__name__)
 # EventBus topic carrying ConnectionStateEvent payloads.
 CONNECTION_TOPIC = "connection"
 
+# Deferred resubscribe passes one trigger may chain (bounds failing-and-reopening subscribers).
+_DEFERRED_PASSES = 1
+
 
 def _stream_key(contract: Any) -> Hashable:
-    """Registry key for a contract: its stable IB id, not the (possibly unhashable) object."""
-    contract_id: Hashable | None = getattr(contract, "contract_id", None)
-    return contract_id if contract_id else contract
+    """Registry key for an instrument: the native contract's ib_async identity.
+
+    Aliases of one instrument (the native contract and any ResolvedContract wrapping it)
+    share a key, so they share one stream, one IB request and one market-data line.
+    """
+    return _wire_key(contract)
+
+
+def _fresh_copy(exc: Exception) -> Exception:
+    """A new instance of *exc* (same type, args and attributes), so callers do not share one."""
+    new = type(exc).__new__(type(exc))
+    new.args = exc.args
+    new.__dict__.update(exc.__dict__)
+    return new
 
 
 def _wire_key(contract: Any) -> Hashable:
@@ -135,6 +149,14 @@ def _is_order_sync_timeout(exc: BaseException) -> bool:
         and ("open orders request timed out" in m or "completed orders request timed out" in m)
         for m in messages
     )
+
+
+def _current_task() -> asyncio.Task[Any] | None:
+    """The running task, or None outside an event loop."""
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
 
 
 def _native(contract: Any) -> Any:
@@ -261,6 +283,7 @@ _SUMMARY_TAGS = frozenset({"NetLiquidation", "GrossPositionValue", "TotalCashVal
 
 # IB error 101: the account's market-data line allowance is used up (issue #104).
 _MAX_TICKERS_CODE = 101
+_DEPTH_HALTED_CODE = 316  # IB ended a market-depth subscription
 
 
 @dataclass(frozen=True)
@@ -809,6 +832,15 @@ class _Stream:
     # Trades only: the shared wire request this alias stream listens on.
     wire: _WireRecord | None = None
     permission_warning: tuple[int, str] | None = None
+    # Terminal error (hard failure or disconnect); waits raise it instead of using stale rows.
+    failure: Exception | None = None
+    # Connection generation the current ticker was requested on (see IbGatewayTransport._gen).
+    gen: int = 0
+    # Bumped on every (re)request: a deferred re-request acts only if it is still the newest.
+    epoch: int = 0
+    # Registry key computed once at creation: a later change to the contract object (a native
+    # conId rewrite) must never move the stream to another key, or its line would leak.
+    key: Hashable = None
 
     def wake(self) -> None:
         """Wake every coroutine waiting for new data on this stream."""
@@ -926,7 +958,9 @@ class IbGatewayTransport:
         self._l1_streams: dict[Hashable, _Stream] = {}
         self._depth_streams: dict[Hashable, _Stream] = {}
         # IB reqId -> (stream, is_depth) for the streams' current requests; errors route by it.
-        self._stream_by_req_id: dict[int, tuple[_Stream, bool]] = {}
+        self._gen = 0  # connection generation: bumped on every disconnect
+        # One ib_async subscription can back several stream records (contract aliases).
+        self._stream_by_req_id: dict[int, list[tuple[_Stream, bool]]] = {}
         # Trades: one alias stream per subscribed contract, listening on one shared wire record
         # per ib_async request identity; errors and verdicts route by the record's current reqId.
         self._trades_streams: dict[Hashable, _Stream] = {}
@@ -934,6 +968,11 @@ class IbGatewayTransport:
         self._trades_by_req_id: dict[int, _WireRecord] = {}
         # While a failure fans out: user on_error calls queued until every handle is failed.
         self._error_queue: list[Callable[[], None]] | None = None
+        # resubscribe_all reentrancy: running flag, and a queued follow-up pass (cancel_old).
+        self._resubscribing: bool = False
+        self._resubscribe_again: bool | None = None
+        self._resubscribe_deferred: asyncio.Handle | None = None
+        self._deferred_left = 0
         # IB-side market-data streams held (L1, depth, trades), capped by spec.market_data_lines.
         self._md_lines: int = 0
         # Fill de-duplication: execId base (final ".NN" removed) -> last full execId.
@@ -1046,11 +1085,13 @@ class IbGatewayTransport:
             self._connecting = False
         self._publish_state("connected")
 
-    async def _connect_once(self) -> None:
+    async def _connect_once(self, *, keep_handlers: bool = False) -> None:
         """Run the connect sequence (used by connect() and the supervisor).
 
         Handlers are attached only after connectAsync returns, and only once
-        across reconnects, so a failed attempt leaves nothing behind.
+        across reconnects. A failed first attempt detaches them; the reconnect
+        supervisor passes ``keep_handlers`` so every later drop still runs
+        ``_on_disconnected`` (generation bump, stream invalidation).
         """
         if self._spec.pace_api:
             self._ib.client.setConnectOptions("+PACEAPI")
@@ -1067,8 +1108,11 @@ class IbGatewayTransport:
                 # attempt and let that loop retry rather than report a dead socket as up.
                 raise ConnectionError("IB socket dropped during execution reconcile")
             await self._sync_all_open_orders()
+            if not self._ib.isConnected():
+                raise ConnectionError("IB socket dropped during open-orders sync")
         except BaseException:
-            self._detach_handlers()
+            if not keep_handlers:
+                self._detach_handlers()
             raise
         self._error_router.set_connected(True)
 
@@ -1428,10 +1472,21 @@ class IbGatewayTransport:
         """disconnectedEvent handler: start the reconnect supervisor unless we caused it."""
         if self._closing or self._connecting:
             return  # a failed initial attempt fires this; connect() owns its retries
-        if self._supervisor is not None and not self._supervisor.done():
-            return  # failed attempts also fire this; never run two supervisors
+        supervising = self._supervisor is not None and not self._supervisor.done()
         self._error_router.set_connected(False)
-        self._error_router._fail_all_pending(ConnectionLostError(1100, "socket disconnected"))
+        lost = ConnectionLostError(1100, "socket disconnected")
+        self._error_router._fail_all_pending(lost)
+        self._gen += 1  # every stream requested so far is now stale
+        self._stream_by_req_id.clear()  # reqIds restart on reconnect and would collide
+        for stream in (*self._l1_streams.values(), *self._depth_streams.values()):
+            stream.failure = lost  # cleared when reconnect re-subscribes the stream
+            stream.bids.clear()
+            stream.asks.clear()
+            stream.permission_warning = None
+            self._unhook_persistent(stream)  # the dead ticker (its reqId is gone) feeds nothing
+            stream.wake()  # woken; _wait_for raises a fresh copy of the failure
+        if supervising:
+            return  # failed attempts also fire this; never run two supervisors
         self._publish_state("disconnected")
         self._supervisor = asyncio.get_running_loop().create_task(self._reconnect_loop())
 
@@ -1442,7 +1497,7 @@ class IbGatewayTransport:
             await self._sleep(delay)
             self._publish_state("reconnecting")
             try:
-                await self._connect_once()
+                await self._connect_once(keep_handlers=True)
             except IbAccountConfigError as exc:
                 # Retrying cannot fix a configuration error: stop and report disconnected.
                 logger.error("IB reconnect aborted, account configuration invalid: %s", exc)
@@ -1456,9 +1511,14 @@ class IbGatewayTransport:
                 logger.warning("IB reconnect attempt failed (next delay %.1fs): %r", delay, exc)
                 delay = min(delay * 2, self._spec.reconnect_max_delay)
                 continue
+            # A full reconnect drops every old stream server-side: re-request, no cancel.
+            gen = self._gen
+            self.resubscribe_all(cancel_old=False)
+            if self._gen != gen or not self._ib.isConnected():
+                # Another drop landed during the replay (its handler yielded to this
+                # supervisor): never publish 'connected' on a dead socket, retry instead.
+                continue
             break
-        # A full reconnect drops every old stream server-side: re-request, no cancel.
-        self.resubscribe_all(cancel_old=False)
         self._publish_state("connected")
 
     def _apply_market_data_type(self) -> None:
@@ -2377,6 +2437,8 @@ class IbGatewayTransport:
             raise
         if channel == "trades":
             active.trades_key = stream.wire.key if stream.wire is not None else None
+        else:
+            active.trades_key = stream.key  # the stream's stored key, never recomputed
         self._subscriptions[event_key] = active
 
         def _cleanup() -> None:
@@ -2404,6 +2466,11 @@ class IbGatewayTransport:
                     on_error(exc)
                 except Exception:
                     logger.exception("on_error callback of %s raised", event_key)
+                except asyncio.CancelledError:
+                    task = _current_task()
+                    if task is not None and task.cancelling() > 0:
+                        raise  # the surrounding task really is being cancelled
+                    logger.exception("on_error callback of %s raised CancelledError", event_key)
 
             if self._error_queue is not None:
                 self._error_queue.append(_call_on_error)
@@ -2422,7 +2489,7 @@ class IbGatewayTransport:
             def hook(ticker: Any, _key: Hashable = key) -> None:
                 self._on_trades_update(_key, ticker)
 
-            stream = _Stream(contract=contract, hook=hook)
+            stream = _Stream(contract=contract, hook=hook, key=key)
             self._attach_trades(stream)
             self._trades_streams[key] = stream
         stream.refs += 1
@@ -2565,12 +2632,63 @@ class IbGatewayTransport:
         Pass ``cancel_old=False`` after a full reconnect, where the old streams
         no longer exist server-side.
         """
+        if self._resubscribing:
+            # Called from an on_error mid-pass: coalesce into the pending request (OR-ing
+            # cancel_old); it runs as a follow-up or a deferred pass once this one ends.
+            self._resubscribe_again = cancel_old or bool(self._resubscribe_again)
+            return
+        self._deferred_left = _DEFERRED_PASSES  # a fresh trigger: new bounded budget
+        self._run_resubscribe(cancel_old)
+
+    def _run_resubscribe(self, cancel_old: bool) -> None:
+        """One pass, one synchronous follow-up, then at most one deferred pass for the rest."""
+        self._resubscribing = True
+        try:
+            self._resubscribe_pass(cancel_old)
+            if self._resubscribe_again is not None:
+                cancel_old, self._resubscribe_again = self._resubscribe_again, None
+                self._resubscribe_pass(cancel_old)
+        except BaseException:
+            self._resubscribe_again = None
+            raise
+        finally:
+            self._resubscribing = False
+        self._schedule_deferred_pass()
+
+    def _schedule_deferred_pass(self) -> None:
+        """Run a request that arrived during the follow-up on a later loop turn (coalesced).
+
+        At most one deferred pass is outstanding; the per-trigger budget bounds the chain so
+        subscribers that keep failing and reopening cannot replay forever.
+        """
+        if self._resubscribe_again is None or self._resubscribe_deferred is not None:
+            return
+        if self._deferred_left <= 0:
+            self._resubscribe_again = None
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._resubscribe_again = None
+            return
+        self._deferred_left -= 1
+        self._resubscribe_deferred = loop.call_soon(self._run_deferred_pass)
+
+    def _run_deferred_pass(self) -> None:
+        self._resubscribe_deferred = None
+        cancel_old, self._resubscribe_again = self._resubscribe_again, None
+        if cancel_old is not None:
+            self._run_resubscribe(cancel_old)
+
+    def _resubscribe_pass(self, cancel_old: bool) -> None:
         for wire in list(self._wires.values()):
             self._resubscribe_trades(wire, cancel_old)
         for stream in list(self._l1_streams.values()):
-            self._resubscribe_stream(stream, cancel_old, depth=False)
+            if self._l1_streams.get(stream.key) is stream:
+                self._resubscribe_stream(stream, cancel_old, depth=False)
         for stream in list(self._depth_streams.values()):
-            self._resubscribe_stream(stream, cancel_old, depth=True)
+            if self._depth_streams.get(stream.key) is stream:
+                self._resubscribe_stream(stream, cancel_old, depth=True)
         for feed in list(self._pnl_feeds.values()):
             self._resubscribe_pnl(feed, cancel_old)
 
@@ -2586,19 +2704,36 @@ class IbGatewayTransport:
 
     def _resubscribe_stream(self, stream: _Stream, cancel_old: bool, *, depth: bool) -> None:
         """Move a persistent stream onto a freshly requested ticker."""
+        reconnecting = self._supervisor is not None and not self._supervisor.done()
+        live = (
+            stream.gen == self._gen
+            and stream.ticker is not None
+            and not self._subscription_ended(stream, depth=depth)
+        )
+        if reconnecting and not cancel_old and live:
+            return  # opened on the new connection during the replay: keep its rows and reqId
         try:
             self._unhook_persistent(stream)
             stream.bids.clear()
             stream.asks.clear()
-            stream.permission_warning = None
             if cancel_old:
                 self._cancel_persistent(stream, depth=depth)
             self._request_persistent(stream, depth=depth)
         except Exception as exc:
             logger.warning("IB resubscribe of %s stream %r failed: %s", depth, stream.contract, exc)
+            self._fail_stream(
+                stream,
+                depth=depth,
+                exc=ConnectionLostError(1100, f"re-subscription failed: {exc}"),
+            )
+            return
+        stream.failure = None
+        stream.permission_warning = None
+        stream.wake()
 
     def _request_persistent(self, stream: _Stream, *, depth: bool) -> None:
         """Send the reqMktDepth / reqMktData request and hook its ticker."""
+        stream.epoch += 1
         contract = _native(stream.contract)
         if depth:
             ticker, req_id = _issue_request(
@@ -2610,11 +2745,30 @@ class IbGatewayTransport:
             ticker, req_id = _issue_request(
                 self._ib, "mktData", lambda: self._ib.reqMktData(contract)
             )
+        if req_id is None:
+            req_id = self._registry_req_id(contract, "mktDepth" if depth else "mktData")
         ticker.updateEvent += stream.hook
         stream.ticker = ticker
         if req_id is not None:
             stream.req_id = req_id
-            self._stream_by_req_id[req_id] = (stream, depth)
+            self._stream_by_req_id.setdefault(req_id, []).append((stream, depth))
+        stream.gen = self._gen
+
+    def _subscription_ended(self, stream: _Stream, *, depth: bool) -> bool:
+        """True when ib_async's registry no longer holds the stream's subscription (e.g. 316)."""
+        subscriptions = getattr(self._ib.wrapper, "subscriptions", None)
+        find = getattr(subscriptions, "find_market_data_for_contract", None)
+        if find is None:
+            return False  # no registry to ask: assume the subscription is alive
+        return find(_native(stream.contract), "mktDepth" if depth else "mktData") is None
+
+    def _registry_req_id(self, contract: Any, kind: str) -> int | None:
+        """The reqId of an existing ib_async 3 subscription (a re-request draws no new id)."""
+        subscriptions = getattr(self._ib.wrapper, "subscriptions", None)
+        find = getattr(subscriptions, "find_market_data_for_contract", None)
+        sub = find(contract, kind) if find is not None else None
+        req_id = getattr(sub, "reqId", None)
+        return req_id if isinstance(req_id, int) else None
 
     def _unhook_persistent(self, stream: _Stream) -> None:
         """Detach the stream's hook and forget its reqId: the current request is going away."""
@@ -2622,7 +2776,13 @@ class IbGatewayTransport:
             stream.ticker.updateEvent -= stream.hook
             stream.ticker = None
         if stream.req_id is not None:
-            self._stream_by_req_id.pop(stream.req_id, None)
+            entries = [
+                e for e in self._stream_by_req_id.get(stream.req_id, []) if e[0] is not stream
+            ]
+            if entries:
+                self._stream_by_req_id[stream.req_id] = entries
+            else:
+                self._stream_by_req_id.pop(stream.req_id, None)
             stream.req_id = None
 
     def _cancel_persistent(self, stream: _Stream, *, depth: bool) -> None:
@@ -2647,7 +2807,7 @@ class IbGatewayTransport:
         self, streams: dict[Hashable, _Stream], stream: _Stream, *, depth: bool
     ) -> None:
         """Forget *stream*, stop its timer, detach its hook and cancel it at IB."""
-        key = _stream_key(stream.contract)
+        key = stream.key
         if streams.get(key) is stream:
             del streams[key]
             self._release_line()
@@ -2666,7 +2826,7 @@ class IbGatewayTransport:
         stream: _Stream,
         *,
         depth: bool,
-        exc: MarketDataPermissionError | MarketDataLinesExhaustedError | None = None,
+        exc: Exception | None = None,
     ) -> None:
         """Release *stream* after a permission or line problem: fail waiters, cancel, forget.
 
@@ -2674,17 +2834,18 @@ class IbGatewayTransport:
         so the line is released once and their later close() is a no-op.
         """
         if exc is not None:
+            stream.failure = exc
+            stream.gen = self._gen  # terminal: waiters raise it now, not after the replay wait
             for fut in stream.waiters:
                 if not fut.done():
-                    fut.set_exception(exc)
+                    fut.set_result(None)  # woken; _wait_for raises a fresh copy of the failure
         streams = self._depth_streams if depth else self._l1_streams
-        if streams.get(_stream_key(stream.contract)) is stream:
+        if streams.get(stream.key) is stream:
             self._drop_stream(streams, stream, depth=depth)
         if exc is not None:
             subscribers = list(stream.subscribers)
             stream.subscribers.clear()
-            for notify in subscribers:
-                notify(exc)
+            self._notify_failures(subscribers, exc)
 
     def _fail_trades(self, wire: _WireRecord, code: int, msg: str) -> None:
         """Fail every alias listening on a wire record on 101 / a hard permission code.
@@ -2712,13 +2873,17 @@ class IbGatewayTransport:
         notifies = [notify for victim in victims for notify in victim.subscribers]
         for victim in victims:
             victim.subscribers.clear()
+        self._notify_failures(notifies, exc)
+
+    def _notify_failures(self, notifies: list[Callable[[Exception], None]], exc: Exception) -> None:
+        """Fail every handle first, then run the queued user ``on_error`` callbacks."""
         queued: list[Callable[[], None]] = []
-        self._error_queue = queued
+        outer, self._error_queue = self._error_queue, queued
         try:
             for notify in notifies:
                 notify(exc)
         finally:
-            self._error_queue = None
+            self._error_queue = outer
         cancelled: asyncio.CancelledError | None = None
         for call in queued:
             try:
@@ -2737,16 +2902,45 @@ class IbGatewayTransport:
         if wire is not None:
             self._fail_trades(wire, code, msg)
             return
-        entry = self._stream_by_req_id.get(req_id)
-        if entry is None:
+        for stream, depth in list(self._stream_by_req_id.get(req_id, [])):
+            if code in _HARD_PERMISSION_CODES:
+                self._fail_stream(stream, depth=depth, exc=MarketDataPermissionError(code, msg))
+            elif code == _MAX_TICKERS_CODE:
+                self._fail_stream(stream, depth=depth, exc=MarketDataLinesExhaustedError(code, msg))
+            elif code in _SOFT_PERMISSION_CODES:
+                stream.permission_warning = (code, msg)
+            elif code == _DEPTH_HALTED_CODE and depth:
+                self._on_depth_halted(stream)
+
+    def _on_depth_halted(self, stream: _Stream) -> None:
+        """Error 316: IB ended the depth subscription. Empty the book, re-request when connected.
+
+        During a reconnect the replay path (``_subscription_ended``) re-requests it instead.
+        The re-request is deferred one loop turn so ib_async finishes ending the request first.
+        """
+        # Detach from the halted request: later deltas of the same packet hit the ticker guard.
+        self._unhook_persistent(stream)
+        stream.bids.clear()
+        stream.asks.clear()
+        if self._supervisor is not None and not self._supervisor.done():
             return
-        stream, depth = entry
-        if code in _HARD_PERMISSION_CODES:
-            self._fail_stream(stream, depth=depth, exc=MarketDataPermissionError(code, msg))
-        elif code == _MAX_TICKERS_CODE:
-            self._fail_stream(stream, depth=depth, exc=MarketDataLinesExhaustedError(code, msg))
-        elif code in _SOFT_PERMISSION_CODES:
-            stream.permission_warning = (code, msg)
+        epoch = stream.epoch
+        try:
+            asyncio.get_running_loop().call_soon(self._rerequest_halted, stream, epoch)
+        except RuntimeError:
+            self._rerequest_halted(stream, epoch)
+
+    def _rerequest_halted(self, stream: _Stream, epoch: int) -> None:
+        """Re-issue a halted depth stream on the live connection (line stays held once)."""
+        if stream.epoch != epoch:
+            return  # a replay already re-requested it: it owns the stream's state
+        if self._depth_streams.get(stream.key) is not stream:
+            return
+        if stream.gen != self._gen or not self._ib.isConnected():
+            return
+        if self._supervisor is not None and not self._supervisor.done():
+            return
+        self._resubscribe_stream(stream, cancel_old=False, depth=True)
 
     def _acquire_depth(self, contract: Any) -> _Stream:
         """Return the contract's shared depth stream (opening it) with one more user."""
@@ -2758,7 +2952,7 @@ class IbGatewayTransport:
                 self._on_depth_update(self._depth_streams.get(_key), ticker)
 
             self._require_free_line()
-            stream = _Stream(contract=contract, hook=hook)
+            stream = _Stream(contract=contract, hook=hook, key=key)
             self._request_persistent(stream, depth=True)
             self._depth_streams[key] = stream
             self._take_line()
@@ -2771,7 +2965,7 @@ class IbGatewayTransport:
     def _release_depth(self, stream: _Stream) -> None:
         """Drop one user; the last one arms the idle-release timer."""
         stream.refs -= 1
-        if stream.refs > 0 or self._depth_streams.get(_stream_key(stream.contract)) is not stream:
+        if stream.refs > 0 or self._depth_streams.get(stream.key) is not stream:
             return
         if stream.idle is not None:
             stream.idle.cancel()
@@ -2785,20 +2979,20 @@ class IbGatewayTransport:
 
     def _idle_expired(self, stream: _Stream) -> None:
         stream.idle = None
-        if stream.refs <= 0 and self._depth_streams.get(_stream_key(stream.contract)) is stream:
+        if stream.refs <= 0 and self._depth_streams.get(stream.key) is stream:
             self._drop_stream(self._depth_streams, stream, depth=True)
 
     def _on_depth_update(self, stream: _Stream | None, ticker: Any) -> None:
         """Apply the update's raw ``domTicks`` to the own book, then notify."""
-        if stream is None:
-            return
+        if stream is None or ticker is not stream.ticker or stream.gen != self._gen:
+            return  # a late tick from a previous connection's ticker
         for tick in list(getattr(ticker, "domTicks", None) or []):
             self._apply_depth_tick(stream, tick)
         stream.wake()
         bids, asks = _published_levels(stream)
         book = DepthBook(bids=tuple(bids), asks=tuple(asks))
         for sub in list(self._subscriptions.values()):
-            if sub.channel == "depth" and sub.contract == stream.contract:
+            if sub.channel == "depth" and sub.trades_key == stream.key:
                 sub.dispatch(book)
 
     @staticmethod
@@ -2838,27 +3032,56 @@ class IbGatewayTransport:
             stream.bids.clear()
             stream.asks.clear()
 
+    def _live_failure(self, stream: _Stream) -> Exception | None:
+        """The stream's failure, unless it is a lost-connection one from a closed session.
+
+        A stream from a previous connection generation is waiting for its replay: once the
+        socket is open again its recorded failure is not raised, requests wait for fresh data.
+        """
+        if stream.gen != self._gen and self._ib.isConnected():
+            return None
+        return stream.failure
+
     async def _wait_for(
-        self, stream: _Stream, ready: Callable[[], Any], what: str, *, depth: bool
+        self,
+        stream: _Stream,
+        ready: Callable[[], Any],
+        what: str,
+        *,
+        depth: bool,
+        partial: Callable[[], Any] | None = None,
     ) -> Any:
         """Return ``ready()`` once it is not None, waking on *stream* updates.
 
-        Raises MarketDataTimeoutError after ``market_data_timeout`` seconds, or
-        MarketDataPermissionError (releasing the stream) if IB flagged a SOFT
-        permission problem on it and no data arrived.
+        Raises the stream's recorded terminal failure, MarketDataTimeoutError after
+        ``market_data_timeout`` seconds, or MarketDataPermissionError (releasing the
+        stream) if IB flagged a SOFT permission problem on it and no data arrived.
+        At the deadline a non-None ``partial()`` is returned before either is raised.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._spec.market_data_timeout
         while True:
-            result = ready()
+            failure = self._live_failure(stream)
+            if failure is not None:
+                raise _fresh_copy(failure)
+            # Waiting for the replay, or detached after 316 and awaiting its re-request.
+            stale = stream.gen != self._gen or stream.ticker is None
+            result = None if stale else ready()
             if result is not None:
                 return result
             remaining = deadline - loop.time()
             if remaining <= 0:
-                if stream.permission_warning is not None:
+                if stale and stream.failure is not None:
+                    raise _fresh_copy(stream.failure)
+                if not stale and partial is not None and (result := partial()) is not None:
+                    return result
+                if not stale and stream.permission_warning is not None:
                     code, msg = stream.permission_warning
                     # Shared depth streams may feed other holders: release only if sole holder.
                     if stream.refs <= 1:
+                        # Record the terminal failure first so concurrent waiters raise it too.
+                        stream.failure = MarketDataPermissionError(code, msg)
+                        stream.gen = self._gen
                         self._fail_stream(stream, depth=depth)
                     raise MarketDataPermissionError(code, msg)
                 raise MarketDataTimeoutError(
@@ -2884,7 +3107,7 @@ class IbGatewayTransport:
         stream = self._l1_streams.get(key)
         if stream is None:
             self._require_free_line()
-            stream = _Stream(contract=contract, hook=lambda _ticker: self._wake_l1(key))
+            stream = _Stream(contract=contract, hook=lambda _ticker: self._wake_l1(key), key=key)
             self._request_persistent(stream, depth=False)
             self._l1_streams[key] = stream
             self._take_line()
@@ -2916,20 +3139,29 @@ class IbGatewayTransport:
         """Return (bids, asks) as (price, size) levels from the shared depth stream.
 
         Raises MarketDataTimeoutError when no depth arrives within
-        ``IbConnectionSpec.market_data_timeout``.
+        ``IbConnectionSpec.market_data_timeout`` on either side. A book that is
+        still one-sided at the timeout is returned as-is.
         """
         stream = self._acquire_depth(contract)
 
+        # #450: wait for BOTH sides; IB delivers bid and ask rows separately, so
+        # returning on the first side yields a one-sided snapshot.
         def ready() -> tuple[list, list] | None:
             bids, asks = _published_levels(stream)
-            if bids or asks:
+            if bids and asks:
                 return bids, asks
             return None
+
+        # A stream failure or disconnect raises (never a stale partial book); at the
+        # deadline a one-sided book is returned, even past a soft permission warning.
+        def partial() -> tuple[list, list] | None:
+            bids, asks = _published_levels(stream)
+            return (bids, asks) if bids or asks else None
 
         try:
             result: tuple[
                 list[tuple[Decimal, Decimal]], list[tuple[Decimal, Decimal]]
-            ] = await self._wait_for(stream, ready, "depth", depth=True)
+            ] = await self._wait_for(stream, ready, "depth", depth=True, partial=partial)
             return result
         finally:
             self._release_depth(stream)

@@ -2624,7 +2624,9 @@ class IbGatewayTransport:
         self._resubscribing = True
         try:
             self._resubscribe_pass(cancel_old)
-            while self._resubscribe_again is not None:
+            if self._resubscribe_again is not None:
+                # One bounded follow-up; requests nested inside it are dropped (the next real
+                # trigger, a reconnect or 1101, replays again).
                 cancel_old, self._resubscribe_again = self._resubscribe_again, None
                 self._resubscribe_pass(cancel_old)
         finally:
@@ -3030,6 +3032,9 @@ class IbGatewayTransport:
                     code, msg = stream.permission_warning
                     # Shared depth streams may feed other holders: release only if sole holder.
                     if stream.refs <= 1:
+                        # Record the terminal failure first so concurrent waiters raise it too.
+                        stream.failure = MarketDataPermissionError(code, msg)
+                        stream.gen = self._gen
                         self._fail_stream(stream, depth=depth)
                     raise MarketDataPermissionError(code, msg)
                 raise MarketDataTimeoutError(

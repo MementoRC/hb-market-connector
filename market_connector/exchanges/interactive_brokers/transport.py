@@ -95,6 +95,9 @@ logger = get_logger(__name__)
 # EventBus topic carrying ConnectionStateEvent payloads.
 CONNECTION_TOPIC = "connection"
 
+# Deferred resubscribe passes one trigger may chain (bounds failing-and-reopening subscribers).
+_DEFERRED_PASSES = 1
+
 
 def _stream_key(contract: Any) -> Hashable:
     """Registry key for an instrument: the native contract's ib_async identity.
@@ -835,6 +838,9 @@ class _Stream:
     gen: int = 0
     # Bumped on every (re)request: a deferred re-request acts only if it is still the newest.
     epoch: int = 0
+    # Registry key computed once at creation: a later change to the contract object (a native
+    # conId rewrite) must never move the stream to another key, or its line would leak.
+    key: Hashable = None
 
     def wake(self) -> None:
         """Wake every coroutine waiting for new data on this stream."""
@@ -965,6 +971,8 @@ class IbGatewayTransport:
         # resubscribe_all reentrancy: running flag, and a queued follow-up pass (cancel_old).
         self._resubscribing: bool = False
         self._resubscribe_again: bool | None = None
+        self._resubscribe_deferred: asyncio.Handle | None = None
+        self._deferred_left = 0
         # IB-side market-data streams held (L1, depth, trades), capped by spec.market_data_lines.
         self._md_lines: int = 0
         # Fill de-duplication: execId base (final ".NN" removed) -> last full execId.
@@ -1503,9 +1511,14 @@ class IbGatewayTransport:
                 logger.warning("IB reconnect attempt failed (next delay %.1fs): %r", delay, exc)
                 delay = min(delay * 2, self._spec.reconnect_max_delay)
                 continue
+            # A full reconnect drops every old stream server-side: re-request, no cancel.
+            gen = self._gen
+            self.resubscribe_all(cancel_old=False)
+            if self._gen != gen or not self._ib.isConnected():
+                # Another drop landed during the replay (its handler yielded to this
+                # supervisor): never publish 'connected' on a dead socket, retry instead.
+                continue
             break
-        # A full reconnect drops every old stream server-side: re-request, no cancel.
-        self.resubscribe_all(cancel_old=False)
         self._publish_state("connected")
 
     def _apply_market_data_type(self) -> None:
@@ -2424,6 +2437,8 @@ class IbGatewayTransport:
             raise
         if channel == "trades":
             active.trades_key = stream.wire.key if stream.wire is not None else None
+        else:
+            active.trades_key = stream.key  # the stream's stored key, never recomputed
         self._subscriptions[event_key] = active
 
         def _cleanup() -> None:
@@ -2474,7 +2489,7 @@ class IbGatewayTransport:
             def hook(ticker: Any, _key: Hashable = key) -> None:
                 self._on_trades_update(_key, ticker)
 
-            stream = _Stream(contract=contract, hook=hook)
+            stream = _Stream(contract=contract, hook=hook, key=key)
             self._attach_trades(stream)
             self._trades_streams[key] = stream
         stream.refs += 1
@@ -2618,29 +2633,61 @@ class IbGatewayTransport:
         no longer exist server-side.
         """
         if self._resubscribing:
-            # Called from an on_error mid-pass: run one follow-up pass once the outer one ends.
+            # Called from an on_error mid-pass: coalesce into the pending request (OR-ing
+            # cancel_old); it runs as a follow-up or a deferred pass once this one ends.
             self._resubscribe_again = cancel_old or bool(self._resubscribe_again)
             return
+        self._deferred_left = _DEFERRED_PASSES  # a fresh trigger: new bounded budget
+        self._run_resubscribe(cancel_old)
+
+    def _run_resubscribe(self, cancel_old: bool) -> None:
+        """One pass, one synchronous follow-up, then at most one deferred pass for the rest."""
         self._resubscribing = True
         try:
             self._resubscribe_pass(cancel_old)
             if self._resubscribe_again is not None:
-                # One bounded follow-up; requests nested inside it are dropped (the next real
-                # trigger, a reconnect or 1101, replays again).
                 cancel_old, self._resubscribe_again = self._resubscribe_again, None
                 self._resubscribe_pass(cancel_old)
+        except BaseException:
+            self._resubscribe_again = None
+            raise
         finally:
             self._resubscribing = False
+        self._schedule_deferred_pass()
+
+    def _schedule_deferred_pass(self) -> None:
+        """Run a request that arrived during the follow-up on a later loop turn (coalesced).
+
+        At most one deferred pass is outstanding; the per-trigger budget bounds the chain so
+        subscribers that keep failing and reopening cannot replay forever.
+        """
+        if self._resubscribe_again is None or self._resubscribe_deferred is not None:
+            return
+        if self._deferred_left <= 0:
             self._resubscribe_again = None
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._resubscribe_again = None
+            return
+        self._deferred_left -= 1
+        self._resubscribe_deferred = loop.call_soon(self._run_deferred_pass)
+
+    def _run_deferred_pass(self) -> None:
+        self._resubscribe_deferred = None
+        cancel_old, self._resubscribe_again = self._resubscribe_again, None
+        if cancel_old is not None:
+            self._run_resubscribe(cancel_old)
 
     def _resubscribe_pass(self, cancel_old: bool) -> None:
         for wire in list(self._wires.values()):
             self._resubscribe_trades(wire, cancel_old)
         for stream in list(self._l1_streams.values()):
-            if self._l1_streams.get(_stream_key(stream.contract)) is stream:
+            if self._l1_streams.get(stream.key) is stream:
                 self._resubscribe_stream(stream, cancel_old, depth=False)
         for stream in list(self._depth_streams.values()):
-            if self._depth_streams.get(_stream_key(stream.contract)) is stream:
+            if self._depth_streams.get(stream.key) is stream:
                 self._resubscribe_stream(stream, cancel_old, depth=True)
         for feed in list(self._pnl_feeds.values()):
             self._resubscribe_pnl(feed, cancel_old)
@@ -2760,7 +2807,7 @@ class IbGatewayTransport:
         self, streams: dict[Hashable, _Stream], stream: _Stream, *, depth: bool
     ) -> None:
         """Forget *stream*, stop its timer, detach its hook and cancel it at IB."""
-        key = _stream_key(stream.contract)
+        key = stream.key
         if streams.get(key) is stream:
             del streams[key]
             self._release_line()
@@ -2793,7 +2840,7 @@ class IbGatewayTransport:
                 if not fut.done():
                     fut.set_result(None)  # woken; _wait_for raises a fresh copy of the failure
         streams = self._depth_streams if depth else self._l1_streams
-        if streams.get(_stream_key(stream.contract)) is stream:
+        if streams.get(stream.key) is stream:
             self._drop_stream(streams, stream, depth=depth)
         if exc is not None:
             subscribers = list(stream.subscribers)
@@ -2887,7 +2934,7 @@ class IbGatewayTransport:
         """Re-issue a halted depth stream on the live connection (line stays held once)."""
         if stream.epoch != epoch:
             return  # a replay already re-requested it: it owns the stream's state
-        if self._depth_streams.get(_stream_key(stream.contract)) is not stream:
+        if self._depth_streams.get(stream.key) is not stream:
             return
         if stream.gen != self._gen or not self._ib.isConnected():
             return
@@ -2905,7 +2952,7 @@ class IbGatewayTransport:
                 self._on_depth_update(self._depth_streams.get(_key), ticker)
 
             self._require_free_line()
-            stream = _Stream(contract=contract, hook=hook)
+            stream = _Stream(contract=contract, hook=hook, key=key)
             self._request_persistent(stream, depth=True)
             self._depth_streams[key] = stream
             self._take_line()
@@ -2918,7 +2965,7 @@ class IbGatewayTransport:
     def _release_depth(self, stream: _Stream) -> None:
         """Drop one user; the last one arms the idle-release timer."""
         stream.refs -= 1
-        if stream.refs > 0 or self._depth_streams.get(_stream_key(stream.contract)) is not stream:
+        if stream.refs > 0 or self._depth_streams.get(stream.key) is not stream:
             return
         if stream.idle is not None:
             stream.idle.cancel()
@@ -2932,7 +2979,7 @@ class IbGatewayTransport:
 
     def _idle_expired(self, stream: _Stream) -> None:
         stream.idle = None
-        if stream.refs <= 0 and self._depth_streams.get(_stream_key(stream.contract)) is stream:
+        if stream.refs <= 0 and self._depth_streams.get(stream.key) is stream:
             self._drop_stream(self._depth_streams, stream, depth=True)
 
     def _on_depth_update(self, stream: _Stream | None, ticker: Any) -> None:
@@ -2945,7 +2992,7 @@ class IbGatewayTransport:
         bids, asks = _published_levels(stream)
         book = DepthBook(bids=tuple(bids), asks=tuple(asks))
         for sub in list(self._subscriptions.values()):
-            if sub.channel == "depth" and _stream_key(sub.contract) == _stream_key(stream.contract):
+            if sub.channel == "depth" and sub.trades_key == stream.key:
                 sub.dispatch(book)
 
     @staticmethod
@@ -3060,7 +3107,7 @@ class IbGatewayTransport:
         stream = self._l1_streams.get(key)
         if stream is None:
             self._require_free_line()
-            stream = _Stream(contract=contract, hook=lambda _ticker: self._wake_l1(key))
+            stream = _Stream(contract=contract, hook=lambda _ticker: self._wake_l1(key), key=key)
             self._request_persistent(stream, depth=False)
             self._l1_streams[key] = stream
             self._take_line()
